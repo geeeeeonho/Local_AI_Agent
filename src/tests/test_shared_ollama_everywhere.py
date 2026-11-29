@@ -84,3 +84,100 @@ def test_nothing_is_touched_off_windows(tmp_path, monkeypatch):
 
     assert ollama_step.disable_login_autostart_everywhere([tmp_path / 'alice']) == []
     assert entry.exists()
+
+
+# ── an account's default store (~/.ollama/models) points at the shared one ──
+
+def _store(tmp_path):
+    store = tmp_path / 'LocalAI' / 'models'
+    (store / 'manifests').mkdir(parents=True)
+    return store
+
+
+def test_an_account_with_no_store_of_its_own_is_linked(tmp_path):
+    store, home = _store(tmp_path), tmp_path / 'alice'
+    home.mkdir()
+
+    assert sharing.link_profile_store(home, store, windows=False) == sharing.LINKED
+    assert (home / '.ollama' / 'models' / 'manifests').is_dir()
+
+
+def test_the_empty_folders_ollama_makes_on_first_start_are_replaced(tmp_path):
+    store, home = _store(tmp_path), tmp_path / 'alice'
+    (home / '.ollama' / 'models' / 'blobs').mkdir(parents=True)
+    (home / '.ollama' / 'models' / 'manifests').mkdir()
+    key = home / '.ollama' / 'id_ed25519'
+    key.write_text('private')
+
+    assert sharing.link_profile_store(home, store, windows=False) == sharing.LINKED
+    assert key.read_text() == 'private', ".ollama itself is the account's"
+
+
+def test_models_an_account_pulled_for_itself_are_left_alone(tmp_path):
+    store, home = _store(tmp_path), tmp_path / 'bob'
+    blob = home / '.ollama' / 'models' / 'blobs' / 'sha256-1'
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(b'GGUF')
+
+    assert sharing.link_profile_store(home, store, windows=False) == sharing.HOLDS_MODELS
+    assert blob.read_bytes() == b'GGUF'
+    assert not sharing._is_link(home / '.ollama' / 'models')
+
+
+def test_linking_again_changes_nothing(tmp_path):
+    store, home = _store(tmp_path), tmp_path / 'alice'
+    home.mkdir()
+    sharing.link_profile_store(home, store, windows=False)
+
+    assert sharing.link_profile_store(home, store, windows=False) == sharing.ALREADY_LINKED
+
+
+def test_a_link_the_account_made_elsewhere_is_kept(tmp_path):
+    store, home = _store(tmp_path), tmp_path / 'carol'
+    elsewhere = tmp_path / 'D' / 'models'
+    elsewhere.mkdir(parents=True)
+    (home / '.ollama').mkdir(parents=True)
+    (home / '.ollama' / 'models').symlink_to(elsewhere, target_is_directory=True)
+
+    assert sharing.link_profile_store(home, store, windows=False) == sharing.OTHER_LINK
+    assert Path(sharing._link_target(home / '.ollama' / 'models')) == elsewhere
+
+
+def test_nothing_is_linked_to_a_store_that_is_not_there(tmp_path):
+    home = tmp_path / 'alice'
+    home.mkdir()
+
+    assert sharing.link_profile_store(home, tmp_path / 'missing', windows=False) == sharing.NO_STORE
+    assert not (home / '.ollama').exists()
+
+
+def test_launching_connects_this_account_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(ollama_step, '_is_windows', lambda: True)
+    monkeypatch.setattr(sharing, '_make_link', lambda link, target, windows=None:
+                        link.symlink_to(target, target_is_directory=True))
+    store, home = _store(tmp_path), tmp_path / 'alice'
+    entry = _startup_entry(home)
+    other = _startup_entry(tmp_path / 'bob')
+
+    assert ollama_step.connect_account(store, home=home) == sharing.LINKED
+    assert not entry.exists()
+    assert other.exists(), 'another account is setup\'s to change'
+
+
+def test_launching_off_windows_touches_no_home(tmp_path, monkeypatch):
+    monkeypatch.setattr(ollama_step, '_is_windows', lambda: False)
+    home = tmp_path / 'dev'
+    home.mkdir()
+
+    assert ollama_step.connect_account(_store(tmp_path), home=home) == ''
+    assert not (home / '.ollama').exists()
+
+
+def test_a_launch_that_cannot_connect_still_starts(monkeypatch):
+    from services.system import bootstrap
+
+    def broken(model_dir, home=None):
+        raise RuntimeError('anything')
+    monkeypatch.setattr(ollama_step, 'connect_account', broken)
+
+    assert bootstrap.connect_account_to_shared_ollama('C:/LocalAI/models') == ''

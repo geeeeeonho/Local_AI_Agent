@@ -7,6 +7,8 @@ Ollama CLI/Tray processes.
 """
 from __future__ import annotations
 
+import os
+import stat
 from pathlib import Path
 
 from core.models import sharing as policy
@@ -16,7 +18,8 @@ from integrations.windows import acl
 __all__ = ['read', 'repair', 'Sharing', 'VARIABLE', 'principal_sid',
            'ensure_readable', 'ensure_read_only', 'OWNER_RIGHTS_SID',
            'publish_machine_variable', 'publish_user_variable',
-           'publish_variable', 'publish_machine_path', 'describe']
+           'publish_variable', 'publish_machine_path', 'link_profile_store',
+           'describe']
 
 # The local Users group, by SID so it works on a non-English Windows.
 BUILTIN_USERS_SID = policy.USERS_SID
@@ -241,6 +244,97 @@ def publish_machine_path(folder: Path, *, windows=None) -> bool:
         return False
     _announce_environment_change()
     return True
+
+
+# What link_profile_store found and did.
+LINKED = 'linked'
+ALREADY_LINKED = 'already'
+HOLDS_MODELS = 'holds-models'
+OTHER_LINK = 'other-link'
+NO_STORE = 'no-store'
+LINK_FAILED = 'failed'
+
+
+def _is_link(path: Path) -> bool:
+    """A symlink, or a directory junction (which ``islink`` does not see)."""
+    if os.path.islink(path):
+        return True
+    try:
+        tag = getattr(os.lstat(path), 'st_reparse_tag', 0)
+    except OSError:
+        return False
+    return tag == getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', -1)
+
+
+def _link_target(path: Path) -> str:
+    target = os.readlink(path)
+    # A junction reads back in NT form: \\?\C:\LocalAI\models.
+    return target[4:] if target.startswith('\\\\?\\') else target
+
+
+def _same_folder(left, right) -> bool:
+    return (os.path.normcase(os.path.abspath(str(left)))
+            == os.path.normcase(os.path.abspath(str(right))))
+
+
+def _holds_files(folder: Path) -> bool:
+    for _root, _dirs, files in os.walk(folder):
+        if files:
+            return True
+    return False
+
+
+def _remove_empty_tree(folder: Path) -> None:
+    for root, dirs, _files in os.walk(folder, topdown=False):
+        for name in dirs:
+            os.rmdir(os.path.join(root, name))
+    os.rmdir(folder)
+
+
+def _make_link(link: Path, target: Path, windows=None) -> None:
+    """A directory junction on Windows: unlike a symlink it needs neither
+    administrator nor Developer Mode, so each account can make its own."""
+    if acl.on_windows(windows):
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def link_profile_store(home: Path, store: Path, *, windows=None) -> str:
+    """Point an account's default Ollama store at the shared one.
+
+    Ollama's default is ``<home>/.ollama/models``. Programs that ask the
+    server, or start ``ollama`` with OLLAMA_MODELS, already reach the shared
+    store; a program that opens that folder itself - an importer reading the
+    manifests, a tool linking blobs into another runner - found it empty on
+    every account but the one that pulled. A junction there sends it to the
+    shared library too.
+
+    Only a store with nothing in it is turned: models an account pulled for
+    itself, or a link it made elsewhere, are its own and are left as they
+    are. ``.ollama`` itself (the account's key, history) is not touched.
+    """
+    store, models = Path(store), Path(home) / '.ollama' / 'models'
+    if not store.is_dir():
+        return NO_STORE
+    if _is_link(models):
+        try:
+            target = _link_target(models)
+        except OSError:
+            return OTHER_LINK
+        return ALREADY_LINKED if _same_folder(target, store) else OTHER_LINK
+    try:
+        if models.exists():
+            if _holds_files(models):
+                return HOLDS_MODELS
+            # Ollama makes blobs/ and manifests/ on its first start.
+            _remove_empty_tree(models)
+        models.parent.mkdir(parents=True, exist_ok=True)
+        _make_link(models, store, windows=windows)
+    except OSError:
+        return LINK_FAILED
+    return LINKED
 
 
 def repair(model_dir=None, *, windows=None) -> dict:
