@@ -74,7 +74,8 @@ def test_installing_writes_the_path_where_windows_keeps_it(tmp_path, monkeypatch
         'ensure_running': lambda self, boot_timeout=30: True,
         'last_error': '',
     })())
-    step.start_service({'env': tmp_path / 'env', 'models': tmp_path / 'models'})
+    step.start_service({'env': tmp_path / 'env', 'ollama': tmp_path / 'ollama',
+                        'models': tmp_path / 'models'})
     assert written == [str(tmp_path / 'models')]
 
 
