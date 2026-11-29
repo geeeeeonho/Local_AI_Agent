@@ -29,7 +29,8 @@ from core.tools import asr_review, script_align, speech, subtitle_sync, subtitle
 from core.tools.translation import read_source
 from integrations.speech.engine import EngineMissing, SpeechEngine
 from services.tools.languages import LANGUAGES, detect_language
-from services.tools.translation import language_suffix, natural_key, parse_glossary, set_aside, unique_path
+from services.tools.translation import (folder_output, language_suffix, mapped_dir, natural_key, parse_glossary,
+                                       set_aside, unique_path)
 
 AUTO = ('auto', '자동 감지', '')
 CACHE_DAYS = 14
@@ -93,7 +94,7 @@ class Result:
     script: str = ''                # 글을 가져온 대본 파일(없으면 인식한 글)
     script_missed: tuple = ()       # 음성에서 찾지 못해 시각을 추정한 대본 줄 번호(대본 기준, 1부터)
     set_aside: tuple = ()           # 대본 자막에 이름을 내주고 '이름.<언어>.확장자'로 보관한 기존 자막
-    renamed_from: Path | None = None    # 영상·음성 이름을 번역 이름으로 바꿨으면 원래 경로(source가 새 경로)
+    renamed_from: Path | None = None    # 이름을 번역한 사본을 만들었으면 원본 경로(source가 사본, 원본은 그대로)
     untranslated: tuple = ()        # 번역 자막에서 원문으로 남은 큐 ((큐 번호, 시작 ms, 원문), …)
     relistened: tuple = ()          # 대본 줄을 못 찾아 다시 들은 구간 ((시작, 끝, 반영 여부), …)
     unscripted: tuple = ()          # 대본에 없는 말을 인식 글로 채운 구간 ((시작, 끝), …)
@@ -120,6 +121,7 @@ class Batch:
     failed: tuple = ()              # ((파일, 오류), …)
     skipped: tuple = ()             # ((파일, 이미 있는 자막), …) — 다시 인식하지 않음
     unmatched: tuple = ()           # 대본 폴더에 같은 이름의 대본이 없어 건너뛴 파일
+    output: Path | None = None      # 결과 폴더('폴더명.ko')에 만들었으면 그 폴더
 
 
 def language_label(code, text=''):
@@ -313,6 +315,22 @@ def kept_cues(source_srt, kept_lines):
         elif line_number in kept and line.strip() and number:
             found.append((number, start, line.strip()))
     return tuple(found)
+
+
+def place_copy(source, target):
+    """원본을 target에 복사한다(임시 이름으로 다 쓴 뒤 옮겨, 중간에 멈춰도 반쯤 쓴 파일이 남지 않게).
+    target이 이미 있으면 그대로 둔다."""
+    source, target = Path(source), Path(target)
+    if target.exists():
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name('.%s.%d.part' % (target.name, os.getpid()))
+    try:
+        shutil.copy2(source, temporary)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return target
 
 
 def _write_claimed(path, text, aside):
@@ -818,7 +836,7 @@ class SubtitleService:
              progress: Callable[[str, float, str], None] | None = None,
              cancelled: Callable[[], bool] | None = None,
              on_text: Callable[[str], None] | None = None, output_dir=None,
-             existing_original=None, naming: Translate | None = None) -> Result:
+             existing_original=None, naming: Translate | None = None, name_as=None) -> Result:
         """progress(단계, 0~1, 설명): 단계는 'audio'·'speech'·'review'·'write'·'translate'.
         output_dir를 주면 원본 옆 대신 그 폴더에 자막을 쓴다(폴더 번역의 결과 폴더).
         existing_original: 앞선 실행이 만든 원어 자막(번역만 실패했던 경우). 다시 쓰지 않고 번역만 한다.
@@ -905,11 +923,15 @@ class SubtitleService:
         rule = translate or naming
         translated_main = bool(rule and rule.main_name and not self.same_language(probe, rule.target))
         aside = []
-        # 이름 번역: 영상·음성 이름을 먼저 바꾸고(실패하면 그대로 둔다) 자막은 새 이름을 쓴다.
+        # 이름 번역: 원본은 그대로 두고, 번역 이름의 사본을 원본 옆에 만든다(자막은 사본 이름을 쓴다).
+        # name_as를 주면(결과 폴더) 그 이름으로 자막을 쓰고, 사본은 부르는 쪽이 만든다.
         renamed = None
-        if translate is not None and translate.translate_name and existing_original is None and output_dir is None:
-            renamed = self._rename_media(media, translate, cancelled)
-        source = renamed or media
+        if name_as is None and translate is not None and translate.translate_name and existing_original is None \
+                and output_dir is None:
+            renamed = self._translated_copy(media, translate, cancelled)
+        source = Path(name_as) if name_as is not None else (renamed or media)
+        if name_as is not None and output_dir is None:
+            output_dir = source.parent
         try:
             if existing_original is not None:
                 outputs = (Path(existing_original),)
@@ -924,8 +946,8 @@ class SubtitleService:
                                            else original_path(source, fmt, output_dir), subtitles.render(cues, fmt))
                                 for fmt in formats)
         except OSError:
-            if renamed is not None and not media.exists():
-                os.replace(renamed, media)          # 자막을 쓰지 못했으면 이름도 되돌린다
+            if renamed is not None:
+                renamed.unlink(missing_ok=True)     # 자막을 쓰지 못했으면 사본도 지운다(원본은 그대로)
             raise
         result = Result(source, outputs, code, label, tuple(cues), subtitles.render(cues, formats[0]),
                         review, tuple(cleaned.removed) if placed is None else (), build, seconds, duration,
@@ -945,30 +967,34 @@ class SubtitleService:
             # 인식과 원어 자막은 끝났다. 번역 실패(예: Ollama가 막 켜지는 중) 때문에 그 결과를 버리지 않는다.
             return replace(result, translation_error=str(exc) or exc.__class__.__name__)
 
-    def _rename_media(self, media, translate, cancelled):
-        """영상·음성 이름을 번역 이름으로 바꾼다(파일 번역의 이름 번역 규칙). 새 경로, 바꾸지 않았으면 None.
-        이미 번역 언어인 이름, 번역할 낱말이 없는 이름(코드·번호), 번역하지 못한 이름은 그대로 둔다."""
+    def translated_stem(self, media, translate, cancelled):
+        """영상·음성의 번역 이름(확장자 제외). 이미 번역 언어인 이름·번역할 낱말이 없는 이름·번역하지 못한
+        이름은 None(원래 이름을 쓴다)."""
         target = next((item for item in LANGUAGES if item.label == translate.target), None)
         if target is not None and detect_language(media.stem) == target.name:
-            return None
+            return None                             # 이미 번역 언어인 이름은 묻지도 않는다
         names = getattr(self.translator, 'translated_names', None)
         if names is None:
             return None
         try:
-            stem = names([media], translate.model, translate.target, terms=parse_glossary(translate.glossary),
-                         cancelled=cancelled).get(media)
+            return names([media], translate.model, translate.target, terms=parse_glossary(translate.glossary),
+                         cancelled=cancelled).get(media) or None
         except InterruptedError:
             raise
         except (OSError, ValueError, RuntimeError):
             return None                             # 이름은 못 옮겨도 자막은 만든다
+
+    def _translated_copy(self, media, translate, cancelled):
+        """원본 옆에 번역 이름의 사본을 만든다(원본은 그대로). 사본 경로, 이름을 옮기지 않았으면 None."""
+        stem = self.translated_stem(media, translate, cancelled)
         if not stem:
             return None
-        renamed = unique_path(media.with_name(stem + media.suffix), avoid=(media,))
+        copy = unique_path(media.with_name(stem + media.suffix), avoid=(media,))
         try:
-            os.replace(media, renamed)
+            place_copy(media, copy)
         except OSError:
             return None
-        return renamed
+        return copy
 
     @staticmethod
     def same_language(result, target_label):
@@ -1096,6 +1122,76 @@ class SubtitleService:
             return tagged, None
         return None, (main if main.exists() else None)
 
+    def make_folder(self, folder, options: Options, *, translate: Translate, translate_dirs=False,
+                    progress=None, on_file=None, cancelled=None, on_text=None) -> Batch:
+        """폴더의 영상·음성을 '폴더명.<번역 언어>' 결과 폴더에 정리한다. 원본 폴더는 건드리지 않는다.
+        결과 폴더에는 같은 구조로 원어 자막·번역 자막과 영상·음성 사본(이름 번역을 고르면 번역 이름)을 둔다.
+        translate_dirs면 결과 폴더 안의 하위 폴더 이름도 번역한다. 이미 번역 자막이 있는 파일은 건너뛴다."""
+        folder = Path(folder).resolve()
+        output = folder_output(folder, translate.target).resolve()
+        if output == folder or output in folder.parents:
+            raise ValueError('Output folder cannot be the source folder or one of its parents')
+        paths = [path for path in scan(folder) if output not in path.parents]
+        if not paths:
+            raise ValueError('No video or audio files in the folder')
+        terms = parse_glossary(translate.glossary)
+        dir_names = {}
+        if translate_dirs and getattr(self.translator, 'translated_dir_names', None):
+            relatives = {str(parent.as_posix()) for path in paths for parent in path.relative_to(folder).parents
+                         if str(parent) != '.'}
+            dir_names = self.translator.translated_dir_names(folder, relatives, translate.model, translate.target,
+                                                             terms=terms, cancelled=cancelled)
+        names = {}
+        if translate.translate_name and getattr(self.translator, 'translated_names', None):
+            names = self.translator.translated_names(paths, translate.model, translate.target, terms=terms,
+                                                     cancelled=cancelled)
+        scripts = {}
+        if options.script:
+            if not Path(options.script).is_dir():
+                raise ValueError('A script file can be placed on one media file at a time; choose a script folder')
+            scripts = match_scripts(paths, options.script, folder)
+        job = replace(translate, translate_name=False)
+        code = language_code(translate.target)
+        results, failed, skipped, unmatched, taken = [], [], [], [], set()
+        for index, path in enumerate(paths, 1):
+            if cancelled and cancelled():
+                break
+            out_dir = output / mapped_dir(path.relative_to(folder).parent, dir_names)
+            copy = out_dir / ((names.get(path) or path.stem) + path.suffix)
+            number = 2
+            while str(copy).lower() in taken:               # 번역 이름이 겹치면 '이름 (2)'
+                copy = copy.with_name('%s (%d)%s' % (Path(names.get(path) or path.stem).name, number, path.suffix))
+                number += 1
+            taken.add(str(copy).lower())
+            file_options = options
+            if scripts:
+                if scripts.get(path) is None:
+                    unmatched.append(path)
+                    continue
+                file_options = replace(options, script=str(scripts[path]))
+            formats = tuple(fmt for fmt in options.formats if fmt in subtitles.FORMATS) or ('srt',)
+            wanted = [out_dir / ('%s%s%s' % (copy.stem, '' if translate.main_name else '.' + code,
+                                             subtitles.FORMATS[fmt][0])) for fmt in formats]
+            if all(item.exists() for item in wanted):
+                place_copy(path, copy)
+                skipped.append((path, wanted[0]))
+                continue
+            # 번역만 실패했던 지난 실행: 원어 자막은 다시 만들지 않고 번역만
+            reuse = next((item for item in existing_subtitles(copy) if item not in wanted), None) \
+                if out_dir.is_dir() else None
+            if on_file:
+                on_file(index, len(paths), path)
+            try:
+                results.append((path, self.make(path, file_options, translate=job, progress=progress,
+                                                cancelled=cancelled, on_text=on_text, existing_original=reuse,
+                                                output_dir=out_dir, name_as=copy)))
+                place_copy(path, copy)
+            except InterruptedError:
+                raise
+            except (OSError, ValueError, RuntimeError) as exc:
+                failed.append((path, exc))
+        return Batch(tuple(results), tuple(failed), tuple(skipped), tuple(unmatched), output)
+
     def make_many(self, paths, options: Options, *, translate: Translate | None = None,
                   progress=None, on_file=None, cancelled=None, on_text=None, skip_existing=True) -> Batch:
         """여러 파일을 차례로 만든다. 한 파일이 실패해도 나머지는 계속한다(취소는 즉시 멈춤).
@@ -1173,22 +1269,26 @@ class FolderMedia:
         self.main_name = main_name
         self.formats = tuple(fmt for fmt in options.formats if fmt in subtitles.FORMATS) or ('srt',)
 
-    def prepare(self, media, out_dir, target_label, *, cancelled=None, progress=None):
+    def prepare(self, media, out_dir, target_label, *, cancelled=None, progress=None, name_as=None):
+        """name_as: 결과 폴더에 둘 영상·음성 사본의 경로(이름 번역). 자막은 이 이름을 쓰고, 사본도 만든다."""
         media, out_dir = Path(media), Path(out_dir)
+        copy = Path(name_as) if name_as is not None else out_dir / media.name
         code = language_code(target_label)
-        name = (lambda fmt: '%s%s' % (media.stem, subtitles.FORMATS[fmt][0])) if self.main_name else \
-            (lambda fmt: '%s.%s%s' % (media.stem, code, subtitles.FORMATS[fmt][0]))
+        name = (lambda fmt: '%s%s' % (copy.stem, subtitles.FORMATS[fmt][0])) if self.main_name else \
+            (lambda fmt: '%s.%s%s' % (copy.stem, code, subtitles.FORMATS[fmt][0]))
         destinations = {fmt: out_dir / name(fmt) for fmt in self.formats}
         if any(path.exists() for path in destinations.values()):
+            place_copy(media, copy)                # 지난 실행이 사본을 만들기 전에 멈췄으면 지금 만든다
             return MediaJob(media, None, None, 'auto', destinations, target_label, 'already translated')
         # 앞선 실행이 원어 자막만 남긴 경우(번역 실패): 다시 쓰지 않고 그 자막으로 번역만 한다.
-        mirror = out_dir / media.name
+        mirror = copy
         reuse = next((path for path in existing_subtitles(mirror) if path not in destinations.values()), None) \
             if out_dir.is_dir() else None
         translate = Translate(target=target_label, model='', main_name=self.main_name)
         result = self.service.make(media, self.options, output_dir=out_dir, cancelled=cancelled,
                                    progress=progress, existing_original=reuse,
-                                   naming=translate)
+                                   naming=translate, name_as=copy)
+        place_copy(media, copy)                    # 결과 폴더에 영상·음성 사본(원본은 그대로)
         if self.service.same_language(result, target_label):
             return MediaJob(media, result, None, result.language_label, destinations, target_label,
                             'already in the target language')

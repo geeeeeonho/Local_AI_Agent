@@ -31,7 +31,7 @@ class TranslationController:
                 'style':self.translation_style,'shared':self.translation_shared,
                 'resume':self.translation_resume,'keep_failed':self.translation_keep_failed,
                 'precise':self.translation_precise,'stage':self.translation_stage,
-                'translate_name':self.translation_translate_name}
+                'translate_name':self.translation_translate_name,'translate_dirs':self.translation_translate_dirs}
 
     def translation_opened(self):
         """처음 열 때 지난번 선택(언어·모델·고급 설정)을 불러오고 모델 목록을 채운다."""
@@ -324,11 +324,13 @@ class TranslationController:
                                                      ' · '+eta if eta else '')})
         def on_file(index,count,name):
             current['file']='파일 %d/%d · %s · '%(index,count,name)
+        translate_dirs=self.translation_translate_dirs.get()   # 화면 값은 화면 스레드에서 읽어 둔다
         def work():
             stop=lambda:self._translation_cancel.is_set() or self.runner.cancel.is_set()
             if folder_mode:
                 folder_options=dict(options)
                 folder_options.pop('path');output_dir=folder_options.pop('output_path')
+                folder_options['translate_dirs']=translate_dirs
                 return self.services.translator.translate_folder(
                     path,output_dir=output_dir,progress=progress,on_file=on_file,cancelled=stop,
                     shared_context=shared_context,

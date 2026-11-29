@@ -225,7 +225,8 @@ def test_the_media_file_takes_the_translated_name_and_its_subtitles_follow(tmp_p
     result = _service(tmp_path, fake_engine, translator).make(
         media, Options(model='large-v3-turbo'),
         translate=Translate(target='한국어', model='m:1', main_name=True, translate_name=True))
-    assert not media.exists() and (tmp_path / '그 방송.wav').exists()
+    # 원본은 그대로 두고 번역 이름의 사본을 만든다(자막은 사본 이름)
+    assert media.exists() and (tmp_path / '그 방송.wav').read_bytes() == media.read_bytes()
     assert result.source == tmp_path / '그 방송.wav' and result.renamed_from == media
     assert [path.name for path in result.outputs + result.translated_outputs] == ['그 방송.en.srt', '그 방송.srt']
 

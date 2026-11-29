@@ -1035,7 +1035,8 @@ def translate_file_names(client, model, stems, target, terms=None):
     """{원래 이름: 번역 이름 또는 None}. 이름 여러 개를 한 요청에 묶어 보내고, 문서 용어집이 있으면
     그 표기를 따르게 한다(본문의 '雪梟駅 → 설표역'과 파일 이름의 표기가 갈리지 않게)."""
     result = {stem: None for stem in stems}
-    pending = [(stem, _name_request(stem)) for stem in dict.fromkeys(stems)]
+    pending = [(stem, _name_request(stem)) for stem in dict.fromkeys(stems)
+               if detect_language(stem) != LANGUAGES[target]]        # 이미 번역 언어인 이름은 그대로
     pending = [(stem, request) for stem, request in pending if request]
     system = ('Translate each file name into ' + LANGUAGES[target] + '. Keep every __LOCALAI_KEEP_…__ '
               'placeholder exactly once, keep numbers and the separators (_ - . space) where they are, '
@@ -1086,6 +1087,16 @@ def unique_path(candidate, *, taken=(), avoid=()):
         path = candidate.with_name('%s (%d)%s' % (candidate.stem, number, candidate.suffix))
         number += 1
     return path
+
+
+def mapped_dir(relative, dir_names):
+    """원본 폴더 기준 상대 폴더 → 결과 폴더 기준 상대 폴더. dir_names {상대 폴더(posix): 번역 이름}에
+    있는 단계만 이름을 바꾼다(없거나 None이면 원래 이름)."""
+    parts, out = [], []
+    for part in Path(relative).parts:
+        parts.append(part)
+        out.append(dir_names.get('/'.join(parts)) or part)
+    return Path(*out) if out else Path()
 
 
 def folder_output(folder, target):
@@ -1618,6 +1629,40 @@ class TranslationService:
                 rows.append((rel,'error: '+str(exc),0))
         return rows,len(others)
 
+    def translated_dir_names(self,folder,relatives,model,target,*,terms=None,cancelled=None):
+        """{상대 폴더(posix): 번역된 폴더 이름 또는 None}. 마지막 단계 이름 전체(점 포함)를 옮긴다.
+        같은 폴더는 처음 정한 이름을 기록해 두어, 다시 실행해도 같은 결과 폴더로 이어진다."""
+        folder=Path(folder).resolve()
+        relatives=sorted({str(Path(rel).as_posix()) for rel in relatives if str(rel) not in ('','.')})
+        if not relatives:
+            return {}
+        model=local_model_name(model)
+        point=Checkpoint(self.checkpoint_dir,'folder-file-names',protector=self.protector)
+        try:
+            def key(rel):
+                return 'dir:'+hashlib.sha256(('%s|%s|%s'%(folder/rel,target,Path(rel).name)).encode('utf-8')).hexdigest()
+            found,missing={},[]
+            for rel in relatives:
+                try:
+                    value=point.get_secret(key(rel))
+                except Exception:
+                    value=None
+                if value is None:
+                    missing.append(rel)
+                else:
+                    found[rel]=value or None
+            if missing:
+                if cancelled and cancelled():
+                    raise InterruptedError('Translation cancelled')
+                client=_CountedClient(self.client_factory(self._ready(model)),cancelled,self._contexts)
+                names=translate_file_names(client,model,[Path(rel).name for rel in missing],target,terms)
+                for rel in missing:
+                    found[rel]=names.get(Path(rel).name)
+                    point.set_secret(key(rel),found[rel] or '')
+            return found
+        finally:
+            point.close()
+
     def translated_names(self,paths,model,target,*,terms=None,cancelled=None):
         """{경로: 번역된 이름(확장자 제외) 또는 None}. 처음 정한 이름은 작업 기록 폴더에 (Windows에서는
         암호화해) 남겨, 중단 후 다시 실행해도 같은 결과 경로로 이어지게 한다."""
@@ -1730,6 +1775,19 @@ class TranslationService:
             raise ValueError('Too many files in the folder (%d maximum)'%MAX_FOLDER_FILES)
         output.mkdir(parents=True,exist_ok=True)
         translated,skipped,failed=[],[],[]
+        user_terms=(parse_glossary(options['glossary']) if isinstance(options.get('glossary'),str)
+                    else dict(options.get('glossary') or {}))
+        # 하위 폴더 이름 번역(선택): 결과 폴더 안의 폴더 이름만 바꾸고 원본 폴더는 그대로 둔다.
+        dir_names={}
+        if options.get('translate_dirs'):
+            relatives={str(parent.as_posix()) for path in files+media_files+others
+                       for parent in path.relative_to(folder).parents if str(parent)!='.'}
+            dir_names=self.translated_dir_names(folder,relatives,options['model'],target,terms=user_terms,
+                                                cancelled=cancelled)
+        place=lambda rel:output/mapped_dir(rel.parent,dir_names)
+        # 영상·음성 이름도 번역하면 결과 폴더의 사본과 자막이 번역 이름을 쓴다(원본은 그대로).
+        media_names=self.translated_names(media_files,options['model'],target,terms=user_terms,
+                                          cancelled=cancelled) if options.get('translate_name') and media_files else {}
         # 영상·음성: 자막을 먼저 모두 만든다(인식 결과가 폴더 메모리의 재료가 된다).
         jobs={}
         for index,path in enumerate(media_files,1):
@@ -1739,7 +1797,8 @@ class TranslationService:
             if on_file:
                 on_file(index,len(media_files),'자막 만들기 · '+str(rel))
             try:
-                job=media.prepare(path,output/rel.parent,target,cancelled=cancelled)
+                stem=media_names.get(path) or path.stem
+                job=media.prepare(path,place(rel),target,cancelled=cancelled,name_as=place(rel)/(stem+path.suffix))
             except InterruptedError:
                 raise
             except (OSError,ValueError,RuntimeError) as exc:
@@ -1786,31 +1845,31 @@ class TranslationService:
                 # 파일 이름만 옮긴다(하위 폴더 이름·구조는 그대로). 폴더 용어집이 있으면 같은 표기를 쓴다.
                 named=[path for path,_size,error in plan if not error and path not in jobs]
                 terms=dict(folder_memory.terms) if folder_memory is not None else {}
-                terms.update(parse_glossary(options['glossary']) if isinstance(options.get('glossary'),str)
-                             else dict(options.get('glossary') or {}))
+                terms.update(user_terms)
                 names=self.translated_names(named,options['model'],options.get('target','한국어'),
                                             terms=terms,cancelled=cancelled) if named else {}
             return self._translate_plan(folder,output,plan,total,options,copy_others,progress,on_file,
                                         cancelled,translated,skipped,failed,others,point,folder_memory,
-                                        carry,remember,recall,jobs,media,names)
+                                        carry,remember,recall,jobs,media,names,dir_names)
         finally:
             if point is not None:
                 point.close(success=not failed and len(translated)+len(skipped)==len(plan))
 
     def _translate_plan(self,folder,output,plan,total,options,copy_others,progress,on_file,cancelled,
                         translated,skipped,failed,others,point,folder_memory,carry,remember,recall,
-                        jobs=None,media=None,names=None):
+                        jobs=None,media=None,names=None,dir_names=None):
         jobs=jobs or {}
+        # 결과 폴더 안의 자리: 하위 폴더 이름을 번역했으면 그 이름으로
+        where=lambda path:output/mapped_dir(path.relative_to(folder).parent,dir_names or {})
         done=0
         # 번역된 이름이 같은 파일 둘은 '이름 (2)'로 나눈다. 디스크에 이미 있는 결과는 지난 실행의 같은
         # 파일이므로(이름은 기록에서 같게 다시 나온다) 번호를 붙이지 않고 '이미 번역됨'으로 건너뛴다.
-        targets,taken={},{str(output/path.relative_to(folder)).lower() for path,_size,_error in plan
+        targets,taken={},{str(where(path)/path.name).lower() for path,_size,_error in plan
                           if path not in jobs and not (names or {}).get(path)}
         for path,_size,_error in plan:
             stem=(names or {}).get(path)
             if stem and path not in jobs:
-                rel=path.relative_to(folder)
-                candidate=first=output/rel.parent/(stem+path.suffix)
+                candidate=first=where(path)/(stem+path.suffix)
                 number=2
                 while str(candidate).lower() in taken:      # Windows는 대소문자를 구분하지 않는다
                     candidate=first.with_name('%s (%d)%s'%(first.stem,number,first.suffix));number+=1
@@ -1826,7 +1885,7 @@ class TranslationService:
             job=jobs.get(path)
             # 영상·음성은 작업 폴더의 한 줄 자막을 번역해 임시 파일에 쓴 뒤 finish가 결과 폴더에 다시 나눠 쓴다.
             rel=job[0] if job else path.relative_to(folder)
-            dest=path.with_name(path.stem+'.translated.srt') if job else targets.get(path,output/rel)
+            dest=path.with_name(path.stem+'.translated.srt') if job else targets.get(path,where(path)/path.name)
             if job:
                 dest.unlink(missing_ok=True)
             if on_file:
@@ -1853,6 +1912,7 @@ class TranslationService:
                     shared={'memory':base_memory,'lead_in':carry['tail'],'label':str(rel),
                             'key':point.path.stem}
                 file_options=dict(options)
+                file_options.pop('translate_dirs',None)       # 폴더 단위 선택(파일 번역에는 넘기지 않는다)
                 if job:
                     file_options.update(kind='subtitle',source_language=job[1].language)
                 result=self.translate_file(path,output_path=dest,cancelled=cancelled,shared=shared,
@@ -1886,7 +1946,7 @@ class TranslationService:
         copied=0
         if copy_others:
             for path in others:
-                dest=output/path.relative_to(folder)
+                dest=where(path)/path.name
                 if dest.exists():
                     continue
                 dest.parent.mkdir(parents=True,exist_ok=True)

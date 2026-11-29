@@ -844,9 +844,11 @@ def test_folder_translation_turns_media_into_subtitles_and_shares_the_folder_mem
     result = translator.translate_folder(folder, model='m:1', target='한국어', media=media,
                                          on_file=lambda i, n, name: names.append(name))
     out = folder.with_name('series.ko')
+    before = sorted(p.relative_to(folder).as_posix() for p in folder.rglob('*'))
     assert sorted(p.relative_to(out).as_posix() for p in out.rglob('*') if p.is_file()) == [
-        'cover.png', 'ep2.en.srt', 'ep2.srt', 'note.txt', 'season/ep10.en.srt', 'season/ep10.srt']
-    assert not list(out.rglob('*.wav'))                       # 큰 영상·음성은 복사하지 않는다
+        'cover.png', 'ep2.en.srt', 'ep2.srt', 'ep2.wav', 'note.txt', 'season/ep10.en.srt', 'season/ep10.srt',
+        'season/ep10.wav']                                    # 결과 폴더만 보면 되게 영상·음성 사본도 둔다
+    assert before == ['cover.png', 'ep2.wav', 'note.txt', 'season', 'season/ep10.wav']   # 원본 폴더는 그대로
     assert any(name.startswith('자막 만들기 · ') for name in names)
     korean = parse((out / 'ep2.srt').read_text(encoding='utf-8-sig'))
     assert korean and validate(korean, rules_for('ko')).ok
