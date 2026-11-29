@@ -183,6 +183,8 @@ def claim(path):
     return set_aside(path, language_suffix(detect_language(text)))
 
 
+WARM_BATCH = 8                                     # 여러 파일 인식: whisper 한 번에 이만큼
+EXTRACT_WORKERS = 3                                # 오디오 추출(ffmpeg)을 동시에 이만큼
 RELISTEN_LIMIT = {'best': 24, 'balanced': 12}      # 대본 줄을 못 찾아 다시 들을 구간 수(품질별)
 RELISTEN_ACCEPT = 0.5                              # 다시 들은 글이 못 찾은 줄을 이만큼 담아야 반영
 RELISTEN_PROMPT_CHARS = 400                        # 힌트로 넘길 대본 글 길이(whisper 프롬프트 한도 안)
@@ -315,6 +317,14 @@ def kept_cues(source_srt, kept_lines):
         elif line_number in kept and line.strip() and number:
             found.append((number, start, line.strip()))
     return tuple(found)
+
+
+def _code_rules(data, options):
+    """인식 결과와 옵션 → (자막 언어 코드, 자막 규칙). 고른 언어가 있으면 그것, 없으면 감지한 언어."""
+    detected = speech.whisper_code(str(((data.get('result') or {}).get('language')) or ''))
+    chosen = language_code(options.language)
+    code = chosen if chosen != 'auto' else (detected if detected not in ('', 'auto') else 'und')
+    return code, subtitles.rules_for(code, max_chars=options.max_chars, max_lines=options.max_lines)
 
 
 def place_copy(source, target):
@@ -589,9 +599,21 @@ class SubtitleService:
 
     def _review_audio(self, source, options, work, segments, code, rules, report, cancelled, cache, names,
                       vad_map):
+        plan = self._review_plan(source, options, work, segments, code, vad_map)
+        if isinstance(plan, str):
+            return segments, (), names, plan
+        try:
+            answers = self._recognize_snippets(plan['snippets'], plan['languages'], plan['model'], options,
+                                               plan['retry'], report, cancelled)
+        finally:
+            shutil.rmtree(plan['retry'], ignore_errors=True)
+        return self._review_apply(plan, answers, segments, rules, report, cache, names)
+
+    def _review_plan(self, source, options, work, segments, code, vad_map):
+        """다시 들을 의심 구간을 정하고 그 구간의 오디오를 잘라 둔다 → 계획(dict) 또는 건너뛴 이유(str)."""
         params = source.getparams()
         if params.sampwidth != 2:
-            return segments, (), names, 'audio is not 16-bit PCM; selective re-recognition skipped'
+            return 'audio is not 16-bit PCM; selective re-recognition skipped'
         total = int(params.nframes * 1000 / params.framerate)
         main = _language_name(code)
         mismatched = []
@@ -618,17 +640,18 @@ class SubtitleService:
             languages.append('auto' if item.reason in ('language mismatch', 'possible missing speech')
                              or chosen == 'auto' and code == 'und'
                              else chosen if chosen != 'auto' else speech.whisper_code(code))
-        try:
-            answers = self._recognize_snippets(snippets, languages, retry_model, options, retry, report,
-                                               cancelled)
-        finally:
-            shutil.rmtree(retry, ignore_errors=True)
+        return {'ranges': ranges, 'snippets': snippets, 'languages': languages, 'model': retry_model,
+                'retry': retry}
+
+    def _review_apply(self, plan, answers, segments, rules, report, cache, names):
+        """다시 들은 결과 가운데 명확히 나은 후보만 반영하고 판단 기록과 함께 보관한다."""
+        ranges, retry_model = plan['ranges'], plan['model']
         decisions = []
         for item, answer in zip(ranges, answers):
             missing = item.reason == 'possible missing speech'
             original = [] if missing else [segment for segment in segments
                                            if segment.end > item.start and segment.start < item.end]
-            if isinstance(answer, Exception):
+            if isinstance(answer, Exception) or answer is None:
                 decisions.append(asr_review.Decision(item, ' '.join(s.text for s in original), '', False,
                                                      'retry failed: ' + str(answer)[:120]))
                 continue
@@ -868,10 +891,7 @@ class SubtitleService:
         if cancelled():
             raise InterruptedError('Cancelled')
 
-        detected = speech.whisper_code(str(((data.get('result') or {}).get('language')) or ''))
-        chosen = language_code(options.language)
-        code = chosen if chosen != 'auto' else (detected if detected not in ('', 'auto') else 'und')
-        rules = subtitles.rules_for(code, max_chars=options.max_chars, max_lines=options.max_lines)
+        code, rules = _code_rules(data, options)
         _, segments = speech.parse_result(data, spaced=rules.spaced)
         voiced = tuple((int(item[0]), int(item[1])) for item in (data.get(speech.VAD_MAP_KEY) or ())
                        if len(item) >= 2)
@@ -1122,6 +1142,140 @@ class SubtitleService:
             return tagged, None
         return None, (main if main.exists() else None)
 
+    def warm(self, paths, options: Options, *, progress=None, cancelled=None):
+        """여러 파일을 단계별로 미리 처리한다(결과는 파일별 작업 폴더에 보관되어 make가 그대로 다시 쓴다).
+
+        파일마다 '오디오 추출 → 인식 → 재확인 → 번역'을 차례로 하면 whisper 모델을 파일마다 두 번 올리고,
+        번역 LLM과 whisper가 번갈아 GPU를 차지해 서로 느려졌다. 여러 파일이면
+          1) 오디오 추출을 CPU에서 병렬로(EXTRACT_WORKERS개씩),
+          2) 인식을 whisper 한 번에 여러 파일씩(WARM_BATCH개),
+          3) 의심 구간 재확인을 모든 파일의 구간을 모아 whisper 한 번에
+        한 뒤 번역으로 넘어간다. 실패한 파일은 여기서 건너뛰고 make가 따로 다시 시도·보고한다."""
+        report = progress or (lambda stage, fraction, note: None)
+        stop = cancelled or (lambda: False)
+        items = []
+        for path in paths:
+            media = Path(path)
+            if not media.is_file() or media.suffix.lower() not in speech.MEDIA:
+                continue
+            work = self.work_dir / self._key(media, options)
+            items.append({'media': media, 'work': work})
+        if len(items) < 2:
+            return 0
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self._prune()
+        review = options.quality != 'fast'
+        recognize = [item for item in items if not (item['work'] / 'transcript.json').is_file()]
+        recheck = [item for item in items if review and
+                   not (item['work'] / ('review-%s.json' % options.quality)).is_file()]
+        need_audio = {id(item): item for item in recognize + recheck}.values()
+        try:
+            self._warm_audio(list(need_audio), report, stop)
+            self._warm_recognize([item for item in recognize if item.get('audio')], options, report, stop)
+            self._warm_review([item for item in recheck if item.get('audio') and
+                               (item['work'] / 'transcript.json').is_file()], options, report, stop)
+        finally:
+            for item in items:
+                for name in ('audio.wav',) + tuple('input' + suffix for suffix in sorted(speech.NATIVE_AUDIO)):
+                    (item['work'] / name).unlink(missing_ok=True)
+        return len(items)
+
+    def _warm_audio(self, items, report, stop):
+        """오디오 추출(ffmpeg, CPU)을 여러 파일 동시에."""
+        if not items:
+            return
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        def one(item):
+            if stop():
+                raise InterruptedError('Cancelled')
+            item['work'].mkdir(parents=True, exist_ok=True)
+            item['duration'] = self.engine.duration_ms(item['media'])
+            item['audio'] = self._prepared_audio(item['media'], item['work'], item['duration'],
+                                                 lambda *a: None, stop)
+        done = 0
+        with ThreadPoolExecutor(max_workers=EXTRACT_WORKERS) as pool:
+            futures = [pool.submit(one, item) for item in items]
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except InterruptedError:
+                    raise
+                except (OSError, ValueError, RuntimeError):
+                    pass                                   # 이 파일은 make가 다시 시도하고 오류를 알린다
+                done += 1
+                report('audio', done / len(items), '%d/%d' % (done, len(items)))
+
+    def _warm_recognize(self, items, options, report, stop):
+        """whisper 한 번에 WARM_BATCH개씩 인식해 파일별 transcript.json으로 보관한다."""
+        for start in range(0, len(items), WARM_BATCH):
+            if stop():
+                raise InterruptedError('Cancelled')
+            chunk = items[start:start + WARM_BATCH]
+            folder = self.work_dir / 'warm'
+            shutil.rmtree(folder, ignore_errors=True)
+            try:
+                answers = self.engine.transcribe_many(
+                    [item['audio'] for item in chunk], options.model, work=folder,
+                    language=language_code(options.language), quality=options.quality, vad=options.vad,
+                    prompt=options.prompt, gpu=options.gpu, sensitive=options.sensitive_vad, cancelled=stop,
+                    progress=lambda f, base=start, size=len(chunk): report(
+                        'speech', min(1.0, (base + f * size) / len(items)), '%d/%d' % (
+                            min(len(items), base + 1 + int(f * size)), len(items))))
+            except InterruptedError:
+                raise
+            except (OSError, RuntimeError, ValueError):
+                continue                                   # 이 묶음은 make가 파일마다 다시 인식한다
+            finally:
+                shutil.rmtree(folder, ignore_errors=True)
+            for item, answer in zip(chunk, answers):
+                (item['work'] / 'transcript.json').write_text(
+                    json.dumps({'data': answer.data, 'build': answer.build, 'seconds': answer.seconds},
+                               ensure_ascii=False), encoding='utf-8')
+
+    def _warm_review(self, items, options, report, stop):
+        """모든 파일의 의심 구간을 모아 whisper 한 번에(언어·모델별로) 다시 듣고, 파일마다 반영해 보관한다."""
+        plans = []
+        for item in items:
+            data = json.loads((item['work'] / 'transcript.json').read_text(encoding='utf-8'))['data']
+            code, rules = _code_rules(data, options)
+            _, segments = speech.parse_result(data, spaced=rules.spaced)
+            try:
+                source = wave.open(str(item['audio']), 'rb')
+            except (wave.Error, EOFError, OSError):
+                continue
+            with source:
+                plan = self._review_plan(source, options, item['work'], segments, code,
+                                         data.get(speech.VAD_MAP_KEY) or ())
+            if isinstance(plan, str):
+                continue
+            plans.append((item, plan, segments, rules))
+        if not plans:
+            return
+        snippets = [snippet for _item, plan, _s, _r in plans for snippet in plan['snippets']]
+        languages = [language for _item, plan, _s, _r in plans for language in plan['languages']]
+        models = {plan['model'] for _item, plan, _s, _r in plans}
+        folder = self.work_dir / 'warm-review'
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            answers = []
+            if snippets and len(models) == 1:
+                answers = self._recognize_snippets(snippets, languages, models.pop(), options, folder, report, stop)
+            position = 0
+            for item, plan, segments, rules in plans:
+                count = len(plan['snippets'])
+                part = answers[position:position + count] if answers else [None] * count
+                position += count
+                if not answers and count:
+                    continue                               # 모델이 섞였으면 make가 파일마다 재확인한다
+                self._review_apply(plan, part, segments, rules, lambda *a: None,
+                                   item['work'] / ('review-%s.json' % options.quality), ())
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+            for _item, plan, _s, _r in plans:
+                shutil.rmtree(plan['retry'], ignore_errors=True)
+
     def make_folder(self, folder, options: Options, *, translate: Translate, translate_dirs=False,
                     progress=None, on_file=None, cancelled=None, on_text=None) -> Batch:
         """폴더의 영상·음성을 '폴더명.<번역 언어>' 결과 폴더에 정리한다. 원본 폴더는 건드리지 않는다.
@@ -1153,6 +1307,15 @@ class SubtitleService:
         job = replace(translate, translate_name=False)
         code = language_code(translate.target)
         results, failed, skipped, unmatched, taken = [], [], [], [], set()
+        formats = tuple(fmt for fmt in options.formats if fmt in subtitles.FORMATS) or ('srt',)
+        suffix = subtitles.FORMATS[formats[0]][0]
+
+        def finished(path):
+            out_dir = output / mapped_dir(path.relative_to(folder).parent, dir_names)
+            stem = names.get(path) or path.stem
+            return (out_dir / ('%s%s%s' % (stem, '' if translate.main_name else '.' + code, suffix))).exists()
+        self.warm([path for path in paths if not finished(path) and (not scripts or scripts.get(path) is not None)],
+                  options, progress=progress, cancelled=cancelled)
         for index, path in enumerate(paths, 1):
             if cancelled and cancelled():
                 break
@@ -1169,7 +1332,6 @@ class SubtitleService:
                     unmatched.append(path)
                     continue
                 file_options = replace(options, script=str(scripts[path]))
-            formats = tuple(fmt for fmt in options.formats if fmt in subtitles.FORMATS) or ('srt',)
             wanted = [out_dir / ('%s%s%s' % (copy.stem, '' if translate.main_name else '.' + code,
                                              subtitles.FORMATS[fmt][0])) for fmt in formats]
             if all(item.exists() for item in wanted):
@@ -1211,6 +1373,10 @@ class SubtitleService:
             raise ValueError('A script file can be placed on one media file at a time; choose a script folder')
         if options.script:
             skip_existing = False       # 옆에 인식 자막이 있어도 대본으로 새로 만든다
+        # 여러 파일: 오디오 추출·인식·재확인을 먼저 묶어서(모델을 한 번만 올리고 LLM과 GPU를 번갈아 쓰지 않게)
+        todo = [path for path in paths if (not scripts or scripts.get(path) is not None)
+                and not (skip_existing and self.already_done(path, options, translate)[0] is not None)]
+        self.warm(todo, options, progress=progress, cancelled=cancelled)
         for index, path in enumerate(paths, 1):
             if cancelled and cancelled():
                 break
@@ -1268,6 +1434,10 @@ class FolderMedia:
         self.options = options
         self.main_name = main_name
         self.formats = tuple(fmt for fmt in options.formats if fmt in subtitles.FORMATS) or ('srt',)
+
+    def warm(self, paths, *, cancelled=None, progress=None):
+        """폴더의 영상·음성을 미리 묶어서 인식·재확인한다(SubtitleService.warm)."""
+        return self.service.warm(paths, self.options, progress=progress, cancelled=cancelled)
 
     def prepare(self, media, out_dir, target_label, *, cancelled=None, progress=None, name_as=None):
         """name_as: 결과 폴더에 둘 영상·음성 사본의 경로(이름 번역). 자막은 이 이름을 쓰고, 사본도 만든다."""

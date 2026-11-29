@@ -182,6 +182,12 @@ class ModelService:
         from integrations.ollama import sharing
         return sharing.connect_external_store(self.model_dir)
 
+    def catalog_memory_gb(self, tag):
+        """카탈로그에 있는 모델의 메모리 추정(GB), 없으면 None. 화면이 launcher를 직접 읽지 않게 여기서 준다."""
+        from launcher.models import model_catalog as catalog
+        entry = catalog.by_tag().get(tag) if tag else None
+        return entry.memory_gb if entry else None
+
     def catalog(self, *, installed=None, budget_gb=None):
         """Catalog rows for the selection view, each with its install state."""
         from launcher.models import model_catalog as catalog

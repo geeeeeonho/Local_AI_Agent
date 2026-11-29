@@ -93,7 +93,12 @@ def test_busy_duplicate_operation_is_not_scheduled(ui):
 
 def test_health_refresh_is_quiet_and_activity_log_is_taller(ui):
     w,_,_=ui
-    assert int(w.activity.cget('height')) >= 8
+    # The log is eight lines in a desktop-sized window and gives lines back to the
+    # page in a short one (activity_lines); it is never cut below three.
+    w.root.wm_geometry('1300x900');pump(w,lambda:w.root.winfo_height()>=860)
+    pump(w,lambda:int(w.activity.cget('height'))>=8)
+    w.root.wm_geometry('1300x600');pump(w,lambda:w.root.winfo_height()<=600)
+    pump(w,lambda:3<=int(w.activity.cget('height'))<8)
     w.refresh_health()
     pump(w,lambda:not w.runner.busy('health'))
     contents=w.activity.get('1.0','end')

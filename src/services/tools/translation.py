@@ -1789,6 +1789,11 @@ class TranslationService:
         media_names=self.translated_names(media_files,options['model'],target,terms=user_terms,
                                           cancelled=cancelled) if options.get('translate_name') and media_files else {}
         # 영상·음성: 자막을 먼저 모두 만든다(인식 결과가 폴더 메모리의 재료가 된다).
+        # 여러 개면 오디오 추출·인식·재확인을 먼저 묶어서 한다(모델을 한 번만 올린다).
+        if media is not None and len(media_files)>1 and hasattr(media,'warm'):
+            if on_file:
+                on_file(0,len(media_files),'음성 인식 · 영상·음성 %d개를 한 번에'%len(media_files))
+            media.warm(media_files,cancelled=cancelled)
         jobs={}
         for index,path in enumerate(media_files,1):
             if cancelled and cancelled():
