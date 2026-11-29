@@ -947,16 +947,14 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         if not hasattr(self, 'gpu_bars'):
             return
         from services.models.advisor import fit_for, projection
-        from launcher.models import model_catalog
         snapshot = self._gpu_advisor_snapshot or {}
         tag = self._gpu_inspected_model
         self.gpu_selected_model.set(
             '모델: ' + model_display_name(tag, limit=30) if tag
             else '모델 카드를 선택하세요')
-        entry = model_catalog.by_tag().get(tag) if tag else None
         estimate = snapshot.get('estimates', {}).get(tag)
         if estimate is None:
-            estimate = fit_for(tag, entry.memory_gb if entry else None)
+            estimate = fit_for(tag, self.services.models.catalog_memory_gb(tag))
         loaded = {str(name).casefold() for name in snapshot.get('loaded_tags', ())}
         same = bool(snapshot.get('loaded_known') and tag and tag.casefold() in loaded)
         values = projection(snapshot.get('gpu'), estimate, same_model_loaded=same)
