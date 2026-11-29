@@ -23,7 +23,7 @@ def _variables(w):
     root = w.root
     w.subtitle_path = tk.StringVar(master=root)
     w.subtitle_script = tk.StringVar(master=root)        # 대본 파일(선택, 파일 하나일 때만)
-    w.subtitle_resync_path = tk.StringVar(master=root)   # 다시 맞추거나 검수할 기존 자막
+    w.subtitle_mode = tk.StringVar(master=root, value='make')   # 'make' 새로 만들기 · 'review' 기존 자막 검수
     w.subtitle_resync_sync = tk.BooleanVar(master=root, value=True)
     w.subtitle_resync_fix = tk.BooleanVar(master=root, value=True)
     w.subtitle_language = tk.StringVar(master=root, value='자동 감지')
@@ -41,6 +41,7 @@ def _variables(w):
     w.subtitle_keep_sounds = tk.BooleanVar(master=root, value=False)
     w.subtitle_gpu = tk.BooleanVar(master=root, value=True)
     w.subtitle_sensitive = tk.BooleanVar(master=root, value=False)
+    w.subtitle_auto_review = tk.BooleanVar(master=root, value=True)
     w.subtitle_lines = tk.StringVar(master=root, value=tuple(LINES)[0])
     w.subtitle_chars = tk.StringVar(master=root, value='자동')
     w.subtitle_progress = tk.DoubleVar(master=root, value=0)
@@ -72,6 +73,13 @@ def build(parent, w, toolbar=None):
         side='left', fill='x', expand=True)
     w.subtitle_progress_label = ttk.Label(bar, text='', style='Muted.TLabel')
     w.subtitle_progress_label.pack(side='left', padx=(8, 0))
+    # 작업 방식: 새로 만들기(추출 → 검수 → 번역) / 기존 자막 검수(싱크·검수 → 번역)
+    w.subtitle_mode_switch = {}
+    for key, text in (('make', '새로 만들기'), ('review', '기존 자막 검수')):
+        button = ttk.Button(actions, text=text, style='Mode.TButton', command=lambda key=key: w.subtitle_mode.set(key))
+        button.pack(side='left', padx=(0, 4))
+        w.subtitle_mode_switch[key] = button
+    ttk.Separator(actions, orient='vertical').pack(side='left', fill='y', padx=(6, 10))
     w.subtitle_start_button = ttk.Button(actions, text='자막 만들기', style='Accent.TButton',
                                          command=w.start_subtitles, state='disabled')
     w.subtitle_start_button.pack(side='left')
@@ -94,6 +102,7 @@ def build(parent, w, toolbar=None):
     # 영상·음성 파일(왼쪽)과 대본으로 시간 맞추기(오른쪽)를 나란히. 좁은 창에서는 위아래로 쌓는다.
     side = SideBySide(body)
     source_section = folds.add(side.frame, 'source', '영상 · 음성 파일', place=False)
+    w.subtitle_source_section = source_section
     side.add(source_section.frame)
     basic = source_section.body
     pick = ttk.Frame(basic); pick.pack(fill='x')
@@ -157,22 +166,19 @@ def build(parent, w, toolbar=None):
     label.pack(anchor='w', fill='x', pady=(6, 0)); wrap_to_parent(label, inset=10, minimum=200)
 
     # 이미 시각이 있는 자막: 싱크 다시 맞추기 + 끊김·겹침 검수 교정
-    resync = folds.add(body, 'resync', '기존 자막 다시 맞추기 · 검수', expanded=False).body
-    row = ttk.Frame(resync); row.pack(fill='x')
-    ttk.Button(row, text='자막 파일…', command=w.choose_subtitle_resync_file).pack(side='left')
-    ttk.Entry(row, textvariable=w.subtitle_resync_path).pack(side='left', fill='x', expand=True, padx=(6, 6))
-    w.subtitle_resync_button = ttk.Button(row, text='다시 맞추기 · 검수 시작', style='Accent.TButton',
-                                          command=w.start_subtitle_resync)
-    w.subtitle_resync_button.pack(side='left')
+    resync = folds.add(body, 'resync', '기존 자막 검수 설정', expanded=False).body
+    note(resync, '위에서 [기존 자막 검수]를 고르고, 왼쪽에서 자막 파일이나 폴더를 고른 뒤 [검수 시작]을 누르세요. '
+                 '[번역 자막도 함께 만들기]를 켜면 검수한 자막을 이어서 번역합니다.')
     _check(resync, '싱크 다시 맞추기', w.subtitle_resync_sync,
-           '왼쪽에서 고른 영상·음성과 인식 모델로 말소리를 찾아, 전체 밀림·중간에 바뀌는 밀림(광고·편집본)·속도 차이'
-           '(23.976↔25fps 등)를 고칩니다. 번역 자막에도 쓰고, 음성과 같은 언어면 글자까지 맞춰 줄마다 시각을 다듬습니다. '
-           '자막 이름과 같은 영상·음성이 옆에 있으면 자동으로 고릅니다.')
+           '자막과 이름이 같은 영상·음성(영상.srt·영상.ko.srt ↔ 영상.mp4)이 옆에 있으면, 인식 모델로 말소리를 찾아 '
+           '전체 밀림·중간에 바뀌는 밀림(광고·편집본)·속도 차이(23.976↔25fps 등)를 고칩니다. 번역 자막에도 쓰고, '
+           '음성과 같은 언어면 글자까지 맞춰 줄마다 시각을 다듬습니다.')
     _check(resync, '끊김·겹침 검수 교정', w.subtitle_resync_fix,
            '문장 중간에서 두세 낱말로 잘린 조각은 이웃과 합치고, 조사·관사·접속사 앞뒤의 어색한 경계는 자연스러운 곳으로 '
            '옮기며, 긴 줄·겹침·너무 짧은 표시를 자막 규칙대로 고칩니다. 영상 없이도 됩니다.')
-    note(resync, '고친 자막이 원래 이름을 쓰고, 고치기 전 자막은 "이름.og.srt"로 보관합니다. 무엇을 고쳤는지는 '
-                 '[검토 · 정리 내역]에 적습니다.')
+    note(resync, '폴더를 고르면 원본 폴더는 그대로 두고 옆의 "폴더명.<번역 언어>"에 검수한 자막·번역 자막·영상 사본을 '
+                 '같은 구조로 둡니다. 파일을 고르면 그 자리에서 고치고(원래 자막은 "이름.og.srt"로 보관) 번역 자막은 옆에 '
+                 '둡니다. 무엇을 고쳤는지는 [검토 · 정리 내역]에 적습니다.')
 
     # 번역 자막: 기존 번역 도구(로컬 LLM)를 그대로 쓴다.
     link = folds.add(body, 'translate', '번역 자막').body
@@ -224,6 +230,9 @@ def build(parent, w, toolbar=None):
            '깨끗한 녹음은 오히려 인식이 조금 나빠질 수 있어 기본은 꺼 둡니다.')
     _check(options, '효과음·음악 표기 유지', w.subtitle_keep_sounds,
            '[음악] (박수) ♪ 같은 소리 묘사를 자막에 남깁니다(청각 장애인용 자막). 끄면 대사만 남깁니다.')
+    _check(options, '만든 뒤 자동 검수', w.subtitle_auto_review,
+           '자막을 만들자마자 문장 중간에서 잘린 조각 합치기, 어색한 끊김 옮기기, 줄 나눔·겹침 고치기를 하고, 번역은 '
+           '고친 자막으로 합니다. 고친 곳은 [검토 · 정리 내역]에 적습니다.')
     _check(options, 'GPU 사용', w.subtitle_gpu,
            'NVIDIA GPU 빌드가 있으면 사용하고, 실패하면 자동으로 CPU로 다시 실행합니다.')
     hint = folds.add(advanced, 'hint', '용어 힌트').body
@@ -253,6 +262,7 @@ def build(parent, w, toolbar=None):
                      w.subtitle_model, w.subtitle_translate, w.subtitle_llm, w.subtitle_main_name,
                      w.subtitle_target, w.subtitle_format, w.subtitle_language):
         variable.trace_add('write', lambda *_: w.update_subtitle_destination())
+    w.subtitle_mode.trace_add('write', lambda *_: w.apply_subtitle_mode())
     w.toggle_subtitle_translation()
-    w.update_subtitle_destination()
+    w.apply_subtitle_mode()
     scroller.bind_content()

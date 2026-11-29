@@ -52,6 +52,7 @@ class Options:
     gpu: bool = True
     sensitive_vad: bool = False     # 작은 목소리 우선(누락 줄이기). 깨끗한 녹음은 오히려 나빠질 수 있다.
     script: str = ''                # 대본 파일(선택). 주면 자막 글은 대본 그대로, 시각만 인식에서 가져온다.
+    auto_review: bool = True        # 만든 뒤 바로 검수(조각 합치기·어색한 끊김·줄 나눔·겹침)하고 번역한다
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,8 @@ class Result:
     untranslated: tuple = ()        # 번역 자막에서 원문으로 남은 큐 ((큐 번호, 시작 ms, 원문), …)
     relistened: tuple = ()          # 대본 줄을 못 찾아 다시 들은 구간 ((시작, 끝, 반영 여부), …)
     unscripted: tuple = ()          # 대본에 없는 말을 인식 글로 채운 구간 ((시작, 끝), …)
+    fixes: tuple = ()               # 자동 검수로 고친 곳(subtitle_sync.Fix, 번호는 고치기 전 큐 번호)
+    sync: object = None             # 기존 자막을 다시 맞춘 결과(subtitle_sync.Sync)
 
 
 @dataclass(frozen=True)
@@ -325,6 +328,45 @@ def _code_rules(data, options):
     chosen = language_code(options.language)
     code = chosen if chosen != 'auto' else (detected if detected not in ('', 'auto') else 'und')
     return code, subtitles.rules_for(code, max_chars=options.max_chars, max_lines=options.max_lines)
+
+
+def _base_stem(subtitle):
+    """자막 이름에서 언어 표시를 뗀 이름: '영상.ja.srt' → '영상', '영상.srt' → '영상', '영상.og.srt' → '영상'."""
+    stem = Path(subtitle).stem
+    head, _, tail = stem.rpartition('.')
+    known = {item.code.lower() for item in LANGUAGES} | {item.code.split('-')[0].lower() for item in LANGUAGES}
+    if head and (tail.lower() in known or tail.lower() in ('og', 'und', 'zh-hant')):
+        return head
+    return stem
+
+
+def media_for_subtitle(subtitle):
+    """자막과 이름이 같은 영상·음성(영상.srt·영상.ko.srt ↔ 영상.mp4). 없거나 여럿이면 None."""
+    subtitle = Path(subtitle)
+    stems = {subtitle.stem, _base_stem(subtitle)}
+    folder = subtitle.parent
+    found = [path for path in folder.iterdir()
+             if path.is_file() and path.suffix.lower() in speech.MEDIA and path.stem in stems] \
+        if folder.is_dir() else []
+    return found[0] if len(found) == 1 else None
+
+
+def scan_subtitles(folder, exclude=None):
+    """폴더(하위 포함)의 자막 파일. 숨김 항목·보관본('.og')·결과 폴더는 빼고 사람이 읽는 순서로."""
+    folder = Path(folder)
+    found = []
+    for root, dirs, names in os.walk(folder):
+        here = Path(root)
+        dirs[:] = sorted(name for name in dirs if not name.startswith('.')
+                         and not (exclude is not None and (here / name).resolve() == Path(exclude).resolve()))
+        for name in names:
+            path = here / name
+            if name.startswith('.') or path.suffix.lower() not in ('.srt', '.vtt') or path.stem.endswith('.og'):
+                continue
+            found.append(path)
+        if len(found) > MAX_FILES:
+            raise ValueError('Too many subtitle files in the folder (maximum %d)' % MAX_FILES)
+    return sorted(found, key=lambda path: natural_key(path.relative_to(folder)))
 
 
 def place_copy(source, target):
@@ -676,7 +718,31 @@ class SubtitleService:
         self._abort.clear()
         user_cancelled = cancelled
         cancelled = lambda: self._abort.is_set() or bool(user_cancelled and user_cancelled())
-        report = progress or (lambda stage, fraction, note: None)
+        subtitle = Path(subtitle)
+        if sync and (media is None or options is None):
+            raise ValueError('Choose the video or audio file to resync against')
+        checked = self._check_subtitle(subtitle, media if sync else None, options, fix=fix,
+                                       report=progress or (lambda stage, fraction, note: None),
+                                       cancelled=cancelled)
+        cues, original_text = checked['cues'], checked['original']
+        fmt = _format_of(subtitle)
+        text = subtitles.render(cues, fmt)
+        changed = subtitles.parse(text) != subtitles.parse(original_text)
+        kept = None
+        if changed:
+            kept = set_aside(subtitle, 'og')
+            try:
+                _write_new(subtitle, text)
+            except OSError:
+                if not subtitle.exists():
+                    os.replace(kept, subtitle)      # 쓰지 못했으면 원래 자막을 되돌린다
+                raise
+        return SyncResult(subtitle, kept, Path(media) if media else None, tuple(cues), text, checked['sync'],
+                          checked['fixes'], checked['name'], checked['same'], changed)
+
+    def _check_subtitle(self, subtitle, media, options, *, fix, report, cancelled):
+        """자막 하나를 (media가 있으면) 다시 맞추고 검수한다. 파일은 쓰지 않는다 →
+        {'cues', 'original', 'sync', 'fixes', 'name', 'code', 'same', 'rules'}."""
         subtitle = Path(subtitle)
         if subtitle.suffix.lower() not in ('.srt', '.vtt'):
             raise ValueError('Choose an .srt or .vtt subtitle file to resync')
@@ -690,10 +756,8 @@ class SubtitleService:
         sub_code = found.code if found else 'und'
         rules = subtitles.rules_for(sub_code, max_chars=getattr(options, 'max_chars', None),
                                     max_lines=getattr(options, 'max_lines', None))
-        result_sync, same = None, False
-        if sync:
-            if media is None or options is None:
-                raise ValueError('Choose the video or audio file to resync against')
+        result_sync, same, words = None, False, ()
+        if media is not None:
             media = Path(media)
             if options.model not in speech.BY_KEY:
                 raise ValueError('Unknown speech model: ' + options.model)
@@ -724,20 +788,91 @@ class SubtitleService:
             cues = list(result_sync.cues)
         fixes = ()
         if fix:
-            cues, fixes = subtitle_sync.review(cues, rules)
-        fmt = _format_of(subtitle)
-        text = subtitles.render(cues, fmt)
-        changed = subtitles.parse(text) != subtitles.parse(original_text)
-        kept = None
-        if changed:
-            kept = set_aside(subtitle, 'og')
+            # 음성과 같은 언어면 인식 단어 시각으로 경계를 옮긴다
+            cues, fixes = subtitle_sync.review(cues, rules, words=words if same else ())
+        return {'cues': list(cues), 'original': original_text, 'sync': result_sync, 'fixes': tuple(fixes),
+                'name': name, 'code': sub_code, 'same': same, 'rules': rules}
+
+    def review_many(self, paths, options: Options | None, *, sync=True, fix=True, translate: Translate | None = None,
+                    folder=None, progress=None, on_file=None, cancelled=None) -> Batch:
+        """기존 자막 여러 개(또는 폴더)를 다시 맞추고·검수한 뒤, translate가 있으면 번역까지 한다.
+        folder를 주면 원본 폴더는 그대로 두고 '폴더명.<번역 언어>'에 같은 구조로 검수한 자막·번역 자막·영상·음성
+        사본을 둔다. folder가 없으면(파일 하나·여러 개) 자막을 제자리에서 고치고(원래 자막은 '.og'로 보관)
+        번역 자막은 옆에 '이름.<번역 언어>.srt'로 쓴다. 싱크는 이름이 같은 영상·음성이 있을 때만 맞춘다."""
+        self._abort.clear()
+        user_cancelled = cancelled
+        stop = lambda: self._abort.is_set() or bool(user_cancelled and user_cancelled())
+        report = progress or (lambda stage, fraction, note: None)
+        paths = [Path(path) for path in paths]
+        root = Path(folder).resolve() if folder is not None else None
+        output = folder_output(root, (translate.target if translate else '한국어')).resolve() if root else None
+        if output is not None:
+            paths = [path for path in paths if output not in path.resolve().parents]
+        media_of = {path: (media_for_subtitle(path) if sync else None) for path in paths}
+        if sync and options is not None:
+            self.warm([media for media in dict.fromkeys(media_of.values()) if media is not None], options,
+                      progress=report, cancelled=stop)
+        results, failed, skipped = [], [], []
+        for index, path in enumerate(paths, 1):
+            if stop():
+                break
+            if on_file:
+                on_file(index, len(paths), path)
             try:
-                _write_new(subtitle, text)
-            except OSError:
-                if not subtitle.exists():
-                    os.replace(kept, subtitle)      # 쓰지 못했으면 원래 자막을 되돌린다
+                media = media_of.get(path) if options is not None else None
+                if output is None:
+                    answer = self.resync_file(path, media, options, sync=media is not None, fix=fix,
+                                              progress=report, cancelled=stop)
+                    result = self._reviewed_result(path, answer.cues, answer.sync, answer.fixes, answer.language)
+                    if translate is not None:
+                        result = self._translate_reviewed(result, replace(translate, main_name=False),
+                                                          path.parent, path, report, stop)
+                    results.append((path, replace(result, outputs=(answer.subtitle,))))
+                    continue
+                out_dir = output / path.resolve().relative_to(root).parent
+                base = _base_stem(path)
+                checked = self._check_subtitle(path, media, options, fix=fix, report=report, cancelled=stop)
+                result = self._reviewed_result(out_dir / (base + '.media'), checked['cues'], checked['sync'],
+                                               checked['fixes'], checked['name'])
+                translating = translate is not None and not self.same_language(result, translate.target)
+                reviewed_name = (base + '.' + checked['code'] + path.suffix) if translating and translate.main_name \
+                    else path.name
+                reviewed = out_dir / reviewed_name
+                if reviewed.exists():
+                    skipped.append((path, reviewed))
+                    continue
+                out_dir.mkdir(parents=True, exist_ok=True)
+                _write_new(reviewed, subtitles.render(checked['cues'], _format_of(path)))
+                result = replace(result, outputs=(reviewed,))
+                if translate is not None:
+                    result = self._translate_reviewed(result, translate, out_dir, path, report, stop)
+                if media is not None:
+                    place_copy(media, out_dir / media.name)
+                results.append((path, result))
+            except InterruptedError:
                 raise
-        return SyncResult(subtitle, kept, media, tuple(cues), text, result_sync, tuple(fixes), name, same, changed)
+            except (OSError, ValueError, RuntimeError) as exc:
+                failed.append((path, exc))
+        return Batch(tuple(results), tuple(failed), tuple(skipped), (), output)
+
+    def _reviewed_result(self, source, cues, sync, fixes, name):
+        found = next((item for item in LANGUAGES if item.name == name), None)
+        code = found.code if found else 'und'
+        text = subtitles.render(cues, 'srt')
+        return Result(Path(source), (), code, found.label if found else '?', tuple(cues), text, (), (),
+                      fixes=tuple(fixes), sync=sync)
+
+    def _translate_reviewed(self, result, translate, out_dir, subtitle, report, stop):
+        """검수한 자막을 번역한다(만들기의 번역과 같은 길: 한 줄 자막 → 번역 도구 → 번역 언어 규칙으로 다시 나눔)."""
+        key = hashlib.sha256(str(Path(subtitle).resolve()).encode('utf-8')).hexdigest()[:16]
+        work = self.work_dir / ('review-' + key)
+        work.mkdir(parents=True, exist_ok=True)
+        try:
+            return self._translate(result, translate, (_format_of(subtitle),), work, report, stop, out_dir)
+        except InterruptedError:
+            raise
+        except (OSError, ValueError, RuntimeError) as exc:
+            return replace(result, translation_error=str(exc) or exc.__class__.__name__)
 
     def _script_relisten(self, media, options, work, segments, script, code, rules, duration, voiced, report,
                          cancelled):
@@ -922,6 +1057,13 @@ class SubtitleService:
             cues = subtitles.build_cues(speech.words_of(cleaned.segments), rules)
         if not cues:
             raise ValueError('No speech was recognized in the file')
+        fixes = ()
+        if options.auto_review:
+            # 자동 검수: 번역하기 전에 조각 큐·어색한 끊김·줄 나눔·겹침을 고친다(번역은 고친 자막으로).
+            # 새로 만든 자막은 단어 시각을 알므로, 경계를 옮길 때 실제 시각을 쓴다(글자 수 비율이 아니라)
+            timing = merged if placed is not None else speech.words_of(cleaned.segments)
+            cues, fixes = subtitle_sync.review(cues, rules, words=timing)
+            cues = list(cues)
         joined = ' '.join(cue.text for cue in cues)
         label = language_label(code, joined)
         if code == 'zh' and label == '繁體中文':
@@ -976,7 +1118,8 @@ class SubtitleService:
                         script=str(options.script) if placed is not None else '',
                         script_missed=placed.missed if placed is not None else (),
                         set_aside=tuple(aside), renamed_from=media if renamed is not None else None,
-                        relistened=relistened, unscripted=unscripted if placed is not None else ())
+                        relistened=relistened, unscripted=unscripted if placed is not None else (),
+                        fixes=tuple(fixes))
         if translate is None:
             return result
         try:

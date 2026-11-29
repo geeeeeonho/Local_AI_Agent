@@ -195,26 +195,27 @@ def test_the_chosen_way_is_shown_on_its_own_button(ui, tmp_path, fake_engine, mo
     assert styles()['file'] == 'Accent.TButton' and '파일 하나' in w.subtitle_mode_label.cget('text')
 
 
-def test_an_existing_subtitle_is_resynced_and_reviewed_from_the_screen(ui, tmp_path, fake_engine, monkeypatch):
-    from apps.shared import subtitle_controller
+def test_an_existing_subtitle_is_resynced_and_reviewed_from_the_screen(ui, tmp_path, fake_engine):
     from core.tools.subtitles import Cue, parse, to_srt
     w, svc, _ = ui
     svc.subtitles.engine = fake_engine
     w.navigate('tools'); w.open_tool('subtitles')
     pump(w, lambda: w.subtitle_model.get() != '', timeout=5)
-    media = _wav(tmp_path / 'show.wav')
+    _wav(tmp_path / 'show.wav')
     path = tmp_path / 'show.en.srt'
     path.write_text(to_srt([Cue(5000, 6980, ('Hello and welcome to the show.',)),
                             Cue(6980, 9950, ('Today we talk about subtitles, and why rules matter.',))]),
                     encoding='utf-8')
-    monkeypatch.setattr(subtitle_controller.filedialog, 'askopenfilename', lambda **_kw: str(path))
-    w.choose_subtitle_resync_file()
-    pump(w, lambda: w._subtitle_files == [media], timeout=5)        # 이름이 같은 영상·음성을 자동으로
-    w.start_subtitle_resync()
+    w.subtitle_mode.set('review'); pump(w)
+    assert w.subtitle_start_button.cget('text') == '검수 시작'
+    assert str(w.subtitle_mode_switch['review'].cget('style')) == 'Mode.Selected.TButton'
+    w.subtitle_path.set(str(path)); w.analyze_subtitle_input()
+    pump(w, lambda: str(w.subtitle_start_button['state']) == 'normal')
+    assert '이름이 같은 영상·음성 1개' in w.subtitle_status.get()
+    w.start_subtitles()
     pump(w, lambda: not w.runner.busy('tools.subtitles') and (tmp_path / 'show.en.og.srt').exists(), timeout=15)
     pump(w, lambda: '싱크 다시 맞추기' in w.subtitle_report_text.get('1.0', 'end'), timeout=5)
     assert parse(path.read_text(encoding='utf-8-sig'))[0].start <= 200
-    assert str(w.subtitle_resync_button['state']) == 'normal'
 
 
 def test_review_only_runs_without_a_media_file(ui, tmp_path, fake_engine):
@@ -225,12 +226,49 @@ def test_review_only_runs_without_a_media_file(ui, tmp_path, fake_engine):
     pump(w, lambda: w.subtitle_model.get() != '', timeout=5)
     path = tmp_path / 'notes.srt'
     path.write_text(to_srt([Cue(0, 1200, ('So we went',)), Cue(1300, 2600, ('to the market.',))]), encoding='utf-8')
-    w.subtitle_resync_path.set(str(path)); w.subtitle_resync_sync.set(False)
-    w.start_subtitle_resync()
+    w.subtitle_mode.set('review'); w.subtitle_resync_sync.set(False)
+    w.subtitle_path.set(str(path)); w.analyze_subtitle_input()
+    pump(w, lambda: str(w.subtitle_start_button['state']) == 'normal')
+    w.start_subtitles()
     pump(w, lambda: not w.runner.busy('tools.subtitles') and '검수 교정' in w.subtitle_report_text.get('1.0', 'end'),
          timeout=10)
     assert parse(path.read_text(encoding='utf-8-sig'))[0].text == 'So we went to the market.'
     assert '앞 자막과 합침' in w.subtitle_report_text.get('1.0', 'end')
+
+
+def test_a_folder_of_existing_subtitles_is_reviewed_then_translated_from_the_screen(ui, tmp_path, fake_engine):
+    from core.tools.subtitles import Cue, to_srt
+    w, svc, _ = ui
+    svc.subtitles.engine = fake_engine
+    svc.subtitles.translator = FakeTranslator()
+    svc.translator.local_models = lambda: ['gemma4:12b']
+    w.navigate('tools'); w.open_tool('subtitles')
+    pump(w, lambda: w.subtitle_model.get() != '', timeout=5)
+    folder = tmp_path / 'docs'; (folder / 'part').mkdir(parents=True)
+    for name in ('a.srt', 'part/b.srt'):
+        (folder / name).write_text(to_srt([Cue(0, 1200, ('So we went',)), Cue(1300, 2600, ('to the market.',))]),
+                                   encoding='utf-8')
+    w.subtitle_mode.set('review'); w.subtitle_resync_sync.set(False)
+    w.subtitle_translate.set(True)
+    w.subtitle_path.set(str(folder)); w.analyze_subtitle_input()
+    pump(w, lambda: w.subtitle_llm.get() == 'gemma4:12b' and str(w.subtitle_start_button['state']) == 'normal',
+         timeout=5)
+    assert '"docs.ko"' in w.subtitle_destination.cget('text')
+    w.start_subtitles()
+    out = tmp_path / 'docs.ko'
+    pump(w, lambda: not w.runner.busy('tools.subtitles') and (out / 'part' / 'b.srt').exists(), timeout=15)
+    assert sorted(p.relative_to(folder).as_posix() for p in folder.rglob('*.srt')) == ['a.srt', 'part/b.srt']
+    assert {'a.en.srt', 'a.srt'} <= {p.name for p in out.iterdir()}
+    pump(w, lambda: '결과 폴더' in w.subtitle_report_text.get('1.0', 'end'), timeout=5)
+
+
+def test_the_chosen_mode_is_remembered(ui, fake_engine):
+    w, svc, _ = ui
+    svc.subtitles.engine = fake_engine
+    w.navigate('tools'); w.open_tool('subtitles')
+    pump(w, lambda: w.subtitle_model.get() != '', timeout=5)
+    w.subtitle_mode.set('review')
+    pump(w, lambda: svc.settings.subtitle_preferences().get('mode') == 'review', timeout=4)
 
 
 def test_a_folder_with_translation_goes_to_a_result_folder_from_the_screen(ui, tmp_path, fake_engine):

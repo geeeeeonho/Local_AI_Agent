@@ -252,6 +252,10 @@ class FoldSection:
     def toggle(self):
         self.set_expanded(not self.expanded)
 
+    def set_title(self, title):
+        self.title = title
+        self.button.configure(text=('▼ ' if self.expanded else '▶ ') + title)
+
 
 class FoldGroup:
     """한 화면의 접는 구획들. 접힌 구획 이름을 'a,b' 글로 저장하고 다시 적용한다."""

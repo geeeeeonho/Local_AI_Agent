@@ -131,3 +131,20 @@ def test_a_later_part_that_is_late_is_pulled_back(late):
     result = resync(subtitle(shift=1000, split_at=200, split_shift=-late, drop=0.1), speech)
     errors = _errors(result.cues, truth)
     assert len(result.splits) == 1 and errors[int(len(errors) * 0.95)] <= 200
+
+
+def test_a_moved_break_uses_the_real_word_times_when_they_are_known():
+    from core.tools.subtitles import Word
+    rules = rules_for('en')
+    # 'the' 뒤에서 끊긴 경계를 쉼표 뒤로 옮긴다. 'history of Rome,'은 실제로 13.0~14.2초에 말했다.
+    left = Cue(10000, 12900, ('Yesterday I finally finished reading the very', 'long book about the'))
+    right = Cue(13000, 17200, ('history of Rome, which my teacher gave me', 'when I was still at school.'))
+    text = ' '.join(left.lines + right.lines).split()
+    times = [(10000 + i * 250, 10000 + i * 250 + 200) for i in range(11)] + [
+        (13000, 13400), (13450, 13600), (13650, 14200)] + [(14600 + i * 230, 14600 + i * 230 + 200) for i in range(11)]
+    assert len(times) == len(text)
+    words = [Word(s, e, ' ' + w) for (s, e), w in zip(times, text)]
+    fixed, fixes = review([left, right], rules, words=words)
+    assert fixed[0].text.replace('\n', ' ').endswith('history of Rome,')
+    # 글자 수 비율이 아닌 실제 시각(앞 큐는 'Rome,' 끝 뒤, 0.5초 안의 틈은 깜박이지 않게 다음 큐 앞까지 잇는다)
+    assert 14200 <= fixed[0].end <= 14600 and abs(fixed[1].start - 14600) <= 100
