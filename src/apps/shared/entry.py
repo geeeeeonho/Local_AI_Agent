@@ -60,7 +60,8 @@ def main(app='studio',argv=None):
         return 4
     if notice and sys.stderr is not None:print(notice,file=sys.stderr)
     from services.system.bootstrap import (run_module_entry, initialize_language,
-                                           install_exit_hooks, bootstrap_first_run)
+                                           install_exit_hooks, bootstrap_first_run,
+                                           connect_account_to_shared_ollama)
     installer_flags=[]
     for flag in ('install','skip_model','skip_sandbox','skip_build','skip_search'):
         if getattr(args,flag):installer_flags.append('--'+flag.replace('_','-'))
@@ -83,6 +84,9 @@ def main(app='studio',argv=None):
             # account automatically. No separate admin-login command; Windows
             # UAC is still required to secure the shared executable files.
             bootstrap_first_run(RUNTIME_ROOT, APP_DIR, PROJECT_ROOT, ENV_DIR)
+            # This account's ~/.ollama/models -> the shared store, when it
+            # holds nothing of its own. A junction needs no administrator.
+            connect_account_to_shared_ollama()
         services=create_services()
         initialize_language(services.project_root,args.lang)
         window=DesktopWindow(args.app,services)
