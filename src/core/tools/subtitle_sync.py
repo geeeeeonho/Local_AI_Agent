@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from itertools import accumulate
+from operator import add, sub
 
 from core.tools import script_align, subtitles
 from core.tools.subtitles import Cue
@@ -25,6 +27,7 @@ STEP_MS = 100                  # 겹침을 재는 시간 칸
 SEARCH_MS = 120_000            # 전체 밀림을 찾는 범위(앞뒤)
 COARSE_MS = 1000               # 넓게 찾을 때의 칸
 SPLIT_SEARCH_MS = 60_000       # 중간 밀림은 전체 밀림에서 이만큼 안에서 찾는다
+SPLIT_STEP_MS = 500            # 중간 밀림이 바뀌는 곳을 찾는 칸(찾은 뒤 0.1초로 다듬는다)
 SPLIT_PENALTY = 0.6            # 중간에 밀림을 바꿀 때의 벌점(큐 하나가 완전히 겹칠 때 1)
 DRIFT = 0.3                    # 전체 밀림에서 SPLIT_SEARCH_MS만큼 떨어질 때 큐마다 빼는 이득
 ORDER_SLACK_MS = 300           # 순서를 지킬 때 허용하는 겹침(원래 자막의 작은 겹침)
@@ -68,59 +71,70 @@ def _speech_bins(spans, total_ms):
     return prefix
 
 
-def _overlap(prefix, start, end):
-    """[start, end) ms가 말소리와 겹친 칸 수."""
-    last = len(prefix) - 1
-    a = min(last, max(0, start // STEP_MS))
-    b = min(last, max(0, end // STEP_MS))
-    return prefix[b] - prefix[a]
+def _padded(prefix):
+    """앞뒤를 늘린 누적 말소리 칸. 밀림을 더해도 범위를 벗어나지 않아 칸마다 자르지 않고 조각으로 셀 수 있다."""
+    pad = (SEARCH_MS + COARSE_MS + SPLIT_SEARCH_MS + SPLIT_STEP_MS) // STEP_MS + 4
+    return [0] * pad + prefix + [prefix[-1]] * pad, pad
 
 
-def _score(cues, prefix, speed, offset):
-    return sum(_overlap(prefix, int(c.start * speed) + offset, int(c.end * speed) + offset) for c in cues)
+def _spans(cues, speed):
+    """큐 → (시작 칸, 끝 칸). 밀림은 칸의 배수이므로 (시각 + 밀림) // 칸 = 시각 // 칸 + 밀림 칸."""
+    return [(int(c.start * speed) // STEP_MS, int(c.end * speed) // STEP_MS) for c in cues]
 
 
-def _best_offset(cues, prefix, speed, center=0):
-    """전체 밀림: 1초 칸으로 넓게 찾은 뒤 그 둘레를 0.1초 칸으로 다시 찾는다(빠르게)."""
-    best, where = -1, center
-    for offset in range(center - SEARCH_MS, center + SEARCH_MS + 1, COARSE_MS):
-        score = _score(cues, prefix, speed, offset)
-        if score > best:
-            best, where = score, offset
-    for offset in range(where - COARSE_MS, where + COARSE_MS + 1, STEP_MS):
-        score = _score(cues, prefix, speed, offset)
-        if score > best:
-            best, where = score, offset
-    return where, best
+def _scores(spans, padded, low, high, step):
+    """밀림 low..high(칸, step 간격)마다 말소리와 겹친 칸 수의 합. 큐마다 모든 밀림을 한 번에 센다."""
+    table, pad = padded
+    totals = [0] * ((high - low) // step + 1)
+    for a, b in spans:
+        totals = list(map(add, totals, map(sub, table[b + low + pad:b + high + pad + 1:step],
+                                           table[a + low + pad:a + high + pad + 1:step])))
+    return totals
 
 
-def _piecewise(cues, prefix, speed, base):
-    """큐마다 밀림(동적 계획법). 바꿀 때마다 SPLIT_PENALTY. → 큐마다 밀림 ms.
+def _best_offset(spans, padded, center=0):
+    """전체 밀림(칸): 1초 칸으로 넓게 찾은 뒤 그 둘레를 0.1초 칸으로 다시 찾는다(빠르게)."""
+    coarse, wide = COARSE_MS // STEP_MS, SEARCH_MS // STEP_MS
+    totals = _scores(spans, padded, center - wide, center + wide, coarse)
+    best = max(range(len(totals)), key=totals.__getitem__)
+    where = center - wide + best * coarse
+    totals = _scores(spans, padded, where - coarse, where + coarse, 1)
+    best = max(range(len(totals)), key=totals.__getitem__)
+    return where - coarse + best, totals[best]
+
+
+def _piecewise(cues, padded, speed, base):
+    """큐마다 밀림(동적 계획법, 칸 단위). 바꿀 때마다 SPLIT_PENALTY. → 큐마다 밀림 칸.
     자막 순서는 뒤바뀌지 않는다: 밀림을 앞으로 당길 때는 앞 큐와의 틈(+약간)만큼만 당길 수 있다.
     그렇지 않으면 말소리가 없는 구간(음악·긴 무음)의 가장자리 큐들이 앞뒤 말소리(이미 다른 큐가 덮은)에
-    끌려가 순서가 꼬였다."""
-    offsets = list(range(base - SPLIT_SEARCH_MS, base + SPLIT_SEARCH_MS + 1, STEP_MS))
-    size = len(offsets)
+    끌려가 순서가 꼬였다. 바뀌는 곳은 SPLIT_STEP_MS 칸으로 찾고, 같은 밀림 구간마다 0.1초로 다듬는다."""
+    table, pad = padded
+    step = SPLIT_STEP_MS // STEP_MS
+    span = SPLIT_SEARCH_MS // STEP_MS // step * step
+    low = base - span
+    size = 2 * span // step + 1
+    drift = [DRIFT * abs(low + index * step - base) / (SPLIT_SEARCH_MS // STEP_MS) for index in range(size)]
     score = [0.0] * size
     back = []
     previous_end = None
-    for cue in cues:
-        start, end = int(cue.start * speed), int(cue.end * speed)
-        length = max(1, (end - start) // STEP_MS)
+    spans = _spans(cues, speed)
+    for a, b in spans:
+        length = max(1, b - a)
         # 겹침 이득에서 전체 밀림에서 멀어진 만큼 조금 뺀다(증거가 없는 곳은 전체 밀림으로 돌아오게).
-        gain = [_overlap(prefix, start + o, end + o) / length - DRIFT * abs(o - base) / SPLIT_SEARCH_MS
-                for o in offsets]
-        # 앞 큐 밀림 j에서 이번 밀림 k로: offsets[k] >= offsets[j] - (틈 + 여유) → j <= k + reach
-        reach = size if previous_end is None else max(0, (start - previous_end + ORDER_SLACK_MS) // STEP_MS)
-        best_value, best_index = [0.0] * size, [0] * size
-        top_value, top_index = float('-inf'), 0
+        gain = [(x - y) / length - d for x, y, d in zip(table[b + low + pad:b + low + pad + size * step:step],
+                                                       table[a + low + pad:a + low + pad + size * step:step], drift)]
+        # 앞 큐 밀림 j에서 이번 밀림 k로: offset[k] >= offset[j] - (틈 + 여유) → j <= k + reach
+        reach = size if previous_end is None else max(0, (a - previous_end) * STEP_MS + ORDER_SLACK_MS) \
+            // SPLIT_STEP_MS
+        best_value = list(accumulate(score, max))
+        best_index, top = [0] * size, 0
         for j in range(size):
-            if score[j] > top_value:
-                top_value, top_index = score[j], j
-            best_value[j], best_index[j] = top_value, top_index
+            if score[j] > score[top]:
+                top = j
+            best_index[j] = top
         new, choice = [0.0] * size, [0] * size
         for k in range(size):
-            limit = min(size - 1, k + reach)
+            limit = k + reach if k + reach < size else size - 1
             jump = best_value[limit] - SPLIT_PENALTY
             if jump > score[k]:
                 new[k], choice[k] = jump + gain[k], best_index[limit]
@@ -128,13 +142,24 @@ def _piecewise(cues, prefix, speed, base):
                 new[k], choice[k] = score[k] + gain[k], k
         score = new
         back.append(choice)
-        previous_end = end
+        previous_end = b
     index = max(range(size), key=score.__getitem__)
     path = []
     for choice in reversed(back):
-        path.append(offsets[index])
+        path.append(low + index * step)
         index = choice[index]
-    return list(reversed(path))
+    path.reverse()
+    # 같은 밀림 구간마다 ±SPLIT_STEP 안에서 0.1초 칸으로 다듬는다
+    start = 0
+    while start < len(path):
+        stop = start
+        while stop < len(path) and path[stop] == path[start]:
+            stop += 1
+        totals = _scores(spans[start:stop], padded, path[start] - step, path[start] + step, 1)
+        best = max(range(len(totals)), key=lambda i: (totals[i], -abs(i - step)))
+        path[start:stop] = [path[start] - step + best] * (stop - start)
+        start = stop
+    return path
 
 
 def resync(cues, speech, *, words=(), same_language=False, total_ms=None):
@@ -142,20 +167,22 @@ def resync(cues, speech, *, words=(), same_language=False, total_ms=None):
     cues = [cue for cue in cues if cue.lines]
     if not cues or not speech:
         return Sync(tuple(cues))
-    end = max([e for _s, e in speech] + [c.end for c in cues])
-    total = int(total_ms or end) + SEARCH_MS * 2
-    prefix = _speech_bins(speech, total)
+    # 빠른 속도 후보로 늘린 큐 끝까지 덮어야 한다(모자라면 조각 셈이 짧아져 점수가 빠진다)
+    end = max([e for _s, e in speech] + [int(c.end * max(SPEEDS)) for c in cues])
+    total = max(int(total_ms or 0), end) + SEARCH_MS * 2
+    padded = _padded(_speech_bins(speech, total))
     shown = sum(max(1, (c.end - c.start) // STEP_MS) for c in cues)
-    before = _score(cues, prefix, 1.0, 0) / shown
+    plain_spans = _spans(cues, 1.0)
+    before = _scores(plain_spans, padded, 0, 0, 1)[0] / shown
     # 1) 속도 × 전체 밀림
-    plain_offset, plain = _best_offset(cues, prefix, 1.0)
+    plain_offset, plain = _best_offset(plain_spans, padded)
     speed, offset, best = 1.0, plain_offset, plain
     for candidate in SPEEDS[1:]:
-        where, score = _best_offset(cues, prefix, candidate)
+        where, score = _best_offset(_spans(cues, candidate), padded)
         if score > best and score > plain * (1 + SPEED_GAIN):
             speed, offset, best = candidate, where, score
     # 2) 중간에 밀림이 바뀌는 곳
-    path = _piecewise(cues, prefix, speed, offset)
+    path = [shift * STEP_MS for shift in _piecewise(cues, padded, speed, offset)]
     splits = tuple((number, path[number - 1]) for number in range(2, len(path) + 1)
                    if path[number - 1] != path[number - 2])
     moved = [replace(cue, start=max(0, int(cue.start * speed) + shift), end=max(1, int(cue.end * speed) + shift))
@@ -163,7 +190,8 @@ def resync(cues, speech, *, words=(), same_language=False, total_ms=None):
     refined = 0
     if same_language and words:
         moved, refined = _refine_by_text(moved, words)
-    after = _score(moved, prefix, 1.0, 0) / max(1, sum(max(1, (c.end - c.start) // STEP_MS) for c in moved))
+    after = _scores(_spans(moved, 1.0), padded, 0, 0, 1)[0] / max(1, sum(max(1, (c.end - c.start) // STEP_MS)
+                                                                       for c in moved))
     return Sync(tuple(moved), speed, path[0], splits, refined, round(min(1.0, before), 3), round(min(1.0, after), 3))
 
 
@@ -194,7 +222,7 @@ def _wrapped(text, rules):
     return subtitles.wrap(text, rules) or subtitles.force_wrap(text, rules)
 
 
-def review(cues, rules):
+def review(cues, rules, words=()):
     """→ (고친 큐, (Fix, …)). 분명한 문제만 고친다: 조각 큐 합치기, 어색한 경계 옮기기, 줄 나눔·시간 규칙."""
     items = [[cue, [index + 1]] for index, cue in enumerate(sorted((c for c in cues if c.lines),
                                                                     key=lambda c: (c.start, c.end)))]
@@ -219,7 +247,7 @@ def review(cues, rules):
     # 2) 어색한 경계(기대는 말 앞뒤)를 가까운 자연스러운 경계로
     for index in range(len(merged) - 1):
         (left, left_numbers), (right, right_numbers) = merged[index], merged[index + 1]
-        moved = _better_boundary(left, right, rules)
+        moved = _better_boundary(left, right, rules, words=words)
         if moved is not None:
             merged[index][0], merged[index + 1][0] = moved
             fixes.append(Fix(right_numbers[0], 'moved an awkward break to a natural boundary'))
@@ -265,7 +293,7 @@ def _break_cost(lines, rules):
     return -sum(subtitles.boundary_score(lines[i], lines[i + 1], rules.spaced) for i in range(len(lines) - 1))
 
 
-def _better_boundary(left, right, rules, reach=3):
+def _better_boundary(left, right, rules, reach=3, words=()):
     """두 큐 사이 경계가 어색하면(점수 차가 분명할 때만) 앞뒤 reach 조각 안에서 더 자연스러운 곳으로 옮긴다.
     시간은 두 큐를 합친 구간을 글자 수 비율로 다시 나눈다. → (새 왼쪽, 새 오른쪽) 또는 None."""
     left_text, right_text = _text(left, rules), _text(right, rules)
@@ -290,8 +318,48 @@ def _better_boundary(left, right, rules, reach=3):
     if where == current:
         return None
     head, tail = join(pieces[:where]), join(pieces[where:])
+    timed = _word_boundary(head, tail, left.start, right.end, words)
+    if timed is not None:
+        # 단어 시각이 있으면(새로 만든 자막·같은 언어 인식) 옮긴 경계의 실제 시각을 쓴다.
+        # 옮겨서 한쪽이 너무 짧거나(읽을 수 없음) 너무 길어지면(최대 표시 시간 넘김) 옮기지 않는다.
+        left_end, right_start = timed
+        if left_end - left.start < rules.min_ms or right.end - right_start > rules.max_ms:
+            return None
+        return (replace(left, end=max(left.start + 1, left_end), lines=_wrapped(head, rules)),
+                replace(right, start=max(right_start, left.start + 1), lines=_wrapped(tail, rules)))
     span_start, span_end = left.start, right.end
     middle = span_start + int((span_end - span_start) * len(head) / max(1, len(head) + len(tail)))
     gap = max(0, right.start - left.end)
+    if middle - span_start > rules.max_ms or span_end - middle > rules.max_ms:
+        return None
     return (replace(left, end=max(left.start + 1, middle - gap // 2), lines=_wrapped(head, rules)),
             replace(right, start=middle + gap - gap // 2, lines=_wrapped(tail, rules)))
+
+
+def _word_boundary(head, tail, start, end, words, slack=150):
+    """옮긴 경계의 실제 시각(앞 큐 끝 = 경계 앞 단어 끝, 뒤 큐 시작 = 경계 뒤 단어 시작). 두 큐 구간의
+    인식 단어 글이 두 큐 글과 같을 때만(글자·숫자만 비교) 쓰고, 아니면 None(글자 수 비율로 나눈다)."""
+    if not words:
+        return None
+    want = ''.join(script_align._key(head + tail))
+    want_head = len(script_align._key(head))
+    # 앞 큐 시작 무렵부터 순서대로, 두 큐 글 길이만큼만 단어를 모은다(이웃 큐의 단어가 섞이지 않게)
+    first = next((index for index, word in enumerate(words) if word.start >= start - slack), None)
+    if first is None:
+        return None
+    inside, size = [], 0
+    for word in words[first:]:
+        if size >= len(want) or word.start > end + slack:
+            break
+        inside.append(word)
+        size += len(script_align._key(word.text))
+    if not inside or ''.join(''.join(script_align._key(word.text)) for word in inside) != want:
+        return None
+    count = 0
+    for index, word in enumerate(inside[:-1]):
+        count += len(script_align._key(word.text))
+        if count == want_head:
+            return word.end, inside[index + 1].start
+        if count > want_head:
+            return None
+    return None

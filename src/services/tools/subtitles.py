@@ -756,7 +756,7 @@ class SubtitleService:
         sub_code = found.code if found else 'und'
         rules = subtitles.rules_for(sub_code, max_chars=getattr(options, 'max_chars', None),
                                     max_lines=getattr(options, 'max_lines', None))
-        result_sync, same = None, False
+        result_sync, same, words = None, False, ()
         if media is not None:
             media = Path(media)
             if options.model not in speech.BY_KEY:
@@ -788,7 +788,8 @@ class SubtitleService:
             cues = list(result_sync.cues)
         fixes = ()
         if fix:
-            cues, fixes = subtitle_sync.review(cues, rules)
+            # 음성과 같은 언어면 인식 단어 시각으로 경계를 옮긴다
+            cues, fixes = subtitle_sync.review(cues, rules, words=words if same else ())
         return {'cues': list(cues), 'original': original_text, 'sync': result_sync, 'fixes': tuple(fixes),
                 'name': name, 'code': sub_code, 'same': same, 'rules': rules}
 
@@ -1059,7 +1060,9 @@ class SubtitleService:
         fixes = ()
         if options.auto_review:
             # 자동 검수: 번역하기 전에 조각 큐·어색한 끊김·줄 나눔·겹침을 고친다(번역은 고친 자막으로).
-            cues, fixes = subtitle_sync.review(cues, rules)
+            # 새로 만든 자막은 단어 시각을 알므로, 경계를 옮길 때 실제 시각을 쓴다(글자 수 비율이 아니라)
+            timing = merged if placed is not None else speech.words_of(cleaned.segments)
+            cues, fixes = subtitle_sync.review(cues, rules, words=timing)
             cues = list(cues)
         joined = ' '.join(cue.text for cue in cues)
         label = language_label(code, joined)
