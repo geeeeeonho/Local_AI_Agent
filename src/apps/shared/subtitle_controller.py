@@ -10,7 +10,7 @@ from threading import Event
 from tkinter import filedialog
 
 from core.tools import speech
-from services.tools.subtitles import Options, Translate, language_code
+from services.tools.subtitles import Options, Translate, language_code, media_for_subtitle, scan_subtitles
 from .subtitle_view import FORMATS, LINES, MEDIA_PATTERN, MODEL_LABELS, QUALITIES
 from .translation_view import STYLES
 from .widgets import set_status, set_text, finished_level
@@ -45,6 +45,7 @@ def options_from(prefs, *, language='자동 감지', model=''):
                    vad=prefs.get('vad', True), keep_sounds=prefs.get('keep_sounds', False),
                    prompt=prefs.get('prompt', ''), gpu=prefs.get('gpu', True),
                    sensitive_vad=prefs.get('sensitive_vad', False),
+                   auto_review=prefs.get('auto_review', True),
                    max_chars=chars if isinstance(chars, int) and chars > 0 else None,
                    max_lines=lines if lines in (1, 2) else None)
 
@@ -98,6 +99,10 @@ def report_text(result):
     if getattr(result, 'translation_error', ''):
         lines.append('번역 실패(원어 자막은 저장됨, 다시 시작하면 인식 없이 번역만 합니다): '
                      + friendly(result.translation_error))
+    fixes = getattr(result, 'fixes', ())
+    if fixes:
+        lines += ['', '자동 검수로 고친 곳 (%d) — 번역은 고친 자막으로 했습니다' % len(fixes)]
+        lines += ['  %d번: %s' % (fix.number, _FIXES.get(fix.reason, fix.reason)) for fix in fixes[:80]]
     lines += ['', '확인하면 좋은 자막 (%d)' % len(result.review)]
     lines += ['  %d번: %s' % (number, _REASONS.get(reason, reason)) for number, reason in result.review[:80]]
     if not result.review:
@@ -149,38 +154,28 @@ _FIXES = {'merged a fragment cut mid-sentence': '문장 중간에서 잘린 조�
           'merged a cue squeezed to nothing': '밀려 보이지 않던 자막을 이웃과 합침'}
 
 
-def media_for_subtitle(subtitle):
-    """자막과 이름이 같은 영상·음성(영상.srt·영상.ko.srt ↔ 영상.mp4). 없거나 여럿이면 None."""
-    subtitle = Path(subtitle)
-    stems = {subtitle.stem}
-    if '.' in subtitle.stem:
-        stems.add(subtitle.stem.rsplit('.', 1)[0])     # 영상.ko → 영상
-    found = [path for path in subtitle.parent.iterdir()
-             if path.is_file() and path.suffix.lower() in speech.MEDIA and path.stem in stems] \
-        if subtitle.parent.is_dir() else []
-    return found[0] if len(found) == 1 else None
-
-
-def resync_report(result):
-    """기존 자막 다시 맞추기·검수 결과(검토 · 정리 내역)."""
-    lines = ['자막: %s%s' % (result.subtitle, ' · 원래 자막 보관: %s' % result.kept if result.kept else '')]
-    sync = result.sync
+def review_report(result):
+    """기존 자막 검수(·번역) 결과 하나(검토 · 정리 내역)."""
+    lines = ['저장: ' + str(path) for path in tuple(result.outputs) + tuple(result.translated_outputs)]
+    sync = getattr(result, 'sync', None)
     if sync is not None:
-        lines += ['', '싱크 다시 맞추기 (말소리와 겹친 비율 %d%% → %d%%)' % (sync.before * 100, sync.after * 100)]
-        lines.append('  전체 밀림: %+.1f초' % (sync.offset_ms / 1000))
+        lines += ['싱크 다시 맞추기 (말소리와 겹친 비율 %d%% → %d%%) · 전체 밀림 %+.1f초' % (
+            sync.before * 100, sync.after * 100, sync.offset_ms / 1000)]
         if sync.speed != 1.0:
             lines.append('  속도 차이 보정: ×%.4f (프레임 수가 다른 영상용 자막)' % sync.speed)
         for number, offset in sync.splits[:30]:
             lines.append('  %d번 자막부터 밀림이 바뀜: %+.1f초 (광고·편집 차이)' % (number, offset / 1000))
-        if result.same_language:
+        if sync.refined:
             lines.append('  음성과 같은 언어: 글자까지 맞춰 %d개 자막의 시각을 다듬음' % sync.refined)
-    if result.fixes or sync is None:
-        lines += ['', '끊김·겹침 검수 교정 (%d)' % len(result.fixes)]
-        lines += ['  %d번: %s' % (fix.number, _FIXES.get(fix.reason, fix.reason)) for fix in result.fixes[:200]]
-        if not result.fixes:
-            lines.append('  (고칠 곳 없음)')
-    if not result.changed:
-        lines += ['', '바뀐 것이 없어 자막 파일을 그대로 두었습니다.']
+    lines.append('끊김·겹침 검수 교정 (%d)' % len(result.fixes))
+    lines += ['  %d번: %s' % (fix.number, _FIXES.get(fix.reason, fix.reason)) for fix in result.fixes[:200]]
+    if result.translation_skipped:
+        lines.append('번역 생략: 자막이 이미 번역 언어입니다.')
+    if result.translation_error:
+        lines.append('번역 실패(검수한 자막은 저장됨): ' + friendly(result.translation_error))
+    answer = result.translated
+    if answer is not None and getattr(result, 'untranslated', ()):
+        lines.append('원문으로 남은 자막: ' + ', '.join('%d번' % number for number, _s, _t in result.untranslated[:30]))
     return '\n'.join(lines)
 
 
@@ -237,7 +232,8 @@ class SubtitleController:
                 'translate_dirs': self.subtitle_translate_dirs,
                 'quality': self.subtitle_quality, 'vad': self.subtitle_vad,
                 'keep_sounds': self.subtitle_keep_sounds, 'gpu': self.subtitle_gpu,
-                'sensitive_vad': self.subtitle_sensitive}
+                'sensitive_vad': self.subtitle_sensitive, 'auto_review': self.subtitle_auto_review,
+                'mode': self.subtitle_mode}
 
     def subtitles_opened(self):
         if getattr(self, '_subtitle_prefs_loaded', False):
@@ -399,85 +395,137 @@ class SubtitleController:
             text=self._SCRIPT_MODES.get(mode, '대본을 쓰지 않습니다(음성 인식 글로 자막을 만듭니다).'),
             style='Mode.TLabel' if mode else 'Muted.TLabel')
 
-    def choose_subtitle_resync_file(self):
-        value = filedialog.askopenfilename(parent=self.root, title='다시 맞추거나 검수할 자막',
-                                           initialdir=self._subtitle_start_dir(),
-                                           filetypes=[('자막', '*.srt *.vtt'), ('모든 파일', '*.*')])
-        if not value:
-            return
-        self.subtitle_resync_path.set(value)
-        files = list(getattr(self, '_subtitle_files', []))
-        media = media_for_subtitle(Path(value))
-        if media is not None and (len(files) != 1 or files[0] != media):
-            self.subtitle_path.set(str(media))       # 이름이 같은 영상·음성(영상.ko.srt ↔ 영상.mp4)
-            self._subtitle_files = [media]
-            self.analyze_subtitle_input(keep=True)
+    # ── 기존 자막 검수 모드 ──
+    def subtitle_reviewing(self):
+        return self.subtitle_mode.get() == 'review'
 
-    def start_subtitle_resync(self):
-        if self.runner.busy('tools.subtitles') or self._subtitle_management_busy():
-            return
-        path = Path(self.subtitle_resync_path.get().strip())
-        if not path.is_file() or path.suffix.lower() not in ('.srt', '.vtt'):
-            self.subtitle_say('Failed', '다시 맞추거나 검수할 자막(.srt·.vtt)을 먼저 고르세요.')
+    def apply_subtitle_mode(self):
+        """작업 방식에 맞게 단추·왼쪽 구획 제목을 바꾸고, 고른 파일을 그 방식으로 다시 살핀다."""
+        reviewing = self.subtitle_reviewing()
+        for key, button in getattr(self, 'subtitle_mode_switch', {}).items():
+            button.configure(style='Mode.Selected.TButton' if (key == 'review') == reviewing else 'Mode.TButton')
+        self.subtitle_start_button.configure(text='검수 시작' if reviewing else '자막 만들기')
+        section = getattr(self, 'subtitle_source_section', None)
+        if section is not None:
+            section.set_title('기존 자막 (파일 · 폴더)' if reviewing else '영상 · 음성 파일')
+        script = getattr(self, 'subtitle_folds', None) and self.subtitle_folds.sections.get('script')
+        if script is not None:
+            script.set_title('대본으로 시간 맞추기 (새로 만들기에서만)' if reviewing else '대본으로 시간 맞추기 (선택)')
+        if getattr(self, '_subtitle_mode_shown', None) != reviewing:
+            self._subtitle_mode_shown = reviewing
+            if self.subtitle_path.get().strip():
+                self.analyze_subtitle_input()            # 같은 경로를 이 방식으로 다시 살핀다
+            else:
+                self._subtitle_files = []
+        self.update_subtitle_destination()
+
+    def _analyze_review_input(self, keep=False):
+        raw = self.subtitle_path.get().strip()
+        if not keep:
+            path = Path(raw)
+            try:
+                self._subtitle_files = (scan_subtitles(path) if path.is_dir()
+                                        else [path] if path.is_file() else [])
+            except ValueError as exc:
+                self._subtitle_files = []
+                self.subtitle_say('Failed', friendly(exc))
+                return
+        files = [path for path in self._subtitle_files if path.suffix.lower() in ('.srt', '.vtt')]
+        self._subtitle_files = files
+        if not files:
+            self.subtitle_say('Failed', '자막 파일(.srt·.vtt)을 찾지 못했습니다.' if raw else '자막 파일이나 폴더를 먼저 고르세요.')
+        else:
+            paired = sum(1 for path in files if media_for_subtitle(path) is not None)
+            self.subtitle_say('Ready', '준비됨 · 자막 %d개 (이름이 같은 영상·음성 %d개) · [검수 시작]을 누르세요.'
+                              % (len(files), paired))
+            set_text(self.subtitle_preview_text, '\n'.join(str(path) for path in files[:200]))
+        self.update_subtitle_destination()
+
+    def start_subtitle_review(self):
+        files = list(getattr(self, '_subtitle_files', []))
+        if not files:
+            self.subtitle_say('Failed', '검수할 자막 파일이나 폴더를 왼쪽에서 고르세요.')
             return
         sync, fix = self.subtitle_resync_sync.get(), self.subtitle_resync_fix.get()
-        if not sync and not fix:
-            self.subtitle_say('Failed', '[싱크 다시 맞추기]나 [끊김·겹침 검수 교정] 가운데 하나는 켜세요.')
+        prefs = self.subtitle_preferences_now()
+        options = options_from(prefs, language=self.subtitle_language.get(), model=prefs['model']) \
+            if sync and self.subtitle_model.get() else None
+        translate = None
+        if self.subtitle_translate.get():
+            if not self.subtitle_llm.get():
+                self.subtitle_say('Failed', '번역 모델을 먼저 고르세요.')
+                return
+            translate = Translate(target=self.subtitle_target.get(), model=self.subtitle_llm.get(),
+                                  style=prefs['style'], main_name=self.subtitle_main_name.get())
+        if not sync and not fix and translate is None:
+            self.subtitle_say('Failed', '[싱크 다시 맞추기]·[끊김·겹침 검수 교정]·[번역 자막] 가운데 하나는 켜세요.')
             return
-        files = list(getattr(self, '_subtitle_files', []))
-        options = media = None
-        if sync:
-            if len(files) != 1:
-                self.subtitle_say('Failed', '싱크를 맞출 영상·음성 파일 하나를 왼쪽에서 고르세요.')
-                return
-            if not self.subtitle_model.get():
-                self.subtitle_say('Failed', '인식 모델을 먼저 고르세요.')
-                return
-            prefs = self.subtitle_preferences_now()
-            options = options_from(prefs, language=self.subtitle_language.get(), model=prefs['model'])
-            media = files[0]
+        folder = Path(self.subtitle_path.get().strip())
+        folder = folder if folder.is_dir() else None
+        self.save_subtitle_preferences()
         self._subtitle_cancel = Event()
         self.subtitle_start_button.configure(state='disabled')
-        self.subtitle_resync_button.configure(state='disabled')
-        self.subtitle_cancel_button.configure(state='normal' if sync else 'disabled')
+        self.subtitle_cancel_button.configure(state='normal')
         self.set_subtitle_progress(0.0, '준비 중')
-        self.subtitle_say('Working', '기존 자막 %s 시작…' % ('다시 맞추기 · 검수' if sync and fix else
-                                                     '다시 맞추기' if sync else '검수'), log=True)
+        self.subtitle_say('Working', '기존 자막 검수 시작… (자막 %d개%s)' % (
+            len(files), ' → 검수 후 번역' if translate else ''), log=True)
         events = self.services.events
+        current = {'file': ''}
 
         def progress(stage, fraction, note):
-            events.emit('runtime.progress', {'service': 'subtitles', 'fraction': overall(stage, fraction, False),
-                                             'message': '자막 다시 맞추기 · ' + STAGES.get(stage, stage)})
+            events.emit('runtime.progress', {'service': 'subtitles', 'fraction': overall(stage, fraction, translate is not None),
+                                             'message': '%s기존 자막 검수 · %s' % (current['file'], STAGES.get(stage, stage))})
+
+        def on_file(index, count, path):
+            current['file'] = ('파일 %d/%d · %s · ' % (index, count, path.name)) if count > 1 else ''
         stop = lambda: self._subtitle_cancel.is_set() or self.runner.cancel.is_set()
 
         def work():
-            return self.services.subtitles.resync_file(path, media, options, sync=sync, fix=fix,
-                                                       progress=progress, cancelled=stop)
+            job = translate
+            if job is not None:
+                job = replace(job, glossary=self.services.settings.translation_preferences().get('glossary', ''))
+            return self.services.subtitles.review_many(files, options, sync=options is not None, fix=fix,
+                                                       translate=job, folder=folder, progress=progress,
+                                                       on_file=on_file, cancelled=stop)
 
         def unlock():
             self.subtitle_cancel_button.configure(state='disabled')
-            self.subtitle_resync_button.configure(state='normal')
             self.root.after_idle(self.update_subtitle_destination)
 
-        def done(result):
+        def done(batch):
             unlock()
             self.set_subtitle_progress(1.0, '')
-            set_text(self.subtitle_preview_text, result.text[:20000])
-            set_text(self.subtitle_report_text, resync_report(result))
-            self._subtitle_last_output = result.subtitle
-            self.subtitle_open_button.configure(state='normal')
-            self.subtitle_say('Ready', ('완료 · 고친 곳 %d · 원래 자막은 %s' % (len(result.fixes) + (
-                1 if result.sync is not None and (result.sync.offset_ms or result.sync.splits
-                                                  or result.sync.speed != 1.0) else 0), result.kept.name))
-                              if result.changed else '완료 · 고칠 곳이 없어 자막을 그대로 두었습니다.', log=True)
+            reports = (['결과 폴더: %s (원본 폴더는 그대로)' % batch.output] if batch.output else [])
+            reports += [('■ %s\n' % path.name if len(files) > 1 else '') + review_report(result)
+                        for path, result in batch.results]
+            if batch.failed:
+                reports.append('실패한 파일\n' + '\n'.join('  %s — %s' % (path.name, friendly(exc))
+                                                       for path, exc in batch.failed))
+            if batch.skipped:
+                reports.append('이미 검수해 둔 파일 (%d)\n' % len(batch.skipped) + '\n'.join(
+                    '  ' + path.name for path, _done in batch.skipped[:200]))
+            set_text(self.subtitle_report_text, '\n\n'.join(reports))
+            if batch.results:
+                last = batch.results[-1][1]
+                self._subtitle_last_output = batch.output or (last.translated_outputs or last.outputs or (None,))[0]
+                self.subtitle_open_button.configure(state='normal' if self._subtitle_last_output else 'disabled')
+                set_text(self.subtitle_preview_text, last.text[:20000])
+                if last.translated_text:
+                    set_text(self.subtitle_translated_text, last.translated_text[:20000])
+            fixed = sum(len(result.fixes) for _p, result in batch.results)
+            self.subtitle_say('Failed' if batch.failed and not batch.results else 'Ready',
+                              '검수 완료 · 자막 %d개 · 고친 곳 %d%s%s' % (
+                                  len(batch.results), fixed, ' · 번역까지' if translate else '',
+                                  (' · 실패 %d' % len(batch.failed)) if batch.failed else ''),
+                              log=True, level='error' if batch.failed and not batch.results else 'info')
             self.subtitle_tabs.select(2)
 
         def failed(exc):
             unlock()
             if isinstance(exc, InterruptedError):
-                self.subtitle_say('Waiting', '중단했습니다. 자막은 바꾸지 않았습니다.', log=True)
+                self.subtitle_say('Waiting', '중단했습니다. 끝낸 파일의 결과는 남아 있습니다.', log=True)
             else:
-                self.subtitle_say('Failed', '자막 다시 맞추기 실패: ' + friendly(exc), log=True, level='error')
+                self.subtitle_say('Failed', '기존 자막 검수 실패: ' + friendly(exc), log=True, level='error')
         if not self.run_task('tools.subtitles', work, done, mutate=False, long=True, announce=False, error=failed):
             unlock()
 
@@ -587,9 +635,11 @@ class SubtitleController:
         self.schedule_subtitle_save()
 
     def choose_subtitle_files(self):
-        values = filedialog.askopenfilenames(parent=self.root, title='자막을 만들 영상·음성 파일',
-                                             initialdir=self._subtitle_start_dir(),
-                                             filetypes=[('영상·음성', MEDIA_PATTERN), ('모든 파일', '*.*')])
+        reviewing = self.subtitle_reviewing()
+        values = filedialog.askopenfilenames(
+            parent=self.root, title='검수할 자막 파일' if reviewing else '자막을 만들 영상·음성 파일',
+            initialdir=self._subtitle_start_dir(),
+            filetypes=[('자막', '*.srt *.vtt') if reviewing else ('영상·음성', MEDIA_PATTERN), ('모든 파일', '*.*')])
         if values:
             self._remember_subtitle_dir(Path(values[0]).parent)
             self._subtitle_files = [Path(value) for value in values]
@@ -605,6 +655,8 @@ class SubtitleController:
             self.analyze_subtitle_input()
 
     def analyze_subtitle_input(self, keep=False):
+        if self.subtitle_reviewing():
+            return self._analyze_review_input(keep)
         raw = self.subtitle_path.get().strip()
         if not keep:
             path = Path(raw)
@@ -671,12 +723,26 @@ class SubtitleController:
                     folder.name, language_code(self.subtitle_target.get()),
                     ' · 파일 이름 번역' if self.subtitle_translate_name.get() else '',
                     ' · 폴더 이름 번역' if self.subtitle_translate_dirs.get() else '')
+        if self.subtitle_reviewing():
+            folder = Path(self.subtitle_path.get().strip())
+            text = ('기존 자막 검수: 왼쪽에서 자막 파일(.srt·.vtt)이나 폴더를 고르세요. 이름이 같은 영상·음성이 있으면 '
+                    '싱크까지 맞춥니다.' if not files else
+                    ('→ 결과 폴더 "%s.%s"에 검수한 자막%s과 영상·음성 사본을 같은 구조로 둡니다. 원본 폴더는 그대로입니다.' % (
+                        folder.name, language_code(self.subtitle_target.get()), '·번역 자막' if translate else ''))
+                    if folder.is_dir() else
+                    '→ 자막을 그 자리에서 고치고(원래 자막은 "이름.og.srt"로 보관)%s' % (
+                        ', 번역 자막은 옆에 "이름.%s.srt"로 둡니다.' % language_code(self.subtitle_target.get())
+                        if translate else '.'))
         self.subtitle_destination.configure(text=text)
         self.update_subtitle_script_summary()
         if not self.runner.busy('tools.subtitles'):
             ready = bool(files and self.subtitle_model.get() and getattr(self, '_speech_engine', None)
                          and self._speech_engine.builds and not self._subtitle_management_busy()
                          and (not translate or self.subtitle_llm.get()))
+            if self.subtitle_reviewing():
+                # 검수만이면 인식 엔진이 없어도 된다(싱크는 엔진·모델이 있을 때만)
+                ready = bool(files and not self._subtitle_management_busy()
+                             and (not translate or self.subtitle_llm.get()))
             self.subtitle_start_button.configure(state='normal' if ready else 'disabled')
 
     def open_subtitle_folder(self):
@@ -718,6 +784,8 @@ class SubtitleController:
     def start_subtitles(self):
         if self.runner.busy('tools.subtitles') or self._subtitle_management_busy():
             return
+        if self.subtitle_reviewing():
+            return self.start_subtitle_review()
         files = list(getattr(self, '_subtitle_files', []))
         if not files or not self.subtitle_model.get():
             self.subtitle_say('Failed', '파일과 인식 모델을 먼저 선택하세요.')

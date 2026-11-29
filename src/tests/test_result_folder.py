@@ -103,3 +103,72 @@ def test_the_translation_screen_folder_also_copies_media_and_can_translate_folde
     assert {'시즌 1/첫 화.wav', '시즌 1/첫 화.srt', '시즌 1/부록/마지막 화.wav', 'trailer.wav'} <= set(tree)
     assert any(name.startswith('시즌 1/') and name.endswith('.txt') for name in tree)   # 문서도 번역된 폴더에
     assert not any(name.startswith('season 1/') for name in tree)
+
+
+# ── 기존 자막 검수 → 번역(폴더 단위) ──
+def test_existing_subtitles_in_a_folder_are_reviewed_then_translated_into_the_result_folder(tmp_path, fake_engine):
+    from core.tools.subtitles import Cue, parse, to_srt
+    from services.tools.subtitles import Options, Translate, scan_subtitles
+    folder = tmp_path / 'show'
+    (folder / 'extra').mkdir(parents=True)
+    _wav(folder / 'ep1.wav')
+    (folder / 'ep1.srt').write_text(to_srt([Cue(5000, 6980, ('Hello and welcome to the show.',)),
+                                            Cue(6980, 9950, ('Today we talk about subtitles, and why rules matter.',))]),
+                                    encoding='utf-8')
+    (folder / 'extra' / 'notes.srt').write_text(to_srt([Cue(0, 1200, ('So we went',)),
+                                                       Cue(1300, 2600, ('to the market.',))]), encoding='utf-8')
+    before = _tree(folder)
+    service = _service(tmp_path, fake_engine, FakeTranslator())
+    batch = service.review_many(scan_subtitles(folder), Options(model='large-v3-turbo', quality='fast'),
+                                translate=Translate(target='한국어', model='m:1'), folder=folder)
+    out = tmp_path / 'show.ko'
+    assert batch.output == out and len(batch.results) == 2 and not batch.failed
+    assert _tree(folder) == before                                       # 원본 폴더는 그대로
+    assert _tree(out) == ['ep1.en.srt', 'ep1.srt', 'ep1.wav', 'extra/notes.en.srt', 'extra/notes.srt']
+    synced = parse((out / 'ep1.en.srt').read_text(encoding='utf-8-sig'))
+    assert synced[0].start <= 200                                        # 영상이 있으면 싱크까지
+    assert parse((out / 'extra' / 'notes.en.srt').read_text(encoding='utf-8-sig'))[0].text == \
+        'So we went to the market.'                                      # 검수(조각 합치기) 뒤에 번역
+    assert '번역된 문장' in (out / 'extra' / 'notes.srt').read_text(encoding='utf-8-sig')
+    again = service.review_many(scan_subtitles(folder), Options(model='large-v3-turbo', quality='fast'),
+                                translate=Translate(target='한국어', model='m:1'), folder=folder)
+    assert not again.results and len(again.skipped) == 2                 # 다시 실행하면 건너뛴다
+
+
+def test_reviewing_without_translation_only_writes_reviewed_subtitles(tmp_path, fake_engine):
+    from core.tools.subtitles import Cue, to_srt
+    from services.tools.subtitles import Options, scan_subtitles
+    folder = tmp_path / 'docs'
+    folder.mkdir()
+    (folder / 'a.srt').write_text(to_srt([Cue(0, 1200, ('So we went',)), Cue(1300, 2600, ('to the market.',))]),
+                                  encoding='utf-8')
+    (folder / 'a.og.srt').write_text('old', encoding='utf-8')            # 보관본은 다시 검수하지 않는다
+    assert [path.name for path in scan_subtitles(folder)] == ['a.srt']
+    batch = _service(tmp_path, fake_engine).review_many(scan_subtitles(folder), None, sync=False, folder=folder)
+    assert _tree(batch.output) == ['a.srt']
+
+
+def test_new_subtitles_are_reviewed_before_they_are_translated(tmp_path, fake_engine):
+    from services.tools.subtitles import Options, Translate
+    translator = FakeTranslator()
+    result = _service(tmp_path, fake_engine, translator).make(
+        _wav(tmp_path / 'clip.wav'), Options(model='large-v3-turbo', quality='fast'),
+        translate=Translate(target='한국어', model='m:1'))
+    assert result.translated_outputs                                     # 검수한 자막으로 이어서 번역
+    off = _service(tmp_path / 'off', fake_engine).make(_wav(tmp_path / 'off.wav'),
+                                                       Options(model='large-v3-turbo', quality='fast', auto_review=False))
+    assert off.fixes == ()
+
+
+def test_a_single_subtitle_is_fixed_in_place_and_translated_beside_it(tmp_path, fake_engine):
+    from core.tools.subtitles import Cue, parse, to_srt
+    from services.tools.subtitles import Translate
+    path = tmp_path / 'notes.srt'
+    path.write_text(to_srt([Cue(0, 1200, ('So we went',)), Cue(1300, 2600, ('to the market.',))]), encoding='utf-8')
+    batch = _service(tmp_path, fake_engine, FakeTranslator()).review_many(
+        [path], None, sync=False, translate=Translate(target='한국어', model='m:1', main_name=True))
+    result = batch.results[0][1]
+    assert parse(path.read_text(encoding='utf-8-sig'))[0].text == 'So we went to the market.'
+    assert (tmp_path / 'notes.og.srt').exists()                         # 원래 자막은 보관
+    assert result.translated_outputs == (tmp_path / 'notes.ko.srt',)    # 제자리 검수 자막과 겹치지 않는 이름
+    assert result.fixes and result.outputs == (path,)
