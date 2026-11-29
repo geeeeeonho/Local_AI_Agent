@@ -10,7 +10,7 @@ from threading import Event
 from tkinter import filedialog
 
 from core.tools import speech
-from services.tools.subtitles import Options, Translate
+from services.tools.subtitles import Options, Translate, language_code
 from .subtitle_view import FORMATS, LINES, MEDIA_PATTERN, MODEL_LABELS, QUALITIES
 from .translation_view import STYLES
 from .widgets import set_status, set_text, finished_level
@@ -90,7 +90,7 @@ def report_text(result):
             lines.append('대본에 없는 말 %d곳은 인식한 글로 채움: %s' % (
                 len(unscripted), ', '.join(_clock(start) for start, _end in unscripted[:20])))
     if getattr(result, 'renamed_from', None):
-        lines.append('파일 이름 번역: %s → %s' % (result.renamed_from.name, result.source.name))
+        lines.append('파일 이름 번역(원본은 그대로): %s → 사본 %s' % (result.renamed_from.name, result.source.name))
     for kept in getattr(result, 'set_aside', ()):
         lines.append('기존 자막은 이름을 바꿔 보관: ' + str(kept))
     if result.translation_skipped:
@@ -234,6 +234,7 @@ class SubtitleController:
                 'model': self.subtitle_model, 'translate': self.subtitle_translate,
                 'target': self.subtitle_target, 'llm': self.subtitle_llm, 'style': self.subtitle_style,
                 'main_name': self.subtitle_main_name, 'translate_name': self.subtitle_translate_name,
+                'translate_dirs': self.subtitle_translate_dirs,
                 'quality': self.subtitle_quality, 'vad': self.subtitle_vad,
                 'keep_sounds': self.subtitle_keep_sounds, 'gpu': self.subtitle_gpu,
                 'sensitive_vad': self.subtitle_sensitive}
@@ -662,8 +663,14 @@ class SubtitleController:
             text = '→ 결과: %s%s · %s%s' % (
                 names, (' (파일 %d개 모두 각 원본 옆)' % len(files)) if len(files) > 1 else '',
                 '대본 사용: 같은 이름의 기존 자막은 "이름.<언어>"로 보관' if script else '이미 자막이 있는 파일은 건너뜀',
-                ' · 영상·음성 이름도 번역(이미 번역 언어면 그대로)' if translate and self.subtitle_translate_name.get()
+                ' · 영상·음성 이름도 번역(사본, 원본은 그대로)' if translate and self.subtitle_translate_name.get()
                 else '')
+            folder = Path(self.subtitle_path.get().strip())
+            if translate and folder.is_dir():
+                text = '→ 결과 폴더 "%s.%s"에 같은 구조로 원어·번역 자막과 영상·음성 사본을 정리합니다%s%s. 원본 폴더는 그대로 둡니다.' % (
+                    folder.name, language_code(self.subtitle_target.get()),
+                    ' · 파일 이름 번역' if self.subtitle_translate_name.get() else '',
+                    ' · 폴더 이름 번역' if self.subtitle_translate_dirs.get() else '')
         self.subtitle_destination.configure(text=text)
         self.update_subtitle_script_summary()
         if not self.runner.busy('tools.subtitles'):
@@ -768,11 +775,21 @@ class SubtitleController:
 
         stop = lambda: self._subtitle_cancel.is_set() or self.runner.cancel.is_set()
 
+        # 화면 값은 작업 스레드가 아니라 여기(화면 스레드)에서 읽어 둔다.
+        folder = Path(self.subtitle_path.get().strip())
+        translate_dirs = self.subtitle_translate_dirs.get()
+
         def work():
             job = translate
             if job is not None:            # [파일 번역]의 고정 용어집을 자막 번역에도 쓴다
                 glossary = self.services.settings.translation_preferences().get('glossary', '')
                 job = replace(job, glossary=glossary)
+            if job is not None and folder.is_dir():
+                # 폴더 + 번역: 원본 폴더는 그대로, 옆의 '폴더명.<번역 언어>'에 자막·영상 사본을 정리한다.
+                return self.services.subtitles.make_folder(folder, options, translate=job,
+                                                           translate_dirs=translate_dirs,
+                                                           progress=progress, on_file=on_file, cancelled=stop,
+                                                           on_text=on_text)
             return self.services.subtitles.make_many(files, options, translate=job, progress=progress,
                                                      on_file=on_file, cancelled=stop, on_text=on_text)
 
@@ -785,7 +802,7 @@ class SubtitleController:
             self.set_subtitle_progress(1.0, '파일 %d개' % len(batch.results) if len(files) > 1 else '')
             if batch.results:
                 last = batch.results[-1][1]
-                self._subtitle_last_output = (last.translated_outputs or last.outputs)[0]
+                self._subtitle_last_output = getattr(batch, 'output', None) or (last.translated_outputs or last.outputs)[0]
                 self.subtitle_open_button.configure(state='normal')
                 set_text(self.subtitle_preview_text, last.text[:20000])
                 set_text(self.subtitle_translated_text, last.translated_text[:20000] or
@@ -793,6 +810,8 @@ class SubtitleController:
                           '[번역 자막도 함께 만들기]를 켜면 번역 자막이 표시됩니다.'))
                 reports = [report_text(result) if len(batch.results) == 1 else
                            '■ %s\n%s' % (path.name, report_text(result)) for path, result in batch.results]
+                if getattr(batch, 'output', None):
+                    reports.insert(0, '결과 폴더: %s (원본 폴더는 그대로)' % batch.output)
                 if batch.failed:
                     reports.append('실패한 파일\n' + '\n'.join('  %s — %s' % (path.name, friendly(exc))
                                                            for path, exc in batch.failed))

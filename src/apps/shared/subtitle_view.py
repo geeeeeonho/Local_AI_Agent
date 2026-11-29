@@ -32,6 +32,7 @@ def _variables(w):
     w.subtitle_translate = tk.BooleanVar(master=root, value=False)
     w.subtitle_main_name = tk.BooleanVar(master=root, value=True)
     w.subtitle_translate_name = tk.BooleanVar(master=root, value=False)
+    w.subtitle_translate_dirs = tk.BooleanVar(master=root, value=False)
     w.subtitle_target = tk.StringVar(master=root, value='한국어')
     w.subtitle_llm = tk.StringVar(master=root)
     w.subtitle_style = tk.StringVar(master=root, value='자연스러운 번역')
@@ -195,8 +196,11 @@ def build(parent, w, toolbar=None):
            '번역 자막이 "영상.srt"가 되어 재생기가 바로 불러오고, 원어 자막은 "영상.<원어>.srt"(예: 영상.ja.srt)로 '
            '저장합니다. 끄면 원어 자막이 "영상.srt", 번역 자막이 "영상.<번역 언어>.srt"입니다.')
     _check(w.subtitle_translate_options, '영상·음성 파일 이름도 번역', w.subtitle_translate_name,
-           '영상·음성 파일 이름을 번역 언어로 바꾸고 자막도 그 이름을 씁니다(재생기가 자막을 그대로 불러옴). '
-           '이름 속 번호·코드는 그대로 두고, 이미 번역 언어인 이름은 바꾸지 않습니다. 바꾼 이름은 검토 내역에 적습니다.')
+           '번역 이름의 영상·음성 사본을 만들고 자막도 그 이름을 씁니다(재생기가 자막을 그대로 불러옴). 원본은 그대로 '
+           '둡니다. 이름 속 번호·코드는 그대로 두고, 이미 번역 언어인 이름은 바꾸지 않습니다.')
+    _check(w.subtitle_translate_options, '폴더 이름도 번역', w.subtitle_translate_dirs,
+           '폴더를 고른 경우: 결과는 원본 옆 "폴더명.<번역 언어>" 폴더에 같은 구조로 정리되고(원본 폴더는 그대로), '
+           '그 안의 하위 폴더 이름도 번역합니다.')
     w.subtitle_translate.trace_add('write', lambda *_: w.toggle_subtitle_translation())
 
     w.subtitle_advanced_button = ttk.Button(body, text='고급 설정 ▸', command=w.toggle_subtitle_advanced)
@@ -245,7 +249,8 @@ def build(parent, w, toolbar=None):
     set_text(w.subtitle_translated_text, '[번역 자막도 함께 만들기]를 켜면 번역 자막이 표시됩니다.')
     set_text(w.subtitle_report_text, '확인이 필요한 자막(인식 확신도 낮음, 읽기 속도 빠름)과 '
                                      '자동으로 지운 반복·환각 문장을 보여 줍니다.')
-    for variable in (w.subtitle_path, w.subtitle_script, w.subtitle_translate_name, w.subtitle_model, w.subtitle_translate, w.subtitle_llm, w.subtitle_main_name,
+    for variable in (w.subtitle_path, w.subtitle_script, w.subtitle_translate_name, w.subtitle_translate_dirs,
+                     w.subtitle_model, w.subtitle_translate, w.subtitle_llm, w.subtitle_main_name,
                      w.subtitle_target, w.subtitle_format, w.subtitle_language):
         variable.trace_add('write', lambda *_: w.update_subtitle_destination())
     w.toggle_subtitle_translation()

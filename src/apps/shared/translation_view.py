@@ -31,6 +31,7 @@ def _variables(w):
     w.translation_precise=tk.BooleanVar(master=w.root,value=False)
     w.translation_shared=tk.BooleanVar(master=w.root,value=True)
     w.translation_translate_name=tk.BooleanVar(master=w.root,value=False)
+    w.translation_translate_dirs=tk.BooleanVar(master=w.root,value=False)
     # 파일을 고를 때마다 정한다: 자막·영상·음성·폴더는 켬, 일반 문서는 끔(저장하지 않는 파일별 선택)
     w.translation_main_name=tk.BooleanVar(master=w.root,value=True)
     w.translation_progress=tk.DoubleVar(master=w.root,value=0)
@@ -128,6 +129,9 @@ def build(parent,w,toolbar=None):
            '결과 파일 이름을 번역합니다(예: 霧の旧市街.json → 안개의 구시가지.json). 이름 속 번호·코드는 그대로 두고, '
            '폴더는 파일 이름만 바꿉니다(하위 폴더 이름은 그대로). 켜면 "번역본을 원본 이름으로 저장"은 '
            '일반 파일에 쓰지 않고 원본은 그대로 둡니다.')
+    _check(options,'폴더 이름도 번역',w.translation_translate_dirs,
+           '폴더를 고른 경우: 결과 폴더("폴더명.ko") 안의 하위 폴더 이름도 번역합니다. 원본 폴더는 그대로 둡니다. '
+           '영상·음성은 결과 폴더에 사본(이름 번역을 켜면 번역 이름)과 자막을 함께 둡니다.')
     _check(options,'중단한 번역 이어하기',w.translation_resume,'같은 파일·설정이면 완료한 부분부터 다시 시작합니다.')
     _check(options,'실패한 구간은 원문 유지',w.translation_keep_failed,
            '끝까지 검증을 통과하지 못한 줄만 원문으로 두고 계속합니다. 완료 후 줄 번호를 알려 줍니다.')

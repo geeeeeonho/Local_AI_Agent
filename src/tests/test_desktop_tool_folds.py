@@ -231,3 +231,25 @@ def test_review_only_runs_without_a_media_file(ui, tmp_path, fake_engine):
          timeout=10)
     assert parse(path.read_text(encoding='utf-8-sig'))[0].text == 'So we went to the market.'
     assert '앞 자막과 합침' in w.subtitle_report_text.get('1.0', 'end')
+
+
+def test_a_folder_with_translation_goes_to_a_result_folder_from_the_screen(ui, tmp_path, fake_engine):
+    w, svc, _ = ui
+    svc.subtitles.engine = fake_engine
+    svc.subtitles.translator = FakeTranslator()
+    svc.translator.local_models = lambda: ['gemma4:12b']
+    w.navigate('tools'); w.open_tool('subtitles')
+    pump(w, lambda: w.subtitle_model.get() != '', timeout=5)
+    folder = tmp_path / 'show'; folder.mkdir()
+    _wav(folder / 'ep1.wav')
+    w.subtitle_path.set(str(folder)); w.analyze_subtitle_input()
+    w.subtitle_translate.set(True)
+    pump(w, lambda: w.subtitle_llm.get() == 'gemma4:12b' and str(w.subtitle_start_button['state']) == 'normal',
+         timeout=5)
+    assert '"show.ko"' in w.subtitle_destination.cget('text') and '원본 폴더는 그대로' in w.subtitle_destination.cget('text')
+    w.start_subtitles()
+    out = tmp_path / 'show.ko'
+    pump(w, lambda: not w.runner.busy('tools.subtitles') and (out / 'ep1.wav').exists(), timeout=15)
+    assert sorted(p.name for p in folder.iterdir()) == ['ep1.wav']            # 원본 폴더에는 아무것도 생기지 않는다
+    assert {'ep1.srt', 'ep1.en.srt', 'ep1.wav'} <= {p.name for p in out.iterdir()}
+    pump(w, lambda: '결과 폴더' in w.subtitle_report_text.get('1.0', 'end'), timeout=5)
