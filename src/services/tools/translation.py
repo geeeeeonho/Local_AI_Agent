@@ -461,14 +461,34 @@ def _foreign_names(doc,target):
     return names
 
 
+def _usable_term(memory,source,value):
+    """모델이 정한 용어 번역이 번역 언어로 쓰였는가(줄 검수와 같은 기준).
+
+    용어집의 번역은 검수에서 '허용 표기'가 되고 프롬프트로 '이 표기를 써라'고 지시된다. 실측: 긴 문서에서
+    모델이 '明镜库 → 명경고(明镜库)'·'林见微 → Lin Jianwei'처럼 원문 문자나 다른 언어를 넣은 용어를 한 번
+    익히면, 그 이름은 문서 끝까지 원어로 남는데도 검수·조각 복구가 모두 정상으로 보았다."""
+    try:
+        check_output(source,value,getattr(memory,'source_language',''),getattr(memory,'target',''))
+    except ReviewError:
+        return False
+    return True
+
+
+def _drop_unusable_terms(memory):
+    """계획·체크포인트·폴더 메모리에서 이어받은 용어 중 쓸 수 없는 것을 뺀다. 사용자 용어집은 그대로 둔다.
+    뺀 용어 수를 돌려준다."""
+    enforced=getattr(memory,'enforced',{}) or {}
+    bad=[key for key,value in memory.terms.items()
+         if key not in enforced and not _usable_term(memory,key,value)]
+    for key in bad:
+        del memory.terms[key]
+    return len(bad)
+
+
 def _translate_names(client,model,names,memory,target):
     """화자 이름표를 한 번에 번역한다(문서당 요청 1회, 같은 이름은 항상 같은 번역). 실패한 이름은 원문 유지."""
     def usable(name,value):
-        try:
-            check_output(name,value,getattr(memory,'source_language',''),getattr(memory,'target',''))
-        except ReviewError:
-            return False
-        return True
+        return _usable_term(memory,name,value)
     # 기억된 용어도 같은 기준으로 거른다. 실측: 모델이 '林见微 → Lin Jianwei'처럼 용어를 영어로 익히면
     # 줄 검수는 그 용어를 거부하는데도 이름표에는 그대로 들어가 저장 직전 검사에서 파일 전체가 막혔다.
     known={name:memory.terms[name] for name in names if memory.terms.get(name) and usable(name,memory.terms[name])}
@@ -672,7 +692,8 @@ def _learn_terms(memory,learned,items,values):
         key,value=key.strip(),value.strip()
         if not (2<=len(key)<=40 and 1<=len(value)<=60) or key in memory.terms or key==value:
             continue
-        if key in source and value in output and '__LOCALAI_KEEP_' not in key+value:
+        if key in source and value in output and '__LOCALAI_KEEP_' not in key+value \
+                and _usable_term(memory,key,value):
             memory.terms[key]=value
 
 
@@ -1370,6 +1391,8 @@ class TranslationService:
             memory.think=bool(precise)
             memory.target=LANGUAGES[target] if self.check_language else ''
             memory.source_language=source_name
+            if memory.target and _drop_unusable_terms(memory):
+                checkpoint.save_memory(memory)
             # 용어집에 있는 식별자 모양 고유명사(LUMEN_PROJECT)는 문장 속에서만 쓰였다면 번역한다.
             # 시스템 값 자리(status=…, 状態: …, [ … ])에 한 번이라도 쓰인 식별자는 계속 보호한다.
             allow=frozenset(user_terms)|frozenset(
