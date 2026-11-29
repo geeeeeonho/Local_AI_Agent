@@ -265,10 +265,22 @@ Ollama는 LocalAI의 **로컬 모델 중계기**입니다. 모델 API는 Ollama�
 **설치 위치** — `C:\LocalAI\ollama`. 공식 설치기를 사용할 수 있으면
 `OllamaSetup.exe /DIR=C:\LocalAI\ollama /VERYSILENT /NORESTART`로 설치하고,
 실패할 때만 같은 폴더에 포터블 배포본을 사용합니다. Ollama Windows 앱이 만드는
-로그인 자동시작(`Ollama.lnk`)은 설치 뒤 제거합니다. LocalAI가 필요할 때 공용
-`ollama.exe`를 직접 관리하므로 Windows 로그인 때 별도 Tray가 먼저 11434를 잡지
-않게 하기 위해서입니다. 시스템에 사용자가 별도로 설치해 둔 Ollama 파일은 자동으로
-삭제하거나 옮기지 않습니다.
+로그인 자동시작(`Ollama.lnk`)은 설치 뒤 **모든 계정에서** 제거합니다. LocalAI가
+필요할 때 공용 `ollama.exe`를 직접 관리하므로, 어느 계정이든 로그인 때 그 계정의
+Tray가 자기 모델 폴더로 11434를 먼저 잡지 않게 하기 위해서입니다. 시스템에 사용자가
+별도로 설치해 둔 Ollama 파일은 자동으로 삭제하거나 옮기지 않으며, 열면 그대로
+실행됩니다.
+
+**시스템 PATH** — 설치 시 `C:\LocalAI\ollama`를 시스템 PATH 맨 앞에 넣습니다.
+공식 설치기는 계정별이라 설치한 계정의 PATH에만 자신을 넣으므로, 다른 계정에서
+`ollama`를 직접 실행하는 프로그램(이미지 번역기, 스크립트, `ollama serve`)은
+Ollama를 찾지 못하거나 그 계정이 따로 설치한 Ollama를 찾았습니다. Windows는 시스템
+PATH를 계정 PATH보다 앞에 두므로 모든 계정이 공용 실행 파일을 먼저 찾습니다.
+`setx`는 1024자에서 값을 자르므로 레지스트리 값을 직접 고칩니다.
+
+시스템 PATH, 시스템 범위 `OLLAMA_MODELS`, 다른 계정의 자동시작 제거는 관리자 권한이
+필요하므로 **관리자 계정의 설치/복구**(`RUN.bat --install`)에서 적용됩니다. LocalAI를
+실행하는 것만으로는 바뀌지 않으며, 권한이 없으면 경고만 남기고 설치는 계속됩니다.
 
 **모델 위치** — `C:\LocalAI\models`. LocalAI가 띄우는 Ollama에는 항상
 `OLLAMA_MODELS`를 이 경로로 넘깁니다. 설치 시에는 가능한 경우 시스템 범위
