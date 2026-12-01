@@ -1296,7 +1296,7 @@ class TranslationService:
         if source_language not in AUTO_SOURCE:
             language(source_language)       # 알 수 없는 언어면 여기서 오류
         source,encoding=read_source(path)
-        doc=prepare(source,path.suffix,kind=kind,stage=stage)
+        doc=prepare(source,path.suffix,kind=kind,stage=stage,target=CODES[target])
         if output_path:
             output=Path(output_path)
         elif translate_name:
@@ -1770,7 +1770,7 @@ class TranslationService:
         media_files=[path for path in others if media is not None and path.suffix.lower() in media.suffixes]
         others=[path for path in others if path not in media_files]
         if not files and not media_files:
-            raise ValueError('No translatable files (TXT/JSON/MD/SRT/VTT) in the folder')
+            raise ValueError('No translatable files (TXT/JSON/MD/SRT/VTT/CSV/TSV) in the folder')
         if len(files)>MAX_FOLDER_FILES:
             raise ValueError('Too many files in the folder (%d maximum)'%MAX_FOLDER_FILES)
         output.mkdir(parents=True,exist_ok=True)

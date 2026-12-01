@@ -163,7 +163,7 @@ class TranslationController:
     def choose_translation_file(self):
         value=filedialog.askopenfilename(parent=self.root,title='번역할 파일',
               initialdir=self._translation_start_dir(),
-              filetypes=[('텍스트/JSON/자막','*.txt *.json *.md *.markdown *.srt *.vtt'),
+              filetypes=[('텍스트/JSON/CSV/자막','*.txt *.json *.csv *.tsv *.md *.markdown *.srt *.vtt'),
                          ('영상·음성 (자막을 만든 뒤 번역)',MEDIA_PATTERN),
                          ('모든 파일','*.*')])
         if value:
