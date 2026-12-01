@@ -8,10 +8,11 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import bilingual
+from . import bilingual, encodings, xlsx
 
-SUPPORTED = frozenset({'.txt', '.json', '.md', '.markdown', '.srt', '.vtt', '.csv', '.tsv'})
-TABLES = frozenset({'.csv', '.tsv'})
+SUPPORTED = frozenset({'.txt', '.json', '.md', '.markdown', '.srt', '.vtt', '.csv', '.tsv', '.xlsx'})
+TABLES = frozenset({'.csv', '.tsv', '.xlsx'})
+WORKBOOK = 'xlsx'      # read_source가 돌려주는 '인코딩': 본문은 통합 문서의 보기 텍스트(core.tools.xlsx)
 TYPES = frozenset({'auto', 'general', 'novel', 'script', 'subtitle', 'code', 'structured'})
 MAX_SOURCE_BYTES = 32 * 1024 * 1024
 MAX_UNIT_CHARS = 1400
@@ -606,16 +607,36 @@ def prepare(source: str, suffix: str, *, kind='auto', stage=False, target: str =
             raise ValueError('Invalid or excessively nested JSON') from exc
         segments = parser.result
     elif suffix in TABLES:
-        sep, fills = bilingual.csv_fills(source, suffix, target=target, key_skip=_key_skip, value_skip=_value_skip)
-        if len(fills) > MAX_SEGMENTS:
-            raise ValueError('Document contains too many CSV cells to translate')
-        segments = [Segment(fill.start, fill.end, fill.text, speaker=fill.speaker, replaces=fill.replaces,
-                            cell=sep, quoted=fill.quoted) for fill in fills]
+        segments = []
+        for offset, text, sep in _tables(source, suffix):
+            sep, fills = bilingual.csv_fills(text, suffix, target=target, key_skip=_key_skip,
+                                             value_skip=_value_skip, sep=sep)
+            segments += [Segment(offset + fill.start, offset + fill.end, fill.text, speaker=fill.speaker,
+                                 replaces=fill.replaces, cell=sep, quoted=fill.quoted) for fill in fills]
+            if len(segments) > MAX_SEGMENTS:
+                raise ValueError('Document contains too many table cells to translate')
     else:
         labels = []
         segments = _plain(source, suffix, stage, selected, labels)
         return Document(source, suffix, detected, selected, tuple(segments), tuple(labels))
     return Document(source, suffix, detected, selected, tuple(segments))
+
+
+def _tables(source: str, suffix: str):
+    """표 문서의 블록: [(시작 위치, CSV 텍스트, 구분자)]. 통합 문서는 시트마다 한 블록(쉼표 구분)."""
+    if suffix == '.xlsx':
+        return [(offset, text, ',') for offset, text in xlsx.blocks(source)]
+    return [(0, source, bilingual.delimiter(source, suffix))]
+
+
+def _table_values(source: str, suffix: str):
+    """표 문서의 (블록별 줄마다 칸 수, 모든 칸 값)."""
+    shape, values = [], []
+    for _offset, text, sep in _tables(source, suffix):
+        rows = bilingual.parse(text, sep)
+        shape.append([len(row) for row in rows])
+        values += [cell.value for row in rows for cell in row]
+    return shape, values
 
 
 def protect(text: str, allow=(), cjk=False, times=False):
@@ -727,6 +748,8 @@ def render(doc: Document, outputs: list[str], names: dict | None = None) -> str:
         if segment.json_string:
             pieces.append(json.dumps(translated, ensure_ascii=False))
         elif segment.cell:
+            if doc.suffix == '.xlsx':
+                translated = xlsx.XML_ILLEGAL.sub('', translated)    # 셀에 쓸 수 없는 제어 문자
             pieces.append(bilingual.encode_cell(translated, segment.cell, segment.quoted))
         else:
             pieces.append(translated)
@@ -749,10 +772,8 @@ def render(doc: Document, outputs: list[str], names: dict | None = None) -> str:
         if not same(old, new):
             raise ValueError('Translation modified the JSON structure')
     elif doc.suffix in TABLES:
-        sep = bilingual.delimiter(doc.source, doc.suffix)
-        if [len(row) for row in bilingual.parse(doc.source, sep)] != \
-                [len(row) for row in bilingual.parse(result, sep)]:
-            raise ValueError('Translation modified the CSV structure')
+        if _table_values(doc.source, doc.suffix)[0] != _table_values(result, doc.suffix)[0]:
+            raise ValueError('Translation modified the table structure')
     return result
 
 
@@ -764,35 +785,18 @@ def read_source(path: Path, limit=MAX_SOURCE_BYTES):
         raw = input_file.read(limit + 1)
     if len(raw) > limit:
         raise ValueError('Source file is too large (32 MiB maximum)')
-    if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
-        try:
-            return raw.decode('utf-16'), 'utf-16'
-        except UnicodeDecodeError as exc:
-            raise ValueError('Invalid UTF-16 text') from exc
-    if b'\x00' in raw:
-        raise ValueError('Binary file or unsupported UTF-16 without BOM')
-    try:
-        value = raw.decode('utf-8-sig')
-        return value, ('utf-8-sig' if raw.startswith(b'\xef\xbb\xbf') else 'utf-8')
-    except UnicodeDecodeError:
-        pass
-    try:
-        value = raw.decode('cp949')
-    except UnicodeDecodeError as exc:
-        raise ValueError('Cannot decode file as UTF-8 or CP949') from exc
-    # Shift-JIS 등도 CP949로 "해독"되지만 대부분 잘 쓰지 않는 확장 음절이 된다.
-    # 실제 한국어 문서는 한글 비율이 높고, 음절 대부분이 KS X 1001(EUC-KR) 상용 음절이다.
-    wide = [x for x in value if ord(x) > 127]
-    hangul = [x for x in wide if '\uac00' <= x <= '\ud7a3' or '\u3131' <= x <= '\u318e']
-    def common(char):
-        # CPython euc_kr은 비상용 음절을 8바이트 조합형으로 인코딩하므로 2바이트만 상용 음절이다.
-        try:
-            return len(char.encode('euc_kr')) == 2
-        except UnicodeEncodeError:
-            return False
-    if wide and (len(hangul) / len(wide) < .6 or sum(map(common, hangul)) / max(1, len(hangul)) < .9):
-        raise ValueError('Cannot determine the text encoding; save the file as UTF-8 and retry')
-    return value, 'cp949'
+    if path.suffix.lower() == '.xlsx':
+        return xlsx.read(raw), WORKBOOK
+    # UTF-8/UTF-16(BOM 유무)과 레거시(CP949·Shift-JIS·EUC-JP·GBK·Big5·CP1252)를 내용으로 판별한다.
+    return encodings.decode(raw)
+
+
+def output_bytes(doc: Document, text: str, encoding: str, source_path: Path) -> bytes:
+    """번역 결과를 파일에 쓸 바이트. 통합 문서는 원본에 바뀐 셀만 써 넣고, 레거시 인코딩 원본은
+    번역 언어 글자를 담을 수 있게 UTF-8로 쓴다."""
+    if encoding == WORKBOOK:
+        return xlsx.write(Path(source_path).read_bytes(), doc.source, text)
+    return text.encode(encodings.output_encoding(encoding, doc.suffix))
 
 
 def _strings(value):
@@ -828,9 +832,7 @@ def verify_codes(doc: Document, output: str, allow=(), cjk=False):
     if doc.suffix == '.json':
         before, after = list(_strings(json.loads(doc.source))), list(_strings(json.loads(output)))
     elif doc.suffix in TABLES:
-        sep = bilingual.delimiter(doc.source, doc.suffix)
-        before = [cell.value for row in bilingual.parse(doc.source, sep) for cell in row]
-        after = [cell.value for row in bilingual.parse(output, sep) for cell in row]
+        before, after = _table_values(doc.source, doc.suffix)[1], _table_values(output, doc.suffix)[1]
     else:
         before, after = [doc.source], [output]
     # 번역 칸 짝: 원문은 그대로 남고 번역 칸의 기존 값이 번역문으로 바뀐다.

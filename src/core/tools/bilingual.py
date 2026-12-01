@@ -53,6 +53,9 @@ LANGUAGE_TAGS = {
 }
 TAG_LANGUAGE = {tag: code for code, tags in LANGUAGE_TAGS.items() for tag in tags}
 
+# 이것으로 시작하는 칸 값은 글이 아니다(엑셀 수식·참거짓·오류 셀). 번역하지도, 번역 칸으로 채우지도 않는다.
+# XML·일반 텍스트에 쓰이지 않는 제어 문자라 실제 값과 겹치지 않는다.
+LOCKED = '\x01'
 # 'a' 'B' 'Column1' 'col_2' 'Field3' '1': 이름만으로는 뜻을 알 수 없는 칸(내용으로 짝을 찾아도 되는 칸)
 GENERIC_NAME = re.compile(r'(?i)[a-z]|\d+|(?:col(?:umn)?|field|c)[ _-]?\d+')
 # 머리줄 칸 이름처럼 생긴 값(ASCII 낱말)
@@ -247,11 +250,13 @@ class Fill:
 
 
 def csv_fills(source: str, suffix: str, *, target: str = '',
-              key_skip: Callable[[str], bool], value_skip: Callable[[str], bool]):
+              key_skip: Callable[[str], bool], value_skip: Callable[[str], bool], sep: str | None = None):
     """(구분자, 번역 구간 목록). 원문·번역 칸 짝이 있으면 번역 칸만 채우고,
-    없으면 글이 든 칸을 제자리에서 번역한다(머리줄·식별자 칸 제외)."""
-    sep = delimiter(source, suffix)
+    없으면 글이 든 칸을 제자리에서 번역한다(머리줄·식별자 칸 제외). sep을 주면 구분자를 추측하지 않는다."""
+    sep = sep or delimiter(source, suffix)
     rows = parse(source, sep)
+    plain = value_skip
+    value_skip = lambda text: text.startswith(LOCKED) or plain(text)
     if not rows:
         return sep, []
     width = max(len(row) for row in rows)
