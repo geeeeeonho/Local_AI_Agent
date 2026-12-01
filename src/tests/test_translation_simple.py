@@ -75,10 +75,12 @@ class ParsingTests(unittest.TestCase):
     def test_full_width_colon_speaker(self):
         self.assertEqual(prepare('アリス：こんにちは\nボブ：やあ\n', '.txt').detected, 'script')
 
-    def test_non_korean_legacy_encoding_is_refused(self):
+    def test_non_korean_legacy_encoding_is_detected(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'jp.txt'
             path.write_bytes('こんにちは世界'.encode('shift_jis'))
+            self.assertEqual(read_source(path), ('こんにちは世界', 'cp932'))
+            path.write_bytes(bytes(range(256)) * 3)          # 글이 아닌 바이트열은 여전히 거부
             with self.assertRaises(ValueError):
                 read_source(path)
 

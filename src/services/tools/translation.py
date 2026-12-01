@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
-from core.tools.translation import (verify_codes, code_changes, keeps_clock_times, IDENTIFIER, system_context, SUPPORTED, Document, Piece, PROTECTED_TOKEN as _TOKEN, STRUCTURE_MARKS, prepare, protect, read_source,
+from core.tools.translation import (verify_codes, code_changes, keeps_clock_times, IDENTIFIER, system_context, SUPPORTED, Document, Piece, PROTECTED_TOKEN as _TOKEN, STRUCTURE_MARKS, prepare, protect, read_source, output_bytes,
                                     render, restore, speaker_prefix, split_masked)
 from integrations.ollama.client import OllamaClient, local_model_name
 from collections import Counter
@@ -875,12 +875,12 @@ def _assemble(doc,units,prefixes,maps,saved,names=None):
     return render(doc,outputs,names)
 
 
-def _replace(path,text,encoding):
+def _replace(path,data:bytes):
     """이 도구가 만든 결과 파일을 고쳐 쓴다(임시 파일 → 교체, 반쯤 쓴 파일이 남지 않음)."""
     fd,temp=tempfile.mkstemp(prefix='.localai-translation-',suffix='.tmp',dir=Path(path).parent)
     try:
-        with os.fdopen(fd,'w',encoding=encoding,newline='') as stream:
-            stream.write(text)
+        with os.fdopen(fd,'wb') as stream:
+            stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp,path)
@@ -888,12 +888,12 @@ def _replace(path,text,encoding):
         Path(temp).unlink(missing_ok=True)
 
 
-def _save_new(path,result,encoding):
+def _save_new(path,data:bytes):
     # 임시 파일에 쓰고 동기화한 다음 새 파일명으로 게시해 덮어쓰기 경쟁을 방지한다.
     fd,temp = tempfile.mkstemp(prefix='.localai-translation-',suffix='.tmp',dir=path.parent)
     try:
-        with os.fdopen(fd,'w',encoding=encoding,newline='') as stream:
-            stream.write(result)
+        with os.fdopen(fd,'wb') as stream:
+            stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
         try:
@@ -1296,7 +1296,7 @@ class TranslationService:
         if source_language not in AUTO_SOURCE:
             language(source_language)       # 알 수 없는 언어면 여기서 오류
         source,encoding=read_source(path)
-        doc=prepare(source,path.suffix,kind=kind,stage=stage)
+        doc=prepare(source,path.suffix,kind=kind,stage=stage,target=CODES[target])
         if output_path:
             output=Path(output_path)
         elif translate_name:
@@ -1525,7 +1525,7 @@ class TranslationService:
                 raise RuntimeError('Source file changed while translating; result was not saved')
             if output.exists():
                 raise FileExistsError('Another process has created the output file')
-            _save_new(output,output_text,'utf-8' if encoding=='cp949' else encoding)
+            _save_new(output,output_bytes(doc,output_text,encoding,path))
             success=True
             def lines(indexes):
                 return tuple(sorted({doc.source.count('\n',0,doc.segments[units[i].segment_index].start)+1
@@ -1536,7 +1536,7 @@ class TranslationService:
                                 for i,reason in remaining.items()}))
             revision={'doc':doc,'units':units,'prefixes':prefixes,'maps':maps,'complete':dict(complete),
                       'memory':memory,'names':names,'allow':allow,'cjk':cjk,'model':model,'target':target,
-                      'style':style,'encoding':'utf-8' if encoding=='cp949' else encoding,
+                      'style':style,'encoding':encoding,'source_path':path,
                       'user_terms':dict(user_terms),'alias':dict(alias)}
             return Result(output,output_text,doc.detected,doc.selected,len(units),
                           memory.summary,memory.style,dict(memory.terms),resumed,client.calls,kept,
@@ -1608,7 +1608,7 @@ class TranslationService:
         output_text=_assemble(doc,units,state['prefixes'],maps,complete,state['names'])
         verify_codes(doc,output_text,state['allow'],state['cjk'])
         output=Path(output_path) if output_path else result.output
-        _replace(output,output_text,state['encoding'])
+        _replace(output,output_bytes(doc,output_text,state['encoding'],state['source_path']))
         new_state=dict(state,complete=complete,memory=memory,user_terms=dict(memory.enforced))
         return replace(result,output=output,text=output_text,glossary=dict(memory.terms),
                        revised=len(affected),revision=new_state)
@@ -1770,7 +1770,7 @@ class TranslationService:
         media_files=[path for path in others if media is not None and path.suffix.lower() in media.suffixes]
         others=[path for path in others if path not in media_files]
         if not files and not media_files:
-            raise ValueError('No translatable files (TXT/JSON/MD/SRT/VTT) in the folder')
+            raise ValueError('No translatable files (TXT/JSON/MD/SRT/VTT/CSV/TSV/XLSX) in the folder')
         if len(files)>MAX_FOLDER_FILES:
             raise ValueError('Too many files in the folder (%d maximum)'%MAX_FOLDER_FILES)
         output.mkdir(parents=True,exist_ok=True)
