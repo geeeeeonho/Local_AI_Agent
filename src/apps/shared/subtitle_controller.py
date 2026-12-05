@@ -14,6 +14,7 @@ from services.tools.subtitles import Options, Translate, language_code, media_fo
 from .subtitle_view import FORMATS, LINES, MEDIA_PATTERN, MODEL_LABELS, QUALITIES
 from .translation_view import STYLES
 from .widgets import set_status, set_text, finished_level
+from .glossary_editor import AutoReview
 
 KEY_LABELS = {key: label for label, key in MODEL_LABELS.items()}
 # 저장값('srt'·'vtt'·'both') ↔ 화면 이름
@@ -233,7 +234,7 @@ class SubtitleController:
                 'quality': self.subtitle_quality, 'vad': self.subtitle_vad,
                 'keep_sounds': self.subtitle_keep_sounds, 'gpu': self.subtitle_gpu,
                 'sensitive_vad': self.subtitle_sensitive, 'auto_review': self.subtitle_auto_review,
-                'mode': self.subtitle_mode}
+                'mode': self.subtitle_mode, 'auto_term_review': self.subtitle_auto_term_review}
 
     def subtitles_opened(self):
         if getattr(self, '_subtitle_prefs_loaded', False):
@@ -846,6 +847,8 @@ class SubtitleController:
         # 화면 값은 작업 스레드가 아니라 여기(화면 스레드)에서 읽어 둔다.
         folder = Path(self.subtitle_path.get().strip())
         translate_dirs = self.subtitle_translate_dirs.get()
+        auto_review = translate is not None and self.subtitle_auto_term_review.get()
+        self._subtitle_auto_review = AutoReview()
 
         def work():
             job = translate
@@ -854,12 +857,14 @@ class SubtitleController:
                 job = replace(job, glossary=glossary)
             if job is not None and folder.is_dir():
                 # 폴더 + 번역: 원본 폴더는 그대로, 옆의 '폴더명.<번역 언어>'에 자막·영상 사본을 정리한다.
-                return self.services.subtitles.make_folder(folder, options, translate=job,
-                                                           translate_dirs=translate_dirs,
-                                                           progress=progress, on_file=on_file, cancelled=stop,
-                                                           on_text=on_text)
-            return self.services.subtitles.make_many(files, options, translate=job, progress=progress,
-                                                     on_file=on_file, cancelled=stop, on_text=on_text)
+                batch = self.services.subtitles.make_folder(folder, options, translate=job,
+                                                            translate_dirs=translate_dirs,
+                                                            progress=progress, on_file=on_file, cancelled=stop,
+                                                            on_text=on_text)
+            else:
+                batch = self.services.subtitles.make_many(files, options, translate=job, progress=progress,
+                                                          on_file=on_file, cancelled=stop, on_text=on_text)
+            return self._auto_review_subtitles(batch, job.model, stop) if auto_review else batch
 
         def unlock():
             self.subtitle_cancel_button.configure(state='disabled')
@@ -892,14 +897,14 @@ class SubtitleController:
                 source_left = sum(len(getattr(result.translated, 'kept_lines', ()) or ())
                                   for _, result in batch.results)
                 self.subtitle_say('Ready' if not batch.failed and not untranslated else 'Failed',
-                                  '완료: 자막 %d개 파일%s%s%s%s%s · %s' % (
+                                  '완료: 자막 %d개 파일%s%s%s%s%s%s · %s' % (
                                       len(batch.results), (' · 실패 %d개' % len(batch.failed)) if batch.failed else '',
                                       (' · 번역 실패 %d개(다시 시작하면 번역만)' % untranslated) if untranslated else '',
                                       (' · 원문으로 남은 줄 %d개(검토 탭)' % source_left) if source_left else '',
                                       ((' · 이미 자막 있음 %d개 건너뜀' % len(batch.skipped)) if batch.skipped else '')
                                       + ((' · 대본 없음 %d개 건너뜀' % len(batch.unmatched)) if batch.unmatched else ''),
                                       (' · 확인하면 좋은 자막 %d개' % review) if review else '',
-                                      self._subtitle_last_output), log=True)
+                                      self._subtitle_auto_review.note(friendly), self._subtitle_last_output), log=True)
                 self.subtitle_tabs.select(1 if last.translated_text else 0)
                 self._subtitle_results = [result for _path, result in batch.results]
                 terms = {}
@@ -907,6 +912,8 @@ class SubtitleController:
                     terms.update(getattr(result.translated, 'glossary', None) or {})
                 self.subtitle_terms_editor.load(terms, note='' if terms else
                                                 '번역 자막을 만들면 번역에 쓴 용어가 여기에 표시됩니다.')
+                auto = self._subtitle_auto_review
+                self.subtitle_terms_editor.show_applied(auto.advice if auto.result is not None else ())
             elif batch.skipped and not batch.failed and not batch.unmatched:
                 set_text(self.subtitle_report_text, skipped_text(batch))
                 self.subtitle_say('Ready', '새로 만들 파일이 없습니다: %d개 모두 옆에 자막이 이미 있어 건너뛰었습니다.'
@@ -945,15 +952,9 @@ class SubtitleController:
         self.subtitle_cancel_button.configure(state='normal')
         self.subtitle_say('Working', '바꾼 용어 %d개 적용 중…' % len(changes), log=True)
         stop = lambda: self._subtitle_cancel.is_set() or self.runner.cancel.is_set()
-        translator = self.services.translator
 
         def work():
-            out = []
-            for item in results:
-                if translator.affected_by(item.translated, changes):
-                    item = self.services.subtitles.revise_terms(item, changes, cancelled=stop)
-                out.append(item)
-            return out
+            return self._revise_subtitles(results, changes, stop)
 
         def done(items):
             self.subtitle_cancel_button.configure(state='disabled')
@@ -973,6 +974,28 @@ class SubtitleController:
             else:
                 self.subtitle_say('Failed', '용어 적용 실패: ' + friendly(exc), log=True, level='error')
         self.run_task('tools.subtitles', work, done, mutate=False, long=True, announce=False, error=failed)
+
+    def _revise_subtitles(self, results, changes, stop):
+        """(작업 스레드) 바뀐 용어가 든 자막 결과만 다시 번역해 번역 자막을 고쳐 쓴 결과 목록."""
+        out = []
+        for item in results:
+            if item.translated is not None and self.services.translator.affected_by(item.translated, changes):
+                item = self.services.subtitles.revise_terms(item, changes, cancelled=stop)
+            out.append(item)
+        return out
+
+    def _auto_review_subtitles(self, batch, model, stop):
+        """(작업 스레드) 자막 만들기에 이어 AI 용어 검토·적용. 고쳐 쓴 Batch(바뀐 것이 없으면 그대로)."""
+        paths = [path for path, _result in batch.results]
+        results = [result for _path, result in batch.results]
+        auto = self.auto_review_terms('tools.subtitles', self.subtitle_say,
+                                      [item.translated for item in results if item.translated is not None],
+                                      lambda changes: self._revise_subtitles(results, changes, stop),
+                                      model=model, stop=stop)
+        self._subtitle_auto_review = auto
+        if auto.result is None:
+            return batch
+        return replace(batch, results=tuple(zip(paths, auto.result)))
 
     def review_subtitle_terms(self, terms):
         """[AI 검토]: 번역 자막의 용어 사전을 추론 모델로 검토해 제안만 보인다."""

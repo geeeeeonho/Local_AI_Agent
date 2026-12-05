@@ -6,11 +6,14 @@
 
 on_review를 넘기면 [AI 검토]가 생긴다. 화면이 추론 모델로 용어를 검토해 show_advice(제안들)로
 돌려주면 표의 'AI 제안' 칸에 보이고, 받아들인 제안은 고친 용어와 똑같이 [바꾼 용어 적용]으로 반영한다.
+번역 화면에서 [번역 후 AI 용어 검토 자동 진행]을 켜면 번역 작업 안에서 검토·적용까지 끝내고
+show_applied(적용한 제안)로 무엇을 바꿨는지 보인다.
 
 용어가 많으면 화면 안 탭이 좁으므로 [큰 창으로 보기]로 같은 내용을 크기 조절되는 창에서 다룰 수 있다.
 두 화면은 같은 상태(원래 값·현재 값·제안·입력 칸)를 함께 쓰므로 어느 쪽에서 고쳐도 둘 다 바뀐다.
 """
 import tkinter as tk
+from typing import NamedTuple
 from tkinter import ttk
 
 from .themes import themed
@@ -18,6 +21,22 @@ from .widgets import wrap_to_parent
 
 INLINE_ROWS = 9         # 탭 안 표 높이(줄). 테마 줄 높이가 커서 이 이상이면 다른 탭까지 길어진다
 WINDOW_SIZE = '960x680'
+
+
+class AutoReview(NamedTuple):
+    """번역 뒤 자동 용어 검토의 결과: 고쳐 쓴 결과(없으면 None), 적용한 제안, 실패 원인."""
+    result: object = None
+    advice: tuple = ()
+    error: Exception | None = None
+
+    def note(self, friendly=str):
+        """상태 줄에 덧붙일 한 마디. friendly: 오류를 사용자 말로 바꾸는 함수(화면마다 다르다)."""
+        if self.error is not None:
+            return (' · AI 용어 검토 중단(번역은 완료)' if isinstance(self.error, InterruptedError) else
+                    ' · AI 용어 검토 실패(번역은 완료): '+friendly(self.error))
+        if self.result is not None:
+            return ' · AI 용어 검토로 %d개 고침'%len(self.advice)
+        return ''
 
 
 class _TermsView:
@@ -67,8 +86,10 @@ class _TermsView:
         self.advice_row = ttk.Frame(bottom)
         self.reason = ttk.Label(self.advice_row, text='', justify='left', wraplength=600)
         self.reason.pack(side='left', fill='x', expand=True); wrap_to_parent(self.reason, inset=260)
-        ttk.Button(self.advice_row, text='제안 모두 받기', command=editor.accept_all).pack(side='right')
-        ttk.Button(self.advice_row, text='이 제안 받기', command=editor.accept).pack(side='right', padx=(0, 4))
+        self.accept_buttons = (ttk.Button(self.advice_row, text='제안 모두 받기', command=editor.accept_all),
+                               ttk.Button(self.advice_row, text='이 제안 받기', command=editor.accept))
+        self.accept_buttons[0].pack(side='right')
+        self.accept_buttons[1].pack(side='right', padx=(0, 4))
 
         self.edit = ttk.Frame(bottom); self.edit.pack(fill='x', pady=(6, 0))
         ttk.Label(self.edit, text='원문').pack(side='left')
@@ -92,10 +113,10 @@ class _TermsView:
             self.table.tag_configure('advice', foreground=palette.warning)
         self.table.delete(*self.table.get_children())
         for source, target in rows:
-            tags = (('changed',) if source in changed else ()) + (('advice',) if source in advice else ())
-            item = advice.get(source)
-            iid = self.table.insert('', 'end', values=(source, target, item.suggestion if item else ''),
-                                    tags=tags)
+            item, done = advice.get(source), self.editor.applied.get(source)
+            tags = (('changed',) if source in changed else ()) + (('advice',) if item or done else ())
+            label = item.suggestion if item else ('적용됨 · 이전 %s' % done.current) if done else ''
+            iid = self.table.insert('', 'end', values=(source, target, label), tags=tags)
             if source == select:
                 self.table.selection_set(iid)
                 self.table.see(iid)
@@ -105,18 +126,30 @@ class _TermsView:
             parts.append('고친 것 %d' % len(changed))
         if advice:
             parts.append('AI 제안 %d' % len(advice))
+        if self.editor.applied:
+            parts.append('AI 적용 %d' % len(self.editor.applied))
         self.count.configure(text=' · '.join(parts))
-        if advice and not self.advice_row.winfo_manager():
+        shown = bool(advice or self.editor.applied)
+        if shown and not self.advice_row.winfo_manager():
             self.advice_row.pack(fill='x', pady=(6, 0), before=self.edit)
-        elif not advice and self.advice_row.winfo_manager():
+        elif not shown and self.advice_row.winfo_manager():
             self.advice_row.pack_forget()
+        for button in self.accept_buttons:
+            button.configure(state='normal' if advice else 'disabled')
         self.show_reason()
 
     def show_reason(self):
-        item = self.editor.advice.get(self.editor.source.get().strip())
-        self.reason.configure(text=('AI 제안: %s → %s%s' % (item.current, item.suggestion,
-                                                         (' · ' + item.reason) if item.reason else ''))
-                              if item else '표에서 AI 제안이 있는 항목(색 글자)을 고르면 이유가 보입니다.')
+        source = self.editor.source.get().strip()
+        item = self.editor.advice.get(source)
+        done = self.editor.applied.get(source)
+        if item:
+            text = 'AI 제안: %s → %s' % (item.current, item.suggestion)
+        elif done:
+            text = 'AI 적용됨: %s → %s' % (done.current, done.suggestion)
+        else:
+            text = '표에서 AI 표시가 있는 항목(색 글자)을 고르면 이유가 보입니다.'
+        reason = (item or done).reason if (item or done) else ''
+        self.reason.configure(text=text + (' · ' + reason if reason else ''))
 
     def busy(self, apply_ready, review_ready):
         self.apply_button.configure(state='normal' if apply_ready else 'disabled')
@@ -134,6 +167,7 @@ class GlossaryEditor:
         self.original = {}
         self.current = {}
         self.advice = {}            # {원문: TermAdvice}
+        self.applied = {}           # 번역 뒤 자동 검토로 이미 적용한 제안 {원문: TermAdvice}
         self.note_text = '번역을 마치면 원문 용어와 번역이 여기에 표시됩니다.'
         self._busy = False
         self.source = tk.StringVar(master=root)
@@ -168,6 +202,7 @@ class GlossaryEditor:
         self.original = dict(terms)
         self.current = dict(terms)
         self.advice = {}
+        self.applied = {}
         self._busy = False
         self.note_text = note or ('용어 %d개. 항목을 골라 번역을 고치거나 새 항목을 더한 뒤 [바꾼 용어 적용]을 '
                                   '누르면 그 용어가 든 줄만 다시 번역합니다.' % len(terms)
@@ -211,6 +246,16 @@ class GlossaryEditor:
             self.source.set(first)
             self.target.set(self.current.get(first, ''))
         self._render(select=first)
+
+    def show_applied(self, advice, *, note=''):
+        """번역과 한 작업으로 진행한 AI 검토가 이미 적용한 제안을 보인다(load 다음에 부른다).
+        'AI 제안' 칸에 '적용됨 · 이전 값'이 보이고, 되돌리려면 이전 값으로 고쳐 [바꾼 용어 적용]을 누른다."""
+        self.applied = {item.source: item for item in advice if item.source in self.current}
+        if self.applied:
+            self.note_text = note or ('AI 용어 검토로 %d개를 고쳐 결과에 적용했습니다(색 글자). 항목을 고르면 이유와 '
+                                      '이전 값이 보입니다. 되돌리려면 이전 값으로 고친 뒤 [바꾼 용어 적용]을 누르세요.'
+                                      % len(self.applied))
+        self._render(select=next(iter(self.applied), None))
 
     def accept(self):
         item = self.advice.pop(self.source.get().strip(), None)
@@ -271,8 +316,9 @@ class GlossaryEditor:
         rows = [(source, target) for source, target in self.current.items()
                 if not query or query in source.lower() or query in target.lower()
                 or (source in self.advice and query in self.advice[source].suggestion.lower())]
-        # 위에서부터: AI 제안 → 고친 것 → 나머지(가나다순)
-        rows.sort(key=lambda pair: (pair[0] not in self.advice, pair[0] not in changed, pair[0].lower()))
+        # 위에서부터: AI 제안 → AI 적용 → 고친 것 → 나머지(가나다순)
+        rows.sort(key=lambda pair: (pair[0] not in self.advice, pair[0] not in self.applied,
+                                    pair[0] not in changed, pair[0].lower()))
         return rows, changed
 
     def _render(self, select=None):

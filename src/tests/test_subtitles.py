@@ -972,6 +972,79 @@ def test_translation_glossary_review_shows_advice_that_can_be_accepted_and_appli
     assert source.with_name('story.ko.txt').read_text(encoding='utf-8') == '사이토 웃었다.\n하늘이 파랗다.\n사이토 떠났다.\n'
 
 
+def test_auto_term_review_runs_in_the_same_translation_job_and_applies_suggestions(ui, tmp_path):
+    """[번역 후 AI 용어 검토 자동 진행]: 번역 → 검토 → 제안 적용을 한 작업으로 끝내고 무엇을 바꿨는지 보인다."""
+    from test_desktop_ui import pump
+    w, svc, _ = ui
+    model = ReviewModel()
+    svc.translator = _translator(tmp_path, model)
+    svc.translator.local_models = lambda: ['m:1']
+    w.navigate('tools'); w.open_tool('translate')
+    pump(w, lambda: w.translation_model.get() == 'm:1', timeout=5)
+    w.translation_auto_term_review.set(True)
+    source = tmp_path / 'story.txt'
+    source.write_text('Sato smiled.\nThe sky is blue.\nSato left.\n', encoding='utf-8')
+    w.translation_path.set(str(source)); w.analyze_translation_file()
+    pump(w, lambda: '준비됨' in w.translation_status.get(), timeout=5)
+    w.start_translation()
+    pump(w, lambda: '번역 완료' in w.translation_status.get(), timeout=10)
+    assert 'AI 용어 검토로 1개 고침' in w.translation_status.get() and len(model.reviews) == 1
+    assert source.with_name('story.ko.txt').read_text(encoding='utf-8') == '사이토 웃었다.\n하늘이 파랗다.\n사이토 떠났다.\n'
+    editor = w.translation_terms_editor
+    assert editor.current['Sato'] == '사이토' and set(editor.applied) == {'Sato'} and not editor.changes()
+    assert editor.table.item(editor.table.get_children()[0], 'values')[2] == '적용됨 · 이전 사토'
+    pump(w, lambda: svc.settings.translation_preferences().get('auto_term_review') is True, timeout=4)
+
+
+def test_a_failed_auto_term_review_keeps_the_finished_translation(ui, tmp_path):
+    from test_desktop_ui import pump
+    w, svc, _ = ui
+    model = ReviewModel()
+    model.chat_review = model.chat
+
+    def chat(name, messages, **kwargs):
+        if 'review' in json.loads(messages[-1]['content']):
+            raise RuntimeError('model crashed')
+        return model.chat_review(name, messages, **kwargs)
+    model.chat = chat
+    svc.translator = _translator(tmp_path, model)
+    svc.translator.local_models = lambda: ['m:1']
+    w.navigate('tools'); w.open_tool('translate')
+    pump(w, lambda: w.translation_model.get() == 'm:1', timeout=5)
+    w.translation_auto_term_review.set(True)
+    source = tmp_path / 'story.txt'
+    source.write_text('Sato smiled.\nSato left.\n', encoding='utf-8')
+    w.translation_path.set(str(source)); w.analyze_translation_file()
+    pump(w, lambda: '준비됨' in w.translation_status.get(), timeout=5)
+    w.start_translation()
+    pump(w, lambda: '번역 완료' in w.translation_status.get(), timeout=10)
+    assert 'AI 용어 검토 실패(번역은 완료)' in w.translation_status.get()
+    assert source.with_name('story.ko.txt').read_text(encoding='utf-8').count('사토') == 2
+    assert not w.translation_terms_editor.applied
+
+
+def test_subtitle_auto_term_review_rewrites_the_translated_subtitles_in_the_same_job(ui, tmp_path, fake_engine):
+    from dataclasses import replace
+    from services.tools.subtitles import Batch, Options, SubtitleService, Translate
+    from services.tools.translation import TermAdvice
+    w, svc, _ = ui
+    translator = _translator(tmp_path, GlossaryModel())
+    svc.translator = translator
+    svc.subtitles = SubtitleService(translator, work_dir=tmp_path / 'work', store_dir=tmp_path / 'models',
+                                    engine=fake_engine, access=lambda refresh: {'allowed': True})
+    media = _wav(tmp_path / 'talk.wav')
+    result = svc.subtitles.make(media, Options(model='large-v3-turbo', quality='fast'),
+                                translate=Translate(target='한국어', model='m:1'))
+    result = replace(result, translated=replace(result.translated, glossary={'Hello': 'Hello'}))
+    asked = []
+    translator.review_terms = lambda results, terms, **kw: asked.append(terms) or (
+        TermAdvice('Hello', 'Hello', '안녕하세요', '인사말'),)
+    batch = w._auto_review_subtitles(Batch(results=((media, result),)), 'm:1', lambda: False)
+    assert asked == [{'Hello': 'Hello'}] and w._subtitle_auto_review.note() == ' · AI 용어 검토로 1개 고침'
+    (path, revised), = batch.results
+    assert path == media and '안녕하세요' in revised.translated_outputs[0].read_text(encoding='utf-8-sig')
+
+
 def test_glossary_editor_filters_rows_without_losing_terms(ui):
     from test_desktop_ui import pump
     w, svc, _ = ui

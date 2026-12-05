@@ -7,6 +7,7 @@ from tkinter import filedialog
 from .translation_view import KINDS, STYLES, LANGUAGES as TARGETS
 from services.tools.languages import SOURCE_LABELS as SOURCES
 from .widgets import set_text, set_status, finished_level
+from .glossary_editor import AutoReview
 from core.tools.speech import MEDIA
 from services.tools.subtitles import Translate, scan as scan_media
 from services.tools.translation import place_as_original
@@ -14,6 +15,15 @@ from .subtitle_controller import options_from, overall, report_text, friendly as
 from .subtitle_view import MEDIA_PATTERN
 
 KIND_NAMES={value:label for label,value in KINDS.items()}
+
+
+def translation_results(kind,result):
+    """번역 도구 결과 종류별로 그 안의 번역 Result들(용어 검토·수정 대상)."""
+    if kind=='file':
+        return [result]
+    if kind=='media':
+        return [result.translated] if result.translated is not None else []
+    return [item for _rel,item in result.translated]
 
 
 class TranslationController:
@@ -31,7 +41,8 @@ class TranslationController:
                 'style':self.translation_style,'shared':self.translation_shared,
                 'resume':self.translation_resume,'keep_failed':self.translation_keep_failed,
                 'precise':self.translation_precise,'stage':self.translation_stage,
-                'translate_name':self.translation_translate_name,'translate_dirs':self.translation_translate_dirs}
+                'translate_name':self.translation_translate_name,'translate_dirs':self.translation_translate_dirs,
+                'auto_term_review':self.translation_auto_term_review}
 
     def translation_opened(self):
         """처음 열 때 지난번 선택(언어·모델·고급 설정)을 불러오고 모델 목록을 채운다."""
@@ -325,23 +336,26 @@ class TranslationController:
         def on_file(index,count,name):
             current['file']='파일 %d/%d · %s · '%(index,count,name)
         translate_dirs=self.translation_translate_dirs.get()   # 화면 값은 화면 스레드에서 읽어 둔다
+        auto_review=self.translation_auto_term_review.get()
+        self._translation_auto_review=AutoReview()
         def work():
             stop=lambda:self._translation_cancel.is_set() or self.runner.cancel.is_set()
             if folder_mode:
                 folder_options=dict(options)
                 folder_options.pop('path');output_dir=folder_options.pop('output_path')
                 folder_options['translate_dirs']=translate_dirs
-                return self.services.translator.translate_folder(
+                result=self.services.translator.translate_folder(
                     path,output_dir=output_dir,progress=progress,on_file=on_file,cancelled=stop,
                     shared_context=shared_context,
                     media=self._folder_media(options['source_language'],main_name),
                     **folder_options)
+                return self._auto_review_translation('folder',result,options['model'],stop) if auto_review else result
             result=self.services.translator.translate_file(**options,progress=progress,cancelled=stop)
             # 이름을 번역하면 결과는 새 이름으로 원본 옆에 두고, 원본 이름은 바꾸지 않는다.
             if main_name and not options['output_path'] and not options['translate_name']:
                 result,kept=place_as_original(result,path)
                 self._translation_kept_original=kept
-            return result
+            return self._auto_review_translation('file',result,options['model'],stop) if auto_review else result
         def unlock():
             if not self.translation_progress.get()>=100:
                 self.translation_progress_label.configure(text='중지됨')
@@ -358,14 +372,16 @@ class TranslationController:
             review=result.review_lines
             review_note=(' · 검토 필요 %d줄'%len(review)) if review else ''
             kept_original=getattr(self,'_translation_kept_original',None)
-            self.translation_say('Ready','번역 완료: %d구간 · 재개 %d구간%s%s%s · %s%s' %
+            auto=self._translation_auto_review
+            self.translation_say('Ready','번역 완료: %d구간 · 재개 %d구간%s%s%s%s · %s%s' %
                                  (result.count,result.resumed_units,kept_note,review_note,
-                                  audit_note(result),result.output,
+                                  audit_note(result),auto.note(friendly_error),result.output,
                                   (' · 원본은 %s로 보관'%kept_original.name) if kept_original else ''),log=True)
             self._translation_last_output=result.output
             self.translation_open_button.configure(state='normal')
             self._translation_revisable=('file',result)
             self.translation_terms_editor.load(result.glossary)
+            self.translation_terms_editor.show_applied(auto.advice if auto.result is not None else ())
             self.root.bell()
             # 다음 번역(다른 언어 등)이 이전 결과 경로를 재사용하지 않도록 비운다.
             self.translation_output.set('')
@@ -388,11 +404,12 @@ class TranslationController:
             state='Failed' if result.failed and not result.translated else 'Ready'
             fixed=sum(r.audit_fixed for _,r in result.translated)
             left=sum(len(r.audit) for _,r in result.translated)
-            self.translation_say(state,'폴더 번역 완료: 번역 %d개 · 건너뜀 %d개 · 실패 %d개 · 복사 %d개%s%s%s · %s' % (
+            auto=self._translation_auto_review
+            self.translation_say(state,'폴더 번역 완료: 번역 %d개 · 건너뜀 %d개 · 실패 %d개 · 복사 %d개%s%s%s%s · %s' % (
                 len(result.translated),len(result.skipped),len(result.failed),result.copied,
                 (' · 검토 필요 %d줄'%review) if review else '',(' · 원문 유지 %d줄'%kept) if kept else '',
                 (' · 검수 자동 수정 %d · 확인 필요 %d줄'%(fixed,left)) if fixed or left else ' · 원문 대조 검수 통과',
-                result.output),log=True,level='error' if state=='Failed' else 'info')
+                auto.note(friendly_error),result.output),log=True,level='error' if state=='Failed' else 'info')
             self._translation_last_output=result.output
             self.translation_open_button.configure(state='normal')
             self._translation_revisable=('folder',result)
@@ -401,7 +418,10 @@ class TranslationController:
                 terms.update(item.glossary)
             if result.memory is not None:
                 terms.update(result.memory.terms)
+            if auto.result is not None:                 # 자동 검토가 고친 용어가 폴더 메모리 값에 덮이지 않게
+                terms.update({item.source:item.suggestion for item in auto.advice})
             self.translation_terms_editor.load(terms)
+            self.translation_terms_editor.show_applied(auto.advice if auto.result is not None else ())
             self.root.bell()
             self.translation_output.set('')
             reasons={'already translated':'이미 번역됨','already in the target language':'이미 번역 언어',
@@ -487,6 +507,8 @@ class TranslationController:
             events.emit('runtime.progress',{'service':'translator','done':int(value*1000),'total':1000,
                         'message':'%s%s'%(STAGES.get(stage,stage),' '+note if note else '')})
         stop=lambda:self._translation_cancel.is_set() or self.runner.cancel.is_set()
+        auto_review=self.translation_auto_term_review.get()
+        self._translation_auto_review=AutoReview()
         def work():
             prefs=self.services.settings.subtitle_preferences()
             status=self.services.subtitles.status()
@@ -499,8 +521,9 @@ class TranslationController:
                           glossary=options['glossary'],precise=options['precise'],keep_failed=options['keep_failed'])
             # 앞선 실행이 원어 자막만 남겼으면(번역 실패) 그 자막을 다시 쓰지 않고 번역만 한다.
             _done,reuse=self.services.subtitles.already_done(path,recognition,job)
-            return self.services.subtitles.make(path,recognition,translate=job,progress=progress,cancelled=stop,
+            result=self.services.subtitles.make(path,recognition,translate=job,progress=progress,cancelled=stop,
                                                 existing_original=reuse)
+            return self._auto_review_translation('media',result,options['model'],stop) if auto_review else result
         def unlock():
             self.translation_cancel_button.configure(state='disabled')
             self.root.after_idle(self.update_translation_destination)
@@ -517,9 +540,12 @@ class TranslationController:
             else:
                 note=('번역 생략: 음성 언어(%s)와 번역 언어가 같아 원어 자막만 만들었습니다'%result.language_label
                       if result.translation_skipped else '번역 자막 %d개 구간'%len(result.cues))
-                self.translation_say('Ready','완료: %s · %s'%(note,outputs[0]),log=True)
+                self.translation_say('Ready','완료: %s%s · %s'%(note,self._translation_auto_review.note(friendly_error),outputs[0]),
+                                     log=True)
             self._translation_revisable=('media',result)
             self.translation_terms_editor.load(getattr(result.translated,'glossary',None) or {})
+            auto=self._translation_auto_review
+            self.translation_terms_editor.show_applied(auto.advice if auto.result is not None else ())
             set_text(self.translation_source_text,result.text[:12000])
             set_text(self.translation_result_text,(result.translated_text or result.text)[:12000])
             set_text(self.translation_memory_text,report_text(result))
@@ -560,18 +586,8 @@ class TranslationController:
         self.translation_cancel_button.configure(state='normal')
         self.translation_say('Working','바꾼 용어 %d개 적용 중 · 그 용어가 든 줄만 다시 번역합니다...'%len(changes),log=True)
         stop=lambda:self._translation_cancel.is_set() or self.runner.cancel.is_set()
-        translator=self.services.translator
         def work():
-            if kind=='file':
-                return kind,translator.revise_terms(result,changes,cancelled=stop)
-            if kind=='media':
-                return kind,self.services.subtitles.revise_terms(result,changes,cancelled=stop)
-            items=[]
-            for rel,item in result.translated:
-                if item.revision is not None and translator.affected_by(item,changes):
-                    item=translator.revise_terms(item,changes,cancelled=stop)
-                items.append((rel,item))
-            return kind,replace(result,translated=tuple(items))
+            return kind,self._revise_translation(kind,result,changes,stop)
         def done(found):
             kind,new=found
             self.translation_cancel_button.configure(state='disabled')
@@ -598,19 +614,65 @@ class TranslationController:
                 self.translation_say('Failed','용어 적용 실패: '+friendly_error(exc),log=True,level='error')
         self.run_task('tools.translate',work,done,mutate=False,long=True,announce=False,error=failed)
 
+    def _revise_translation(self,kind,result,changes,stop):
+        """(작업 스레드) 번역 결과 종류별로 바뀐 용어가 든 구간만 다시 번역한 새 결과."""
+        translator=self.services.translator
+        if kind=='file':
+            return translator.revise_terms(result,changes,cancelled=stop)
+        if kind=='media':
+            return self.services.subtitles.revise_terms(result,changes,cancelled=stop)
+        items=[]
+        for rel,item in result.translated:
+            if item.revision is not None and translator.affected_by(item,changes):
+                item=translator.revise_terms(item,changes,cancelled=stop)
+            items.append((rel,item))
+        return replace(result,translated=tuple(items))
+
+    def _auto_review_translation(self,kind,result,model,stop):
+        """(작업 스레드) 번역 도구: 번역 결과에 이어 AI 용어 검토·적용. 고쳐 쓴 결과(없으면 원래 결과)."""
+        auto=self.auto_review_terms('tools.translate',self.translation_say,translation_results(kind,result),
+                                    lambda changes:self._revise_translation(kind,result,changes,stop),
+                                    model=model,stop=stop)
+        self._translation_auto_review=auto
+        return auto.result if auto.result is not None else result
+
+    def auto_review_terms(self,key,say,translations,revise,*,model,stop):
+        """(작업 스레드) 번역에 이어 같은 작업 안에서 용어 사전을 추론 모델로 검토하고, 제안을 바로 적용한다.
+
+        translations: 검토할 번역 Result들, revise(바뀐 용어)→새 결과. 번역은 이미 끝나 저장됐으므로 검토가
+        실패하거나 취소돼도 번역 결과는 그대로 쓴다(AutoReview.result가 None이면 바뀐 것 없음)."""
+        translations=[item for item in translations if getattr(item,'revision',None) is not None]
+        terms={}
+        for item in translations:
+            terms.update(item.glossary)
+        if not translations or not terms:
+            return AutoReview()
+        self._glossary_review_say=(key,say)
+        events=self.services.events
+        events.emit('runtime.progress',{'service':'glossary-review','key':key,
+                    'message':'번역 완료 · AI 용어 검토 중(용어 %d개, 추론 모드)...'%len(terms)})
+        def progress(done,total):
+            events.emit('runtime.progress',{'service':'glossary-review','key':key,
+                        'message':'번역 완료 · AI 용어 검토 중 · %d/%d개...'%(done,total)})
+        advice=()
+        try:
+            advice=self.services.translator.review_terms(translations,terms,model=model,progress=progress,
+                                                         cancelled=stop)
+            if not advice:
+                return AutoReview()
+            events.emit('runtime.progress',{'service':'glossary-review','key':key,
+                        'message':'AI 제안 %d개 적용 중 · 그 용어가 든 줄만 다시 번역합니다...'%len(advice)})
+            return AutoReview(revise({item.source:item.suggestion for item in advice}),tuple(advice))
+        except Exception as exc:          # 취소 포함: 번역 결과는 살린다
+            return AutoReview(None,tuple(advice),exc)
+
     def review_translation_terms(self,terms):
         """[AI 검토]: 마지막 번역의 용어 사전을 추론 모델로 검토한다(파일은 바꾸지 않고 제안만 보인다)."""
         found=getattr(self,'_translation_revisable',None)
         if found is None:
             return
-        kind,result=found
-        if kind=='file':
-            results=[result]
-        elif kind=='media':
-            results=[result.translated] if result.translated is not None else []
-        else:
-            results=[item for _rel,item in result.translated]
-        self.review_glossary(key='tools.translate',editor=self.translation_terms_editor,results=results,
+        self.review_glossary(key='tools.translate',editor=self.translation_terms_editor,
+                             results=translation_results(*found),
                              terms=terms,model=self.translation_model.get(),say=self.translation_say,
                              cancel_button=self.translation_cancel_button,cancel_attr='_translation_cancel')
 
