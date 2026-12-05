@@ -974,6 +974,13 @@ class SubtitleController:
                 self.subtitle_say('Failed', '용어 적용 실패: ' + friendly(exc), log=True, level='error')
         self.run_task('tools.subtitles', work, done, mutate=False, long=True, announce=False, error=failed)
 
+    def review_subtitle_terms(self, terms):
+        """[AI 검토]: 번역 자막의 용어 사전을 추론 모델로 검토해 제안만 보인다."""
+        results = [item.translated for item in getattr(self, '_subtitle_results', []) if item.translated is not None]
+        self.review_glossary(key='tools.subtitles', editor=self.subtitle_terms_editor, results=results,
+                             terms=terms, model=self.subtitle_llm.get(), say=self.subtitle_say,
+                             cancel_button=self.subtitle_cancel_button, cancel_attr='_subtitle_cancel')
+
     def _remember_shared_terms(self, changes):
         """고정 용어집([파일 번역] 기본값)에 고친 용어를 넣는다. 번역 화면이 열려 있으면 그 칸도 고친다."""
         if hasattr(self, 'translation_glossary_text'):

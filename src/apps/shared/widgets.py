@@ -10,9 +10,37 @@ from core.window_size import (MINIMUM_SIZE, PREFERRED_SIZE,
 def theme(root, name='light'):
     controller = getattr(root, '_localai_theme', None)
     if controller is None:
+        calm_combobox_wheel(root)
         return ThemeController(root, name)
     controller.apply(name)
     return controller
+
+
+WHEEL_SEQUENCES = ('<MouseWheel>', '<Button-4>', '<Button-5>')
+
+
+def calm_combobox_wheel(root):
+    """콤보박스는 클릭해서 고를 때만 값이 바뀌게 한다.
+
+    Tk 기본값은 포인터 아래 콤보박스가 휠을 받아 값을 차례로 넘긴다. 페이지를 휠로 내리다 포인터가
+    모델 선택 칸을 지나가면 고른 모델이 몰래 바뀌었다. 클래스 바인딩을 '아무것도 하지 않음'으로 바꾸고,
+    페이지 스크롤은 ScrollArea가 콤보박스에 직접 단 바인딩(클래스보다 먼저 실행)이 맡는다.
+    펼친 목록(팝다운 Listbox)의 휠 스크롤은 다른 클래스라 그대로 된다.
+    """
+    for sequence in WHEEL_SEQUENCES:
+        root.bind_class('TCombobox', sequence, lambda _event: 'break')
+
+
+def wheel_units(event):
+    """휠 한 칸을 스크롤 단위로(음수는 위로). Windows/macOS는 delta, X11은 Button-4/5."""
+    if getattr(event, 'num', None) == 4:
+        return -3
+    if getattr(event, 'num', None) == 5:
+        return 3
+    delta = int(getattr(event, 'delta', 0) or 0)
+    if not delta:
+        return 0
+    return -max(1, abs(delta) // 120) * (1 if delta > 0 else -1)
 
 
 def opening_geometry(root, preferred=PREFERRED_SIZE):
@@ -98,20 +126,32 @@ def set_status(label, state, text, action=None):
         button.pack(side='right', padx=(12, 0))
 
 
-def text_box(parent, *, height=8, expand=True, side='top', place=True):
+def text_box(parent, *, height=8, expand=True, side='top', place=True, scroll=False):
     """A read-only box.
 
     ``expand=False`` keeps its requested height instead of competing with the
     other expanding widget on the page - two boxes both asking left the model
     detail box 26 pixels tall, under two lines, at any window size.
     ``place=False`` returns it unplaced, for a parent laid out with grid.
+    ``scroll=True`` puts a vertical scroll bar beside it (the box is still what
+    is returned); long reviews and glossaries otherwise gave no hint that more
+    text was below.
     """
-    box=themed(tk.Text(parent,height=height,
+    holder=parent
+    if scroll and place:
+        holder=ttk.Frame(parent)
+        holder.pack(fill='both' if expand else 'x',expand=expand,pady=(8,0),side=side)
+    box=themed(tk.Text(holder,height=height,
                 relief='flat',font=('Consolas',10),padx=12,pady=10,wrap='word'),
                background='surface', foreground='fg', insertbackground='fg',
                highlightbackground='border', highlightcolor='chat',
                selectbackground='selected', selectforeground='fg')
-    if place:
+    if holder is not parent:
+        bar=ttk.Scrollbar(holder,orient='vertical',command=box.yview)
+        box.configure(yscrollcommand=bar.set)
+        bar.pack(side='right',fill='y')
+        box.pack(side='left',fill='both',expand=True)
+    elif place:
         box.pack(fill='both' if expand else 'x',expand=expand,pady=(8,0),side=side)
     box.configure(state='disabled')
     return box
@@ -364,17 +404,26 @@ class ScrollArea:
         self.canvas.itemconfigure(self._item, width=event.width)
 
     def _wheel(self, event):
-        if self.canvas.yview() == (0.0, 1.0):
+        units = wheel_units(event)
+        if not units or self.canvas.yview() == (0.0, 1.0):
             return
-        delta = getattr(event, 'delta', 0)
-        if getattr(event, 'num', None) == 4:
-            units = -3
-        elif getattr(event, 'num', None) == 5:
-            units = 3
-        else:
-            units = -max(1, abs(int(delta)) // 120) * (1 if delta > 0 else -1)
         self.canvas.yview_scroll(units, 'units')
         return 'break'
+
+    def _chain(self, event):
+        """스스로 스크롤하는 칸(표·글 상자) 위의 휠: 칸이 더 갈 수 있으면 칸이, 끝에 닿았으면 페이지가 움직인다.
+
+        예전에는 칸 위에서는 페이지가 전혀 움직이지 않아, 작은 용어 표 위에 포인터가 있으면
+        아래 단추로 내려갈 수 없었다.
+        """
+        units = wheel_units(event)
+        try:
+            first, last = (float(value) for value in event.widget.yview())
+        except (AttributeError, tk.TclError, TypeError, ValueError):
+            return None
+        if (units < 0 and first > 0.0) or (units > 0 and last < 1.0):
+            return None                    # 칸 자신의 클래스 바인딩이 스크롤한다
+        return self._wheel(event)
 
     def _focus(self, event):
         control = event.widget
@@ -386,8 +435,10 @@ class ScrollArea:
             total = max(1, self.body.winfo_height())
             self.canvas.yview_moveto((self.canvas.canvasy(0) + offset) / total)
 
-    #: Widgets that scroll themselves. The page must not steal their wheel.
-    SELF_SCROLLING = (ttk.Combobox, ttk.Treeview, tk.Text, tk.Listbox)
+    #: Widgets that scroll themselves. The page takes the wheel only once they
+    #: reach their end (see ``_chain``). Comboboxes are not among them: their
+    #: wheel never changes the value (``calm_combobox_wheel``) and scrolls the page.
+    SELF_SCROLLING = (ttk.Treeview, tk.Text, tk.Listbox)
 
     #: Only controls that need keyboard focus assistance may auto-scroll.
     #: Buttons/checkbuttons are intentionally excluded: a mouse click giving a
@@ -414,9 +465,9 @@ class ScrollArea:
             key = str(widget)
             if key not in bound:
                 bound.add(key)
-                if not isinstance(widget, self.SELF_SCROLLING):
-                    for sequence in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
-                        widget.bind(sequence, self._wheel, add='+')
+                handler = self._chain if isinstance(widget, self.SELF_SCROLLING) else self._wheel
+                for sequence in WHEEL_SEQUENCES:
+                    widget.bind(sequence, handler, add='+')
                 if isinstance(widget, self.FOCUS_SCROLLING):
                     widget.bind('<FocusIn>', self._focus, add='+')
             for child in widget.winfo_children():

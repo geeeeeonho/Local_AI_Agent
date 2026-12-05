@@ -598,6 +598,64 @@ class TranslationController:
                 self.translation_say('Failed','용어 적용 실패: '+friendly_error(exc),log=True,level='error')
         self.run_task('tools.translate',work,done,mutate=False,long=True,announce=False,error=failed)
 
+    def review_translation_terms(self,terms):
+        """[AI 검토]: 마지막 번역의 용어 사전을 추론 모델로 검토한다(파일은 바꾸지 않고 제안만 보인다)."""
+        found=getattr(self,'_translation_revisable',None)
+        if found is None:
+            return
+        kind,result=found
+        if kind=='file':
+            results=[result]
+        elif kind=='media':
+            results=[result.translated] if result.translated is not None else []
+        else:
+            results=[item for _rel,item in result.translated]
+        self.review_glossary(key='tools.translate',editor=self.translation_terms_editor,results=results,
+                             terms=terms,model=self.translation_model.get(),say=self.translation_say,
+                             cancel_button=self.translation_cancel_button,cancel_attr='_translation_cancel')
+
+    def review_glossary(self,*,key,editor,results,terms,model,say,cancel_button,cancel_attr):
+        """번역·자막 화면이 함께 쓰는 용어 검토 실행. 고른 모델로 추론(thinking)을 켜고 묻는다
+        (추론을 모르는 모델은 추론 없이 검토한다). 결과는 editor.show_advice로 보인다."""
+        results=[item for item in results if getattr(item,'revision',None) is not None]
+        if not results or self.runner.busy(key):
+            if not results:
+                say('Failed','이 번역은 더 이상 검토할 수 없습니다. 다시 번역한 뒤 검토하세요.',log=True,level='error')
+            return
+        model=model or results[0].revision['model']
+        cancel=Event();setattr(self,cancel_attr,cancel)
+        stop=lambda:cancel.is_set() or self.runner.cancel.is_set()
+        editor.busy(True)
+        cancel_button.configure(state='normal')
+        say('Working','AI 검토 중 · %s 모델이 용어 %d개를 문맥과 함께 따져 봅니다(추론 모드라 시간이 걸립니다)...'
+            %(model,len(terms)),log=True)
+        self._glossary_review_say=(key,say)
+        def progress(done,total):
+            # 작업 스레드에서 호출된다. 화면 갱신은 이벤트로 Tk 스레드에 넘긴다(glossary_review_progress).
+            self.services.events.emit('runtime.progress',{'service':'glossary-review','key':key,
+                'message':'AI 검토 중 · %d/%d개 검토함...'%(done,total)})
+        def work():
+            return self.services.translator.review_terms(results,terms,model=model,progress=progress,
+                                                         cancelled=stop)
+        def done(advice):
+            cancel_button.configure(state='disabled')
+            editor.show_advice(advice)
+            say('Ready','AI 검토 완료: 제안 %d개'%len(editor.advice) if editor.advice else
+                'AI 검토 완료: 고칠 용어가 없습니다',log=True)
+        def failed(exc):
+            cancel_button.configure(state='disabled')
+            editor.busy(False)
+            if isinstance(exc,InterruptedError):
+                say('Waiting','AI 검토를 중단했습니다.',log=True)
+            else:
+                say('Failed','AI 검토 실패: '+friendly_error(exc),log=True,level='error')
+        self.run_task(key,work,done,mutate=False,long=True,announce=False,error=failed)
+
+    def glossary_review_progress(self,data):
+        key,say=getattr(self,'_glossary_review_say',(None,None))
+        if say is not None and data.get('key')==key and self.runner.busy(key):
+            say('Working',str(data.get('message') or 'AI 검토 중...'))
+
     def _remember_terms(self,changes):
         """고친 용어를 고정 용어집(번역·자막 도구 공용)에 반영한다. 같은 원문 줄은 새 번역으로 바꾼다."""
         lines=[line for line in self.translation_glossary_text.get('1.0','end').splitlines() if line.strip()]

@@ -139,7 +139,7 @@ def build(parent,w,toolbar=None):
     _check(options,'[지문]도 번역',w.translation_stage,'대본의 [괄호 지문] 줄도 번역합니다.')
     glossary=folds.add(advanced,'glossary','고정 용어집').body
     note(glossary,'한 줄에 "원문 = 번역". 인명·핵심 용어는 반드시 이 번역을 씁니다. 예: 佐藤 = 사토')
-    w.translation_glossary_text=text_box(glossary,height=3,expand=False)
+    w.translation_glossary_text=text_box(glossary,height=6,expand=False,scroll=True)
     w.translation_glossary_text.configure(state='normal')   # 사용자가 입력하는 칸
 
     preview=folds.add(body,'preview','미리보기 · 검토',padding=6,pady=(0,6))
@@ -148,10 +148,11 @@ def build(parent,w,toolbar=None):
     notebook.add(original,text='원본');notebook.add(translated,text='번역본')
     notebook.add(memory,text='문서 메모리 · 검토')
     terms=ttk.Frame(notebook,padding=8);notebook.add(terms,text='용어 사전 수정')
-    w.translation_terms_editor=GlossaryEditor(terms,w.root,on_apply=w.apply_translation_terms)
-    w.translation_source_text=text_box(original,height=12)
-    w.translation_result_text=text_box(translated,height=12)
-    w.translation_memory_text=text_box(memory,height=12)
+    w.translation_terms_editor=GlossaryEditor(terms,w.root,on_apply=w.apply_translation_terms,
+                                              on_review=w.review_translation_terms)
+    w.translation_source_text=text_box(original,height=12,scroll=True)
+    w.translation_result_text=text_box(translated,height=12,scroll=True)
+    w.translation_memory_text=text_box(memory,height=12,scroll=True)
     w.translation_tabs=notebook
     w.translation_tabs_widget=preview.frame      # 고급 설정은 이 구획 앞에 펼친다
     set_text(w.translation_source_text,'선택한 파일의 앞부분(폴더는 파일 목록)이 표시됩니다.')
