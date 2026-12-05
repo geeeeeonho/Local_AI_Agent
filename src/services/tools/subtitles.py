@@ -68,6 +68,8 @@ class Translate:
     main_name: bool = True
     # True: 영상·음성 파일 이름을 번역 이름으로 바꾸고 자막도 그 이름을 쓴다(이미 번역 언어인 이름은 그대로).
     translate_name: bool = False
+    # True: 번역을 시작하기 전에 용어를 추론 모드로 검토해 고친 뒤 번역한다([번역 후 AI 용어 검토 자동 진행]).
+    pre_review: bool = False
 
 
 @dataclass(frozen=True)
@@ -1208,6 +1210,7 @@ class SubtitleService:
             source, model=options.model, target=options.target, kind='subtitle', style=options.style,
             output_path=translated, resume=True, keep_failed=options.keep_failed,
             glossary=options.glossary, precise=options.precise, source_language=source_language,
+            pre_review=options.pre_review,
             progress=lambda done, total: report('translate', done / total if total else 0.0,
                                                 '%d/%d' % (done, total)),
             cancelled=cancelled)

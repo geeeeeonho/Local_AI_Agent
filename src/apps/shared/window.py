@@ -331,6 +331,9 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
             if hasattr(self,'subtitle_status'):
                 self.subtitle_progress_event(data)
             return
+        if event.topic=='runtime.progress' and data.get('service')=='glossary-review':
+            self.glossary_review_progress(data)
+            return
         if event.topic=='runtime.progress' and data.get('service')=='speech-models':
             self.speech_progress_event(data)
             return

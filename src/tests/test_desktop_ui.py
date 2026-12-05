@@ -330,12 +330,35 @@ def test_the_wheel_handler_is_not_stacked_again_on_every_refresh(ui):
     assert len(handlers)<=1,handlers
 
 
-def test_a_tree_keeps_its_own_wheel_instead_of_scrolling_the_page(ui):
+def test_a_tree_keeps_its_own_wheel_and_hands_it_to_the_page_only_at_its_end(ui):
+    """칸이 더 스크롤할 수 있으면 칸이 휠을 쓰고(페이지가 가로채지 않음), 끝에 닿으면 페이지가 이어서 내려간다.
+    예전에는 칸 위에서 페이지가 전혀 움직이지 않아 작은 표 아래의 단추로 내려갈 수 없었다."""
+    from types import SimpleNamespace
     w,svc,backend=ui
     w.navigate('models');pump(w)
     w.model_tabs.select(w.model_pages['disk']);pump(w)
-    bound=[line for line in w.model_tree.bind('<MouseWheel>').split('\n') if line.strip()]
-    assert bound==[],'the page must not take the wheel from a widget that scrolls itself'
+    area=w.page_scrolls['models.choose']
+    tree=w.model_tree
+    can_scroll=SimpleNamespace(widget=SimpleNamespace(yview=lambda:(0.2,0.6)),delta=-120,num=None)
+    assert area._chain(can_scroll) is None,'the page must not take the wheel while the tree can still scroll'
+    at_end=SimpleNamespace(widget=SimpleNamespace(yview=lambda:(0.4,1.0)),delta=-120,num=None)
+    calls=[]
+    area._wheel=lambda event:calls.append(event) or 'break'
+    assert area._chain(at_end)=='break' and calls==[at_end]
+    bound=[line for line in tree.bind('<MouseWheel>').split('\n') if line.strip()]
+    assert len(bound)<=1,'one handler, never stacked'
+
+
+def test_the_wheel_never_changes_a_combobox_value(ui):
+    """페이지를 휠로 내리다 포인터가 모델 칸을 지나가면 고른 모델이 바뀌었다. 값은 클릭으로만 바뀐다."""
+    w,svc,backend=ui
+    for sequence in ('<MouseWheel>','<Button-4>','<Button-5>'):
+        assert 'break' in w.root.bind_class('TCombobox',sequence)
+    from tkinter import ttk
+    box=ttk.Combobox(w.root,values=('a','b','c'),state='readonly');box.set('a');box.pack();pump(w)
+    box.event_generate('<MouseWheel>',delta=-120);box.event_generate('<Button-5>');pump(w)
+    assert box.get()=='a'
+    box.destroy()
 
 
 def test_the_activity_log_folds_away_and_comes_back(ui):

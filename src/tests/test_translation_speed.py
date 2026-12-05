@@ -1,0 +1,185 @@
+"""번역 속도·품질 개선: Ollama 캐시 설정, 문맥 창 크기, 검수에 걸린 줄만 추론, 번역 전 용어 검토, 실측 도구."""
+import json
+
+from services.tools import translation
+from services.tools.translation import TranslationService, _budget, _job_context
+
+
+class Inference:
+    def ensure_ready(self):
+        return 'http://127.0.0.1:11434'
+
+    def local_models(self):
+        return ['m:1']
+
+
+class Model:
+    """계획(용어 'Sato'→plan_term), 번역, 용어 검토에 답하는 가짜 모델. 받은 요청을 기록한다.
+    stubborn: 이 줄은 추론 없이 물으면 번역하지 않고 원문을 그대로 돌려준다(검수에 걸리게)."""
+    def __init__(self, plan_term='사또', suggestion='사토', stubborn=()):
+        self.plan_term, self.suggestion, self.stubborn = plan_term, suggestion, set(stubborn)
+        self.calls = []
+
+    def chat(self, name, messages, **kwargs):
+        data = json.loads(messages[-1]['content'])
+        kind = 'review' if 'review' in data else 'translate' if 'items' in data else \
+            'plan' if 'distributed_samples' in data else 'other'
+        self.calls.append((kind, kwargs, data))
+        if kind == 'plan':
+            return json.dumps({'summary': 'story', 'style': 'plain', 'terms': {'Sato': self.plan_term},
+                               'speakers': {}}, ensure_ascii=False)
+        if kind == 'review':
+            return json.dumps({'reviews': [{'source': 'Sato', 'suggestion': self.suggestion,
+                                            'reason': '원어 발음'}]}, ensure_ascii=False)
+        if kind != 'translate':
+            return '{}'
+        terms = json.loads(data['document_memory']).get('terminology', {})
+        out = []
+        for row in data['items']:
+            text = row['text']
+            if text in self.stubborn and not kwargs.get('think'):
+                out.append({'id': row['id'], 'text': text})
+                continue
+            text = text.replace('Sato', terms.get('Sato', '사토')).replace('smiled.', '웃었다.')
+            text = text.replace('left.', '떠났다.').replace('The sky is blue.', '하늘이 파랗다.')
+            out.append({'id': row['id'], 'text': text})
+        return json.dumps({'translations': out, 'new_terms': {}}, ensure_ascii=False)
+
+
+def _service(tmp_path, model, **options):
+    return TranslationService(Inference(), lambda _: model, checkpoint_dir=tmp_path / 'cp', protector=None,
+                              **options)
+
+
+def _story(tmp_path, text='Sato smiled.\nThe sky is blue.\nSato left.\n'):
+    path = tmp_path / 'story.txt'
+    path.write_text(text, encoding='utf-8')
+    return path
+
+
+# ── Ollama 서버 설정 ──
+def test_the_ollama_we_launch_uses_flash_attention_and_an_8bit_cache(tmp_path):
+    from launcher.services.ollama import OllamaService
+    service = OllamaService(tmp_path, model_dir=tmp_path / 'models')
+    env = service.env_vars({})
+    assert env['OLLAMA_FLASH_ATTENTION'] == '1' and env['OLLAMA_KV_CACHE_TYPE'] == 'q8_0'
+    mine = service.env_vars({'OLLAMA_FLASH_ATTENTION': '0', 'OLLAMA_KV_CACHE_TYPE': 'f16'})
+    assert mine['OLLAMA_FLASH_ATTENTION'] == '0' and mine['OLLAMA_KV_CACHE_TYPE'] == 'f16'   # 사용자 값 우선
+
+
+# ── 문맥 창 ──
+def test_the_context_window_grows_in_4k_steps_not_by_doubling():
+    ctx, _predict = _budget(9000, 2600)          # 약 9.3K 토큰 필요
+    assert ctx == 12288                          # 예전: 16384(두 배씩)
+    assert _budget(100, 10)[0] == 4096
+    assert _budget(10**6, 10**5)[0] == 16384 and _budget(10**6, 10**5, True)[0] == 32768
+
+
+def test_the_job_window_follows_the_document_instead_of_a_fixed_12k():
+    from core.tools.translation import Piece
+    short = [Piece(i, 'はい、行きます。', '\n') for i in range(200)]       # 자막·대사: 짧은 줄
+    long = [Piece(i, '長い段落。' * 120, '\n') for i in range(20)]         # 긴 문단
+    small, big = _job_context(short, audit_think=False), _job_context(long, audit_think=False)
+    assert small == 8192 and big > small
+    assert _job_context(long, think=True) > big                           # 정밀 모드는 추론 몫까지
+    assert _job_context(short) >= small                                   # 검수 추론 재번역도 들어간다
+
+
+# ── 검수에 걸린 줄만 추론 ──
+def test_only_lines_rejected_by_the_final_audit_are_retranslated_with_thinking(tmp_path):
+    model = Model(stubborn={'The sky is blue.'})
+    result = _service(tmp_path, model).translate_file(_story(tmp_path), model='m:1', target='한국어',
+                                                     kind='general', keep_failed=True)
+    assert result.text == '사또 웃었다.\n하늘이 파랗다.\n사또 떠났다.\n'
+    translate = [(kwargs.get('think'), [row['text'] for row in data['items']])
+                 for kind, kwargs, data in model.calls if kind == 'translate']
+    thinking = [texts for think, texts in translate if think]
+    assert thinking and all(texts == ['The sky is blue.'] for texts in thinking)   # 문제 줄만
+    assert not translate[0][0]                                                     # 본 번역은 추론 없이
+    assert result.audit_fixed >= 1
+
+
+def test_audit_thinking_can_be_turned_off(tmp_path):
+    model = Model(stubborn={'The sky is blue.'})
+    _service(tmp_path, model, audit_think=False).translate_file(_story(tmp_path), model='m:1', target='한국어',
+                                                                kind='general', keep_failed=True)
+    assert not any(kwargs.get('think') for kind, kwargs, _data in model.calls if kind == 'translate')
+
+
+# ── 번역 전 용어 검토 ──
+def test_planned_terms_are_reviewed_before_translating_so_no_line_is_retranslated(tmp_path):
+    model = Model(plan_term='사또', suggestion='사토')
+    result = _service(tmp_path, model).translate_file(_story(tmp_path), model='m:1', target='한국어',
+                                                     kind='general', pre_review=True)
+    assert result.text == '사토 웃었다.\n하늘이 파랗다.\n사토 떠났다.\n'      # 처음부터 고친 표기로
+    assert [(a.source, a.current, a.suggestion) for a in result.pre_review] == [('Sato', '사또', '사토')]
+    assert result.revision['reviewed'] == frozenset({'Sato'})
+    kinds = [kind for kind, _kwargs, _data in model.calls]
+    assert kinds.index('review') < kinds.index('translate')
+    _kind, kwargs, data = next(call for call in model.calls if call[0] == 'review')
+    assert kwargs['think'] is True
+    assert data['review'][0]['examples'] == [{'source': 'Sato smiled.'}, {'source': 'Sato left.'}]
+
+
+def test_without_the_option_terms_are_not_reviewed_before_translating(tmp_path):
+    model = Model()
+    result = _service(tmp_path, model).translate_file(_story(tmp_path), model='m:1', target='한국어',
+                                                     kind='general')
+    assert 'review' not in [kind for kind, _kwargs, _data in model.calls] and result.pre_review == ()
+    assert '사또' in result.text
+
+
+def test_a_folder_reviews_its_shared_terms_once_for_every_file(tmp_path):
+    folder = tmp_path / 'book'
+    folder.mkdir()
+    (folder / '1.txt').write_text('Sato smiled.\n', encoding='utf-8')
+    (folder / '2.txt').write_text('Sato left.\n', encoding='utf-8')
+    model = Model()
+    result = _service(tmp_path, model).translate_folder(folder, model='m:1', target='한국어', kind='general',
+                                                       pre_review=True)
+    assert sum(1 for kind, _k, _d in model.calls if kind == 'review') == 1
+    assert [(a.source, a.suggestion) for a in result.pre_review] == [('Sato', '사토')]
+    texts = sorted(item.text for _rel, item in result.translated)
+    assert texts == ['사토 떠났다.\n', '사토 웃었다.\n']
+    assert all(item.revision['reviewed'] == frozenset({'Sato'}) for _rel, item in result.translated)
+
+
+# ── 실측 도구 ──
+def test_the_benchmark_reports_time_calls_and_quality_per_file(tmp_path):
+    from tools import benchmark_translation as bench
+    data = tmp_path / 'data'
+    data.mkdir()
+    _story(data)
+    (data / 'items.json').write_text(json.dumps({'name': 'Sato smiled.'}), encoding='utf-8')
+    (data / 'README_사용안내.md').write_text('skip me', encoding='utf-8')
+    files = bench.dataset_files(data)
+    assert [path.name for path in files] == ['items.json', 'story.txt']
+    reports = bench.run(_service(tmp_path, Model()), files, model='m:1', out=tmp_path / 'out', root=data,
+                        echo=lambda _line: None)
+    assert all(not r.error and r.calls >= 1 and r.units >= 1 and r.structure_ok for r in reports)
+    assert (tmp_path / 'out' / 'story.txt').read_text(encoding='utf-8').startswith('사또')
+    total = bench.summary(reports)
+    assert total['files'] == 2 and total['failed'] == 0 and total['leftover_ratio'] == 0.0
+    slower = dict(total, seconds=total['seconds'] + 10, calls=total['calls'] * 2)
+    rows = bench.compare({'summary': slower}, {'summary': total})
+    assert rows[1].startswith('seconds') and '-' in rows[2]
+    assert bench.leftover_ratio('사토 雪梟駅', '한국어') > 0 and bench.leftover_ratio('雪梟駅', '日本語') == 0.0
+
+
+def test_a_glossary_review_is_split_to_fit_the_window_the_job_already_uses():
+    """검토 요청이 문맥 창을 키우면 모델을 다시 올리고, 커진 창이 이후 번역에도 쓰여 KV 캐시가 커진다."""
+    from services.tools.translation import _review_glossary
+    sizes = []
+
+    class Client:
+        def chat(self, model, messages, **kwargs):
+            sizes.append((len(json.loads(messages[-1]['content'])['review']), kwargs['num_ctx']))
+            return '{"reviews":[]}'
+    terms = {'用語%02d' % i: '용어%d' % i for i in range(25)}
+    examples = lambda source, _value: [{'source': (source + '。') * 60}]
+    _review_glossary(Client(), 'm:1', terms, examples, 'Japanese', '한국어', '', limit=12288)
+    assert sum(count for count, _ctx in sizes) == 25 and len(sizes) > 1
+    assert all(ctx <= 12288 for _count, ctx in sizes)
+    sizes.clear()
+    _review_glossary(Client(), 'm:1', terms, examples, 'Japanese', '한국어', '')     # 제한 없으면 한 번에
+    assert [count for count, _ctx in sizes] == [25]
