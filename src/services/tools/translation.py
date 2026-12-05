@@ -1211,6 +1211,9 @@ REVIEW_SCHEMA = {'type':'object','properties':{'reviews':{'type':'array','items'
 REVIEW_BATCH = 25          # 한 번에 검토할 용어 수(추론 토큰까지 문맥 창에 들어가게)
 REVIEW_TERM_LIST = 300     # 일관성 판단용으로 함께 보내는 전체 용어 수 상한
 REVIEW_EXAMPLES = 2        # 용어마다 보내는 예문(원문 줄 → 번역) 수
+# 번역 전 검토의 문맥 창 하한. 검수 추론 재번역을 켠 번역 작업은 이미 이 크기 이상을 쓰므로 모델을 다시
+# 올리지 않고, 폴더 메모리를 만든 직후(아직 작은 창)에도 검토 묶음이 너무 잘게 쪼개지지 않는다.
+REVIEW_MIN_CONTEXT = 12288
 
 
 @dataclass(frozen=True)
@@ -1269,26 +1272,40 @@ REVIEW_SYSTEM = ('You are a senior translation reviewer checking a glossary that
 
 
 def _review_glossary(client,model,terms,examples,source_language,target,summary,*,think=True,
-                     progress=None,cancelled=None):
+                     progress=None,cancelled=None,limit=None):
     """용어 {원문: 번역}을 REVIEW_BATCH개씩 추론 모델에 묻고, 실제로 바뀌는 제안(TermAdvice)만 돌려준다.
-    examples(원문, 번역)→예문 목록. 번역 전 검토는 원문 줄만, 번역 후 검토는 원문·번역 쌍을 준다."""
+    examples(원문, 번역)→예문 목록. 번역 전 검토는 원문 줄만, 번역 후 검토는 원문·번역 쌍을 준다.
+    limit: 이 모델이 지금 쓰는 문맥 창. 요청이 그보다 크면 묶음을 반씩 줄인다. 문맥 창이 커지면 Ollama가
+    모델을 다시 올리고, 커진 값은 이후 번역 요청에도 그대로 쓰여 KV 캐시가 계속 커진다."""
     advice=[]
     items=list(terms.items())
-    for start in range(0,len(items),REVIEW_BATCH):
+    known=dict(items[:REVIEW_TERM_LIST])
+    queue=[items[start:start+REVIEW_BATCH] for start in range(0,len(items),REVIEW_BATCH)]
+    done=0
+    while queue:
         if cancelled and cancelled():
             raise InterruptedError('Glossary review cancelled')
-        part=items[start:start+REVIEW_BATCH]
+        part=queue.pop(0)
         data={'source_language':source_language or 'auto','target_language':LANGUAGES.get(target,target),
-              'document_summary':(summary or '')[:600],'all_terms':dict(items[:REVIEW_TERM_LIST]),
+              'document_summary':(summary or '')[:600],'all_terms':known,
               'review':[{'source':source,'translation':value,'examples':examples(source,value)}
                         for source,value in part]}
         user=json.dumps(data,ensure_ascii=False)
         ctx,predict=_budget(len(REVIEW_SYSTEM)+len(user),len(part)*60,think)
+        if limit and ctx>limit:
+            if len(part)>1:
+                queue[:0]=[part[:len(part)//2],part[len(part)//2:]]
+                continue
+            if len(known)>len(part):            # 한 용어로도 넘치면 일관성 참고용 전체 목록을 줄인다
+                known=dict(part)
+                queue.insert(0,part)
+                continue
         response=client.chat(model,[{'role':'system','content':REVIEW_SYSTEM},{'role':'user','content':user}],
                              temperature=.1,format=REVIEW_SCHEMA,think=think,num_ctx=ctx,num_predict=predict)
         advice.extend(_parse_review(response,dict(part)))
+        done+=len(part)
         if progress:
-            progress(min(len(items),start+len(part)),len(items))
+            progress(done,len(items))
     return tuple(advice)
 
 
@@ -1796,7 +1813,8 @@ class TranslationService:
         if terms:
             try:
                 advice=_review_glossary(client,model,terms,lambda source,_value:_source_examples(lines,source),
-                                        source_language,target,memory.summary,cancelled=cancelled)
+                                        source_language,target,memory.summary,cancelled=cancelled,
+                                        limit=max(self._contexts.get(model,0),REVIEW_MIN_CONTEXT))
             except InterruptedError:
                 raise
             except (ValueError,TypeError,KeyError,RuntimeError):
@@ -1832,7 +1850,8 @@ class TranslationService:
         try:
             return _review_glossary(client,model,terms,lambda source,value:_term_examples(states,source,value),
                                     getattr(memory,'source_language',''),target,
-                                    getattr(memory,'summary',''),think=think,progress=progress,cancelled=cancelled)
+                                    getattr(memory,'summary',''),think=think,progress=progress,cancelled=cancelled,
+                                    limit=self._contexts.get(model))
         finally:
             self._active=None
 

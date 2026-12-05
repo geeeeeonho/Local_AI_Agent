@@ -164,3 +164,22 @@ def test_the_benchmark_reports_time_calls_and_quality_per_file(tmp_path):
     rows = bench.compare({'summary': slower}, {'summary': total})
     assert rows[1].startswith('seconds') and '-' in rows[2]
     assert bench.leftover_ratio('사토 雪梟駅', '한국어') > 0 and bench.leftover_ratio('雪梟駅', '日本語') == 0.0
+
+
+def test_a_glossary_review_is_split_to_fit_the_window_the_job_already_uses():
+    """검토 요청이 문맥 창을 키우면 모델을 다시 올리고, 커진 창이 이후 번역에도 쓰여 KV 캐시가 커진다."""
+    from services.tools.translation import _review_glossary
+    sizes = []
+
+    class Client:
+        def chat(self, model, messages, **kwargs):
+            sizes.append((len(json.loads(messages[-1]['content'])['review']), kwargs['num_ctx']))
+            return '{"reviews":[]}'
+    terms = {'用語%02d' % i: '용어%d' % i for i in range(25)}
+    examples = lambda source, _value: [{'source': (source + '。') * 60}]
+    _review_glossary(Client(), 'm:1', terms, examples, 'Japanese', '한국어', '', limit=12288)
+    assert sum(count for count, _ctx in sizes) == 25 and len(sizes) > 1
+    assert all(ctx <= 12288 for _count, ctx in sizes)
+    sizes.clear()
+    _review_glossary(Client(), 'm:1', terms, examples, 'Japanese', '한국어', '')     # 제한 없으면 한 번에
+    assert [count for count, _ctx in sizes] == [25]
