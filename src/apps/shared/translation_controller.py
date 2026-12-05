@@ -304,7 +304,8 @@ class TranslationController:
                  'source_language':self.translation_source_language.get(),
                  'glossary':self.translation_glossary_text.get('1.0','end'),
                  'output_path':self.translation_output.get().strip() or None,
-                 'translate_name':self.translation_translate_name.get()}
+                 'translate_name':self.translation_translate_name.get(),
+                 'pre_review':self.translation_auto_term_review.get()}
         if is_media(path):
             return self.start_media_translation(options)
         self.save_translation_preferences()
@@ -381,7 +382,7 @@ class TranslationController:
             self.translation_open_button.configure(state='normal')
             self._translation_revisable=('file',result)
             self.translation_terms_editor.load(result.glossary)
-            self.translation_terms_editor.show_applied(auto.advice if auto.result is not None else ())
+            self.translation_terms_editor.show_applied(auto.applied())
             self.root.bell()
             # 다음 번역(다른 언어 등)이 이전 결과 경로를 재사용하지 않도록 비운다.
             self.translation_output.set('')
@@ -418,10 +419,10 @@ class TranslationController:
                 terms.update(item.glossary)
             if result.memory is not None:
                 terms.update(result.memory.terms)
-            if auto.result is not None:                 # 자동 검토가 고친 용어가 폴더 메모리 값에 덮이지 않게
-                terms.update({item.source:item.suggestion for item in auto.advice})
+            if auto.applied():                          # 자동 검토가 고친 용어가 폴더 메모리 값에 덮이지 않게
+                terms.update({item.source:item.suggestion for item in auto.applied()})
             self.translation_terms_editor.load(terms)
-            self.translation_terms_editor.show_applied(auto.advice if auto.result is not None else ())
+            self.translation_terms_editor.show_applied(auto.applied())
             self.root.bell()
             self.translation_output.set('')
             reasons={'already translated':'이미 번역됨','already in the target language':'이미 번역 언어',
@@ -518,7 +519,8 @@ class TranslationController:
             source=options['source_language']
             recognition=options_from(prefs,language=source if source in SOURCES else '자동 감지',model=model)
             job=Translate(target=options['target'],model=options['model'],style=options['style'],main_name=main_name,
-                          glossary=options['glossary'],precise=options['precise'],keep_failed=options['keep_failed'])
+                          glossary=options['glossary'],precise=options['precise'],keep_failed=options['keep_failed'],
+                          pre_review=options['pre_review'])
             # 앞선 실행이 원어 자막만 남겼으면(번역 실패) 그 자막을 다시 쓰지 않고 번역만 한다.
             _done,reuse=self.services.subtitles.already_done(path,recognition,job)
             result=self.services.subtitles.make(path,recognition,translate=job,progress=progress,cancelled=stop,
@@ -545,7 +547,7 @@ class TranslationController:
             self._translation_revisable=('media',result)
             self.translation_terms_editor.load(getattr(result.translated,'glossary',None) or {})
             auto=self._translation_auto_review
-            self.translation_terms_editor.show_applied(auto.advice if auto.result is not None else ())
+            self.translation_terms_editor.show_applied(auto.applied())
             set_text(self.translation_source_text,result.text[:12000])
             set_text(self.translation_result_text,(result.translated_text or result.text)[:12000])
             set_text(self.translation_memory_text,report_text(result))
@@ -630,7 +632,8 @@ class TranslationController:
 
     def _auto_review_translation(self,kind,result,model,stop):
         """(작업 스레드) 번역 도구: 번역 결과에 이어 AI 용어 검토·적용. 고쳐 쓴 결과(없으면 원래 결과)."""
-        auto=self.auto_review_terms('tools.translate',self.translation_say,translation_results(kind,result),
+        auto=self.auto_review_terms('tools.translate',self.translation_say,
+                                    translation_results(kind,result)+([result] if kind=='folder' else []),
                                     lambda changes:self._revise_translation(kind,result,changes,stop),
                                     model=model,stop=stop)
         self._translation_auto_review=auto
@@ -639,14 +642,22 @@ class TranslationController:
     def auto_review_terms(self,key,say,translations,revise,*,model,stop):
         """(작업 스레드) 번역에 이어 같은 작업 안에서 용어 사전을 추론 모델로 검토하고, 제안을 바로 적용한다.
 
-        translations: 검토할 번역 Result들, revise(바뀐 용어)→새 결과. 번역은 이미 끝나 저장됐으므로 검토가
-        실패하거나 취소돼도 번역 결과는 그대로 쓴다(AutoReview.result가 None이면 바뀐 것 없음)."""
+        translations: 검토할 번역 Result들, revise(바뀐 용어)→새 결과. 번역 전에 이미 검토한 용어(계획 단계
+        용어, Result.pre_review)는 다시 묻지 않고, 번역하며 새로 정한 용어만 검토한다. 번역은 이미 끝나
+        저장됐으므로 검토가 실패하거나 취소돼도 번역 결과는 그대로 쓴다(AutoReview.result가 None이면 바뀐 것 없음)."""
+        pre={}
+        for item in translations:
+            pre.update((advice.source,advice) for advice in getattr(item,'pre_review',()) or ())
+        pre=tuple(pre.values())
         translations=[item for item in translations if getattr(item,'revision',None) is not None]
+        reviewed=set()
         terms={}
         for item in translations:
             terms.update(item.glossary)
+            reviewed.update(item.revision.get('reviewed',()))
+        terms={source:value for source,value in terms.items() if source not in reviewed}
         if not translations or not terms:
-            return AutoReview()
+            return AutoReview(pre=pre)
         self._glossary_review_say=(key,say)
         events=self.services.events
         events.emit('runtime.progress',{'service':'glossary-review','key':key,
@@ -659,12 +670,12 @@ class TranslationController:
             advice=self.services.translator.review_terms(translations,terms,model=model,progress=progress,
                                                          cancelled=stop)
             if not advice:
-                return AutoReview()
+                return AutoReview(pre=pre)
             events.emit('runtime.progress',{'service':'glossary-review','key':key,
                         'message':'AI 제안 %d개 적용 중 · 그 용어가 든 줄만 다시 번역합니다...'%len(advice)})
-            return AutoReview(revise({item.source:item.suggestion for item in advice}),tuple(advice))
+            return AutoReview(revise({item.source:item.suggestion for item in advice}),tuple(advice),pre=pre)
         except Exception as exc:          # 취소 포함: 번역 결과는 살린다
-            return AutoReview(None,tuple(advice),exc)
+            return AutoReview(None,tuple(advice),exc,pre=pre)
 
     def review_translation_terms(self,terms):
         """[AI 검토]: 마지막 번역의 용어 사전을 추론 모델로 검토한다(파일은 바꾸지 않고 제안만 보인다)."""

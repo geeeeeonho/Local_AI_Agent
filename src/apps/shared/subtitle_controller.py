@@ -812,7 +812,8 @@ class SubtitleController:
                 return
             translate = Translate(target=self.subtitle_target.get(), model=self.subtitle_llm.get(),
                                   style=prefs['style'], main_name=self.subtitle_main_name.get(),
-                                  translate_name=self.subtitle_translate_name.get())
+                                  translate_name=self.subtitle_translate_name.get(),
+                                  pre_review=self.subtitle_auto_term_review.get())
         self.save_subtitle_preferences()
         self._subtitle_cancel = Event()
         self.subtitle_start_button.configure(state='disabled')
@@ -913,7 +914,7 @@ class SubtitleController:
                 self.subtitle_terms_editor.load(terms, note='' if terms else
                                                 '번역 자막을 만들면 번역에 쓴 용어가 여기에 표시됩니다.')
                 auto = self._subtitle_auto_review
-                self.subtitle_terms_editor.show_applied(auto.advice if auto.result is not None else ())
+                self.subtitle_terms_editor.show_applied(auto.applied())
             elif batch.skipped and not batch.failed and not batch.unmatched:
                 set_text(self.subtitle_report_text, skipped_text(batch))
                 self.subtitle_say('Ready', '새로 만들 파일이 없습니다: %d개 모두 옆에 자막이 이미 있어 건너뛰었습니다.'

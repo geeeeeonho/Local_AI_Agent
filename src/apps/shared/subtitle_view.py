@@ -209,8 +209,8 @@ def build(parent, w, toolbar=None):
            '폴더를 고른 경우: 결과는 원본 옆 "폴더명.<번역 언어>" 폴더에 같은 구조로 정리되고(원본 폴더는 그대로), '
            '그 안의 하위 폴더 이름도 번역합니다.')
     _check(w.subtitle_translate_options, '번역 후 AI 용어 검토 자동 진행 (느림)', w.subtitle_auto_term_review,
-           '번역 자막을 만든 뒤 같은 작업 안에서 용어 사전을 추론(thinking) 모드로 검토하고, 고칠 용어가 든 자막만 '
-           '바로 다시 번역합니다. 바꾼 용어는 [용어 사전 수정] 탭에 "적용됨"으로 표시됩니다.')
+           '번역 전에 정한 용어를 추론(thinking) 모드로 검토해 고친 뒤 번역하고, 번역 중 새로 생긴 용어는 끝난 뒤 '
+           '검토해 그 용어가 든 자막만 다시 번역합니다. 바꾼 용어는 [용어 사전 수정] 탭에 "적용됨"으로 표시됩니다.')
     w.subtitle_translate.trace_add('write', lambda *_: w.toggle_subtitle_translation())
 
     w.subtitle_advanced_button = ttk.Button(body, text='고급 설정 ▸', command=w.toggle_subtitle_advanced)

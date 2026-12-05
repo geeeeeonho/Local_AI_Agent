@@ -24,19 +24,27 @@ WINDOW_SIZE = '960x680'
 
 
 class AutoReview(NamedTuple):
-    """번역 뒤 자동 용어 검토의 결과: 고쳐 쓴 결과(없으면 None), 적용한 제안, 실패 원인."""
+    """자동 용어 검토의 결과: 번역 뒤 검토로 고쳐 쓴 결과(없으면 None)와 그 제안, 실패 원인,
+    번역 전 검토로 고친 용어(pre, 번역에 이미 반영됨)."""
     result: object = None
     advice: tuple = ()
     error: Exception | None = None
+    pre: tuple = ()
+
+    def applied(self):
+        """결과에 반영된 제안 전부(번역 전 + 번역 뒤). 같은 용어는 나중 것이 남는다."""
+        merged = {item.source: item for item in self.pre}
+        if self.result is not None:
+            merged.update((item.source, item) for item in self.advice)
+        return tuple(merged.values())
 
     def note(self, friendly=str):
         """상태 줄에 덧붙일 한 마디. friendly: 오류를 사용자 말로 바꾸는 함수(화면마다 다르다)."""
         if self.error is not None:
             return (' · AI 용어 검토 중단(번역은 완료)' if isinstance(self.error, InterruptedError) else
                     ' · AI 용어 검토 실패(번역은 완료): '+friendly(self.error))
-        if self.result is not None:
-            return ' · AI 용어 검토로 %d개 고침'%len(self.advice)
-        return ''
+        applied = self.applied()
+        return ' · AI 용어 검토로 %d개 고침' % len(applied) if applied else ''
 
 
 class _TermsView:
