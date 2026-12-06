@@ -1211,6 +1211,8 @@ class SubtitleService:
             output_path=translated, resume=True, keep_failed=options.keep_failed,
             glossary=options.glossary, precise=options.precise, source_language=source_language,
             pre_review=options.pre_review,
+            phase=lambda key, done, total: report(key, done / total if total else 0.0,
+                                                  '%d/%d' % (done, total) if total else ''),
             progress=lambda done, total: report('translate', done / total if total else 0.0,
                                                 '%d/%d' % (done, total)),
             cancelled=cancelled)

@@ -183,3 +183,82 @@ def test_a_glossary_review_is_split_to_fit_the_window_the_job_already_uses():
     sizes.clear()
     _review_glossary(Client(), 'm:1', terms, examples, 'Japanese', '한국어', '')     # 제한 없으면 한 번에
     assert [count for count, _ctx in sizes] == [25]
+
+
+class StubbornModel(Model):
+    """추론 없이는 어떤 줄도 번역하지 못하는 모델(모든 줄이 검증에 실패해 원문 유지가 된다)."""
+    def chat(self, name, messages, **kwargs):
+        data = json.loads(messages[-1]['content'])
+        if 'items' not in data:
+            return super().chat(name, messages, **kwargs)
+        self.calls.append(('translate', kwargs, data))
+        out = [{'id': row['id'], 'text': ('번역된 문장 %s.' % row['text'].split()[-1].rstrip('.'))
+                if kwargs.get('think') else row['text']} for row in data['items']]
+        return json.dumps({'translations': out, 'new_terms': {}}, ensure_ascii=False)
+
+
+def test_thinking_in_the_final_audit_is_bounded_and_never_retried(tmp_path):
+    """분량이 큰 문서에서 100% 뒤에 오래 멈추던 원인: 문제 줄마다 추론 요청이 재시도·분할로 여러 번 나갔다."""
+    from services.tools.translation import AUDIT_BATCH_ITEMS, AUDIT_THINK_LIMIT
+    lines = ''.join('Line number %d.\n' % n for n in range(100))
+    model = StubbornModel()
+    phases = []
+    result = _service(tmp_path, model).translate_file(
+        _story(tmp_path, lines), model='m:1', target='한국어', kind='general', keep_failed=True,
+        phase=lambda key, done, total: phases.append((key, done, total)))
+    thinking = [data for kind, kwargs, data in model.calls if kind == 'translate' and kwargs.get('think')]
+    assert len(thinking) == AUDIT_THINK_LIMIT // AUDIT_BATCH_ITEMS              # 한 묶음에 한 번씩만
+    assert result.text.count('번역된 문장') == AUDIT_THINK_LIMIT                # 그 줄들은 고쳐졌다
+    assert len(result.kept_lines) == 100 - AUDIT_THINK_LIMIT                    # 나머지는 예전처럼 원문 유지
+    assert ('audit_think', 0, AUDIT_THINK_LIMIT // AUDIT_BATCH_ITEMS) in phases  # 화면에 단계를 알린다
+
+
+def test_rechecking_retranslated_lines_does_not_rescan_the_whole_document(tmp_path, monkeypatch):
+    calls = []
+    real = translation._inconsistent_units
+    monkeypatch.setattr(translation, '_inconsistent_units',
+                        lambda *args: calls.append(args[4] if len(args) > 4 else None) or real(*args))
+    lines = ''.join('Line number %d.\n' % n for n in range(60))
+    _service(tmp_path, StubbornModel()).translate_file(_story(tmp_path, lines), model='m:1', target='한국어',
+                                                       kind='general', keep_failed=True)
+    assert sum(1 for only in calls if only is None) <= 3                       # 전체 검사는 몇 번뿐
+    assert any(only for only in calls)                                         # 다시 번역한 줄만 확인
+
+
+def test_the_audit_of_some_lines_matches_the_full_audit():
+    from core.tools.translation import Piece
+    from services.tools.translation_memory import TranslationMemory
+    units = [Piece(i, text, '\n') for i, text in enumerate(['佐藤が来た。', '雨だ。', '佐藤が笑った。'])]
+    complete = {0: '사토가 왔다.', 1: '雨だ。', 2: '사또가 웃었다.'}
+    memory = TranslationMemory(terms={'佐藤': '사토'})
+    memory.enforced, memory.target, memory.source_language = {}, 'Korean', 'Japanese'
+    full = translation._audit(units, complete, memory, set())
+    assert set(full) == {1, 2}
+    assert translation._audit(units, complete, memory, set(), only=[2]) == {2: full[2]}
+
+
+def test_the_automatic_review_looks_at_the_most_frequent_terms_first(tmp_path):
+    model = Model()
+    service = _service(tmp_path, model)
+    result = service.translate_file(_story(tmp_path, 'Sato smiled.\nSato left.\nTom came.\nSato sat.\n'),
+                                    model='m:1', target='한국어', kind='general')
+    service.review_terms([result], {'Tom': '톰', 'Sato': '사또'}, limit=1)
+    _kind, _kwargs, data = [call for call in model.calls if call[0] == 'review'][-1]
+    assert [item['source'] for item in data['review']] == ['Sato']
+
+
+def test_a_review_batch_that_runs_out_of_output_keeps_the_others(tmp_path):
+    from services.tools.translation import _review_glossary
+    answers = iter([ValueError('Model output hit the length limit'),
+                    '{"reviews":[{"source":"B","suggestion":"비","reason":"r"}]}'])
+
+    class Client:
+        def chat(self, model, messages, **kwargs):
+            answer = next(answers)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+    terms = {'A%02d' % i: 'a' for i in range(25)}
+    terms['B'] = 'b'
+    advice = _review_glossary(Client(), 'm:1', terms, lambda *_: [], 'English', '한국어', '')
+    assert [(a.source, a.suggestion) for a in advice] == [('B', '비')]

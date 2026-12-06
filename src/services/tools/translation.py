@@ -540,20 +540,30 @@ def _sentences(text):
     return ends+(0 if tail and _SENTENCE_END.search(tail[-1:]+' ') else 1)
 
 
-def _audit(units,complete,memory,failures,skip=()):
+def _length_median(units,complete,failures):
+    """원문 대비 번역문 길이 비율의 중앙값(8줄 미만이면 None). 검수의 잘림·덧붙임 판단 기준."""
+    ratios=sorted(len(_core(complete[i]))/len(_core(u.text)) for i,u in enumerate(units)
+                  if i in complete and i not in failures and len(_core(u.text))>=8)
+    return ratios[len(ratios)//2] if len(ratios)>=8 else None
+
+
+def _audit(units,complete,memory,failures,skip=(),only=None,median=None):
     """마지막 원문 대조 검수. 모델 없이 계산만으로 줄마다 확인하고 {구간 번호: 사유}를 돌려준다.
     - 번역 안 됨: 번역문이 원문과 같다
     - 원문 문자 잔류·다른 언어 혼입: 번역 언어가 쓰지 않는 문자나 원문에 없던 외국어 단어
     - 용어 불일치: 정해진 한중일 인명·용어와 다르게 옮김
     - 길이 이상: 이 문서의 원문 대비 번역문 길이 비율(중앙값)에서 크게 벗어남(잘림·덧붙임 의심)"""
+    # only: 이 구간들만 본다(다시 번역한 줄을 확인할 때 문서 전체를 매번 다시 검사하지 않는다. 큰 문서에서
+    # 배치마다 전체를 검사해 100%에서 오래 멈춰 보였다). median: 미리 구한 길이 비율 중앙값.
     issues={}
     target=getattr(memory,'target','')
     source_language=getattr(memory,'source_language','')
     allowed=' '.join(memory.terms.values())
-    ratios=sorted(len(_core(complete[i]))/len(_core(u.text)) for i,u in enumerate(units)
-                  if i in complete and i not in failures and len(_core(u.text))>=8)
-    median=ratios[len(ratios)//2] if len(ratios)>=8 else None
-    for index,unit in enumerate(units):
+    if median is None:
+        median=_length_median(units,complete,failures)
+    indexes=range(len(units)) if only is None else sorted(set(only))
+    for index in indexes:
+        unit=units[index]
         if index not in complete or index in failures or index in skip:
             continue
         answer=complete[index]
@@ -578,7 +588,7 @@ def _audit(units,complete,memory,failures,skip=()):
         elif len(answer_core)>max(12,len(source_core)*(median or 1.5)*2.5) and \
                 _sentences(answer)>=_sentences(unit.text)+2:
             issues[index]='extra sentences that are not in the source (possibly added content)'
-    for index in _inconsistent_units(units,complete,memory,failures):
+    for index in _inconsistent_units(units,complete,memory,failures,only):
         if index not in skip:
             issues.setdefault(index,'inconsistent name/term translation')
     return issues
@@ -677,11 +687,15 @@ def _inconsistent_term(source,answer,memory):
                  if key in source and value not in answer), None)
 
 
-def _inconsistent_units(units,complete,memory,failures):
+def _inconsistent_units(units,complete,memory,failures,only=None):
     """나중에 정해진 한중일 인명·용어와 다르게 옮겨진(정해지기 전에 번역된) 구간 번호."""
-    return [index for index,unit in enumerate(units)
+    terms=_consistency_terms(memory)          # 줄마다 다시 만들지 않는다(줄 수 × 용어 수)
+    if not terms:
+        return []
+    indexes=range(len(units)) if only is None else sorted(set(only))
+    return [index for index in indexes
             if index in complete and index not in failures
-            and _inconsistent_term(unit.text,complete[index],memory)]
+            and any(key in units[index].text and value not in complete[index] for key,value in terms)]
 
 
 def _learn_terms(memory,learned,items,values):
@@ -732,6 +746,55 @@ def _clean_single(source, answer):
                 not source.strip().startswith(left):
             text=text[1:-1].strip()
     return _join_added_breaks(source,text)
+
+
+# 구간 번역 밖에서 시간이 드는 단계(translate_file의 phase 키). 화면 이름은 앱이 붙인다.
+PHASES = ('pre_review','audit_think','audit','repair','verify')
+AUDIT_THINK_LIMIT = 24     # 검수에서 추론으로 다시 번역하는 줄 수(작업마다). 넘는 줄은 예전처럼 추론 없이
+AUDIT_THINK_MAX = 64       # 긴 문서도 이 이상은 추론하지 않는다(추론 요청은 이 수의 1/4번 이하)
+
+
+def _audit_think_limit(count):
+    """구간 수에 맞춘 검수 추론 줄 수: 기본 24줄, 50구간마다 1줄씩 늘려 최대 64줄."""
+    return min(AUDIT_THINK_MAX,max(AUDIT_THINK_LIMIT,count//50))
+
+
+def _think_once(client,model,items,memory,target,style,kind,recent,doc,tokens_for_segment,notes):
+    """추론을 켜고 딱 한 번 묻는다. 검증을 통과한 줄만 {구간 번호: 번역}.
+
+    형식 오류·출력 길이 초과·연결 문제면 빈 결과다. 일반 배치처럼 재시도·분할·한 줄씩 묻기를 하지
+    않는다: 추론 요청은 한 번에 수십 초~수 분이라, 이미 어려운 줄에서 그 단계를 모두 밟으면 배치 하나에
+    추론 요청이 열 번 넘게 나가 100% 뒤에 한참 멈춘 것처럼 보였다. 실패한 줄은 부르는 쪽이 예전처럼
+    추론 없이 다시 번역한다."""
+    saved=(getattr(memory,'think',False),getattr(memory,'think_tokens',THINK_TOKENS))
+    memory.think,memory.think_tokens=True,AUDIT_THINK_TOKENS
+    try:
+        values,_learned=_ask(client,model,items,memory,target,style,kind,recent,doc,notes=notes)
+    except InterruptedError:
+        raise
+    except (ValueError,TypeError,KeyError,OSError):
+        return {}
+    finally:
+        memory.think,memory.think_tokens=saved
+    accepted={}
+    for (idx,unit),value in zip(items,values):
+        value=_strip_added_label(unit.text,_speaker(doc,unit),_clean_answer(unit.text,value))
+        try:
+            _validate(unit.text,value,memory,tokens_for_segment[unit.segment_index])
+        except ValueError:
+            continue
+        accepted[idx]=value
+    return accepted
+
+
+def _audit_priority(issues,failures):
+    """추론으로 먼저 다시 번역할 순서: 원문으로 남은 줄 → 번역 안 됨·원문 잔류 → 그 밖(길이·표기)."""
+    def rank(index):
+        reason=issues[index]
+        if index in failures:
+            return 0
+        return 1 if ('untranslated' in reason or 'source' in reason or 'script' in reason) else 2
+    return sorted(issues,key=lambda index:(rank(index),index))
 
 
 def _translate_batch(client,model,items,memory,target,style,kind,recent,tokens_for_segment,doc,
@@ -1214,6 +1277,8 @@ REVIEW_EXAMPLES = 2        # 용어마다 보내는 예문(원문 줄 → 번역
 # 번역 전 검토의 문맥 창 하한. 검수 추론 재번역을 켠 번역 작업은 이미 이 크기 이상을 쓰므로 모델을 다시
 # 올리지 않고, 폴더 메모리를 만든 직후(아직 작은 창)에도 검토 묶음이 너무 잘게 쪼개지지 않는다.
 REVIEW_MIN_CONTEXT = 12288
+REVIEW_THINK_TOKENS = 4096   # 용어 묶음 하나를 검토하는 추론 토큰(용어 판단에는 번역 배치만큼 길 필요가 없다)
+AUTO_REVIEW_TERMS = 40       # 번역 뒤 자동 검토가 보는 용어 수 상한(원문에 자주 나오는 것부터)
 
 
 @dataclass(frozen=True)
@@ -1291,7 +1356,7 @@ def _review_glossary(client,model,terms,examples,source_language,target,summary,
               'review':[{'source':source,'translation':value,'examples':examples(source,value)}
                         for source,value in part]}
         user=json.dumps(data,ensure_ascii=False)
-        ctx,predict=_budget(len(REVIEW_SYSTEM)+len(user),len(part)*60,think)
+        ctx,predict=_budget(len(REVIEW_SYSTEM)+len(user),len(part)*60,think,REVIEW_THINK_TOKENS)
         if limit and ctx>limit:
             if len(part)>1:
                 queue[:0]=[part[:len(part)//2],part[len(part)//2:]]
@@ -1300,9 +1365,13 @@ def _review_glossary(client,model,terms,examples,source_language,target,summary,
                 known=dict(part)
                 queue.insert(0,part)
                 continue
-        response=client.chat(model,[{'role':'system','content':REVIEW_SYSTEM},{'role':'user','content':user}],
-                             temperature=.1,format=REVIEW_SCHEMA,think=think,num_ctx=ctx,num_predict=predict)
-        advice.extend(_parse_review(response,dict(part)))
+        try:
+            response=client.chat(model,[{'role':'system','content':REVIEW_SYSTEM},{'role':'user','content':user}],
+                                 temperature=.1,format=REVIEW_SCHEMA,think=think,num_ctx=ctx,num_predict=predict)
+            advice.extend(_parse_review(response,dict(part)))
+        except ValueError:
+            # 추론이 길어져 출력 한도를 넘는 등: 이 묶음만 건너뛴다(앞서 받은 제안은 살린다).
+            pass
         done+=len(part)
         if progress:
             progress(done,len(items))
@@ -1438,11 +1507,17 @@ class TranslationService:
                        output_path=None,progress:Callable[[int,int],None]|None=None,
                        cancelled:Callable[[],bool]|None=None, resume=True,
                        keep_failed=False, glossary=None, precise=False,
-                       source_language='auto', shared=None, translate_name=False, pre_review=False) -> Result:
+                       source_language='auto', shared=None, translate_name=False, pre_review=False,
+                       phase:Callable[[str,int,int],None]|None=None) -> Result:
         """shared: 폴더 맥락 공유용 {'memory','lead_in','label','key','reviewed'}. 주면 문서 메모리를 새로
         만들지 않고 폴더 메모리(용어·인물·문체·앞 파일까지의 줄거리)를 이어받는다.
         pre_review: 번역을 시작하기 전에 계획 단계 용어를 원문 예문과 함께 추론 모드로 검토해 고친 뒤
-        번역한다(폴더 메모리를 받으면 폴더 쪽에서 이미 검토했다)."""
+        번역한다(폴더 메모리를 받으면 폴더 쪽에서 이미 검토했다).
+        phase(단계, 끝낸 수, 전체 수): 구간 번역(progress) 밖에서 시간이 드는 단계를 알린다. 단계는
+        PHASES의 키다. 이게 없으면 화면은 0%(번역 전 검토)나 100%(마무리 검수)에서 멈춘 것처럼 보였다."""
+        def tell(key,done=0,total=0):
+            if phase:
+                phase(key,done,total)
         user_terms=parse_glossary(glossary) if isinstance(glossary,str) else dict(glossary or {})
         self._abort.clear()
         user_cancelled=cancelled
@@ -1522,7 +1597,8 @@ class TranslationService:
             if pre_review and not shared:
                 pre_advice,reviewed=self._pre_review(client,model,memory,[unit.text for unit in units],
                                                      target,source_name,checkpoint,cancelled,skip=user_terms,
-                                                     fresh=not checkpoint.completed())
+                                                     fresh=not checkpoint.completed(),
+                                                     progress=lambda done,total:tell('pre_review',done,total))
             memory.file_label=shared['label'] if shared else ''
             lead_in=list(shared.get('lead_in') or ()) if shared else []
             # 사용자 용어가 모델이 만든 용어보다 우선한다(저장하지 않고 실행마다 적용).
@@ -1604,24 +1680,58 @@ class TranslationService:
             # 최종 검수: 원문과 줄 단위로 대조해 문제가 있는 줄만 반려하고 사유를 붙여 한 번 더 번역한다.
             # 다시 번역한 결과도 검수를 통과해야 채택하고, 아니면 기존 번역을 두고 보고서에 남긴다.
             issues=_audit(units,complete,memory,failures,skip=alias) if memory.target else {}
+            median=_length_median(units,complete,failures)
             fixed=0
-            # 반려된 줄만 추론(thinking)을 켜고 작은 배치로 다시 번역한다. 정밀 모드를 꺼도 문제 줄은
-            # 깊게 검토하고, 전체를 추론하는 비용은 들지 않는다(추론을 모르는 모델은 그냥 다시 번역).
-            audit_think=self.audit_think and not precise
-            if audit_think:
-                memory.think,memory.think_tokens=True,AUDIT_THINK_TOKENS
-            if audit_think:
-                # 검증을 끝내 통과하지 못해 원문으로 남긴 줄도 추론으로 한 번 더 시도한다.
+            def settle(pending,before,reasons):
+                """다시 번역한 줄을 그 줄만 검수해 채택하거나 되돌린다. 고친 줄 번호들."""
+                nonlocal fixed
+                recovered={idx for idx in pending if idx in failures}
+                failures.difference_update(recovered)     # 검증을 통과했다(원문 유지 목록에서 뺀다)
+                still=_audit(units,complete,memory,failures,skip=alias,only=pending,median=median)
+                good=set()
+                for idx in pending:
+                    if idx in recovered and idx in still:
+                        complete[idx]=before[idx];failures.add(idx)   # 검수에 걸리면 원문 유지로 되돌린다
+                    elif idx in still and still[idx]==reasons[idx]:
+                        complete[idx]=before[idx]          # 나아지지 않았으면 기존 번역 유지
+                    else:
+                        fixed+=1;good.add(idx)
+                checkpoint.save_units([(idx,complete[idx]) for idx in pending])
+                if recovered:
+                    checkpoint.save_failed(failures)
+                return good
+            # 1) 문제 줄 가운데 앞쪽 AUDIT_THINK_LIMIT줄만 추론(thinking)으로 한 번씩 다시 번역한다(정밀 모드가
+            #    아닐 때). 검증을 끝내 통과하지 못해 원문으로 남긴 줄도 여기서 한 번 더 시도한다.
+            done_think=set()
+            if self.audit_think and not precise and memory.target:
+                hard=dict(issues)
                 for index in sorted(failures):
                     if index not in alias and index in complete:
-                        issues.setdefault(index,'every earlier attempt failed validation; translate this line '
-                                                'completely and faithfully')
-            audit_groups=(_batch_ranges([units[i] for i in issues],AUDIT_BATCH_ITEMS,AUDIT_BATCH_CHARS)
-                          if audit_think else _batch_ranges([units[i] for i in issues]))
-            for group in audit_groups:
+                        hard.setdefault(index,'every earlier attempt failed validation; translate this line '
+                                              'completely and faithfully')
+                chosen=_audit_priority(hard,failures)[:_audit_think_limit(len(units))]
+                groups=_batch_ranges([units[i] for i in chosen],AUDIT_BATCH_ITEMS,AUDIT_BATCH_CHARS)
+                for number,group in enumerate(groups,1):
+                    if cancelled and cancelled():
+                        raise InterruptedError('Translation cancelled; progress is saved')
+                    tell('audit_think',number-1,len(groups))
+                    pending=[chosen[i] for i in group]
+                    items=[(idx,units[idx]) for idx in pending]
+                    accepted=_think_once(client,model,items,memory,target,style,doc.selected,
+                                         _recent(units,complete,pending[0]),doc,maps,
+                                         {idx:hard[idx] for idx in pending})
+                    if accepted:
+                        before={idx:complete[idx] for idx in accepted}
+                        complete.update(accepted)
+                        done_think|=settle(list(accepted),before,hard)
+            # 2) 남은 문제 줄은 예전처럼 추론 없이 사유를 붙여 다시 번역한다(원문 유지 줄은 제외).
+            rest=[idx for idx in issues if idx not in done_think]
+            groups=_batch_ranges([units[i] for i in rest])
+            for number,group in enumerate(groups,1):
                 if cancelled and cancelled():
                     raise InterruptedError('Translation cancelled; progress is saved')
-                pending=[list(issues)[i] for i in group]
+                tell('audit',number-1,len(groups))
+                pending=[rest[i] for i in group]
                 items=[(idx,units[idx]) for idx in pending]
                 before={idx:complete[idx] for idx in pending}
                 try:
@@ -1632,27 +1742,15 @@ class TranslationService:
                 except ValueError:
                     continue
                 complete.update(zip(pending,translated))
-                recovered={idx for idx in pending if idx in failures}
-                failures.difference_update(recovered)     # 검증을 통과했다(원문 유지 목록에서 뺀다)
-                still=_audit(units,complete,memory,failures,skip=alias)
-                for idx in pending:
-                    if idx in recovered and idx in still:
-                        complete[idx]=before[idx];failures.add(idx)   # 검수에 걸리면 원문 유지로 되돌린다
-                    elif idx in still and still[idx]==issues[idx]:
-                        complete[idx]=before[idx]          # 나아지지 않았으면 기존 번역 유지
-                    else:
-                        fixed+=1
-                checkpoint.save_units([(idx,complete[idx]) for idx in pending])
-                if recovered:
-                    checkpoint.save_failed(failures)
-            if audit_think:
-                memory.think,memory.think_tokens=False,THINK_TOKENS
+                settle(pending,before,issues)
             # 다시 번역해도 원어·다른 언어 조각이 남은 줄은 그 조각만 고친다(줄 전체를 또 묻지 않는다).
             if memory.target:
                 left=[idx for idx in _audit(units,complete,memory,failures,skip=alias)
                       if leftover_fragments(units[idx].text,complete[idx],getattr(memory,'source_language',''),
                                             memory.target,' '.join(memory.terms.values()))
                       or _apply_known_terms(units[idx].text,complete[idx],memory)!=complete[idx]]
+                if left:
+                    tell('repair',0,len(left))
                 repaired=_repair_leftovers(client,model,units,complete,left,memory,maps,cancelled) if left else {}
                 complete.update(repaired)
                 fixed+=len(repaired)
@@ -1663,6 +1761,8 @@ class TranslationService:
             # (원문 유지 옵션일 때) 그 구간만 원문으로 남긴다. 한 줄 때문에 파일 전체가 저장되지 않는 일을 막는다.
             broken=_code_issues(doc,units,prefixes,maps,complete,allow,cjk)
             ask=[idx for idx in broken if idx not in alias and idx not in failures]
+            if ask:
+                tell('verify',0,len(ask))
             for group in _batch_ranges([units[i] for i in ask]):
                 if cancelled and cancelled():
                     raise InterruptedError('Translation cancelled; progress is saved')
@@ -1797,7 +1897,8 @@ class TranslationService:
         return replace(result,output=output,text=output_text,glossary=dict(memory.terms),
                        revised=len(affected),revision=new_state)
 
-    def _pre_review(self,client,model,memory,lines,target,source_language,point,cancelled,skip=(),fresh=True):
+    def _pre_review(self,client,model,memory,lines,target,source_language,point,cancelled,skip=(),fresh=True,
+                    progress=None):
         """번역 전 용어 검토. 계획 단계에서 정한 용어를 원문 예문과 함께 추론 모드로 검토해 메모리에 바로
         반영한다(번역 뒤에 고쳐 다시 번역하는 것보다 싸고, 처음부터 같은 표기로 번역한다).
         (고친 제안, 검토한 용어 이름들). 한 번 검토한 작업(체크포인트)은 다시 묻지 않는다.
@@ -1812,8 +1913,10 @@ class TranslationService:
         advice=()
         if terms:
             try:
+                if progress:
+                    progress(0,len(terms))
                 advice=_review_glossary(client,model,terms,lambda source,_value:_source_examples(lines,source),
-                                        source_language,target,memory.summary,cancelled=cancelled,
+                                        source_language,target,memory.summary,cancelled=cancelled,progress=progress,
                                         limit=max(self._contexts.get(model,0),REVIEW_MIN_CONTEXT))
             except InterruptedError:
                 raise
@@ -1826,7 +1929,7 @@ class TranslationService:
                                                   'reviewed':sorted(terms)},ensure_ascii=False))
         return tuple(advice),frozenset(terms)
 
-    def review_terms(self,results,terms,*,model=None,think=True,progress=None,cancelled=None):
+    def review_terms(self,results,terms,*,model=None,think=True,progress=None,cancelled=None,limit=None):
         """용어 사전을 추론(thinking) 모드로 검토해 고칠 만한 항목만 제안한다. 파일은 바꾸지 않는다.
 
         results: 번역을 마친 Result들(문맥·모델·번역 언어를 여기서 얻는다). terms: {원문: 현재 번역}.
@@ -1838,6 +1941,12 @@ class TranslationService:
             raise ValueError('No glossary terms to review')
         if not states:
             raise ValueError('This translation can no longer be reviewed; translate it again')
+        if limit and len(terms)>limit:
+            # 원문에 자주 나오는 용어부터(분량이 큰 문서는 번역 중 배운 용어가 수백 개라 모두 추론으로 보면
+            # 번역이 끝난 뒤 수십 분이 더 걸렸다).
+            text='\n'.join(unit.text for state in states for unit in state.get('units',()))
+            ranked=sorted(terms,key=lambda key:(-text.count(key),key))[:limit]
+            terms={key:terms[key] for key in ranked}
         model=local_model_name(model or states[0]['model'])
         target=states[0]['target']
         memory=states[0]['memory']
@@ -1997,7 +2106,8 @@ class TranslationService:
         try:
             return self._pre_review(client,model,memory,lines,options.get('target','한국어'),
                                     getattr(memory,'source_language',''),point,cancelled,skip=user_terms,
-                                    fresh=fresh)
+                                    fresh=fresh,progress=(lambda done,total:phase('pre_review',done,total))
+                                    if (phase:=options.get('phase')) else None)
         finally:
             self._active=None
 

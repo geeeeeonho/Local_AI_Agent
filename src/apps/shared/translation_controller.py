@@ -10,8 +10,9 @@ from .widgets import set_text, set_status, finished_level
 from .glossary_editor import AutoReview
 from core.tools.speech import MEDIA
 from services.tools.subtitles import Translate, scan as scan_media
-from services.tools.translation import place_as_original
-from .subtitle_controller import options_from, overall, report_text, friendly as subtitle_error, STAGES
+from services.tools.translation import AUTO_REVIEW_TERMS, place_as_original
+from .subtitle_controller import (options_from, overall, report_text, friendly as subtitle_error, STAGES,
+                                  TRANSLATE_PHASES)
 from .subtitle_view import MEDIA_PATTERN
 
 KIND_NAMES={value:label for label,value in KINDS.items()}
@@ -308,6 +309,7 @@ class TranslationController:
                  'pre_review':self.translation_auto_term_review.get()}
         if is_media(path):
             return self.start_media_translation(options)
+        options['phase']=self._translation_phase
         self.save_translation_preferences()
         self._translation_cancel=Event()
         self.translation_start_button.configure(state='disabled')
@@ -616,6 +618,12 @@ class TranslationController:
                 self.translation_say('Failed','용어 적용 실패: '+friendly_error(exc),log=True,level='error')
         self.run_task('tools.translate',work,done,mutate=False,long=True,announce=False,error=failed)
 
+    def _translation_phase(self,key,done,total):
+        """(작업 스레드) 구간 번역 밖의 단계(번역 전 용어 검토·마무리 검수 등)를 상태 줄과 진행 막대 옆에 알린다."""
+        label=TRANSLATE_PHASES.get(key,key)+(' %d/%d'%(done,total) if total else '')
+        self.services.events.emit('runtime.progress',{'service':'translator','phase':label,
+            'message':label+(' · 추론 모드라 줄마다 시간이 걸립니다' if key in ('pre_review','audit_think') else '')+'...'})
+
     def _revise_translation(self,kind,result,changes,stop):
         """(작업 스레드) 번역 결과 종류별로 바뀐 용어가 든 구간만 다시 번역한 새 결과."""
         translator=self.services.translator
@@ -661,14 +669,14 @@ class TranslationController:
         self._glossary_review_say=(key,say)
         events=self.services.events
         events.emit('runtime.progress',{'service':'glossary-review','key':key,
-                    'message':'번역 완료 · AI 용어 검토 중(용어 %d개, 추론 모드)...'%len(terms)})
+                    'message':'번역 완료 · AI 용어 검토 중(용어 %d개, 추론 모드)...'%min(len(terms),AUTO_REVIEW_TERMS)})
         def progress(done,total):
             events.emit('runtime.progress',{'service':'glossary-review','key':key,
                         'message':'번역 완료 · AI 용어 검토 중 · %d/%d개...'%(done,total)})
         advice=()
         try:
             advice=self.services.translator.review_terms(translations,terms,model=model,progress=progress,
-                                                         cancelled=stop)
+                                                         cancelled=stop,limit=AUTO_REVIEW_TERMS)
             if not advice:
                 return AutoReview(pre=pre)
             events.emit('runtime.progress',{'service':'glossary-review','key':key,

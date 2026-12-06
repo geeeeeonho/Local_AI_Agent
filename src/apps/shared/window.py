@@ -326,6 +326,8 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
                 self.translation_say('Working',str(data.get('message') or '번역 중...'))
                 if isinstance(data.get('total'),int):
                     self.set_translation_progress(data.get('done') or 0,data['total'],data.get('eta') or '')
+                elif data.get('phase'):         # 마무리 단계: 막대는 그대로 두고 옆에 단계 이름
+                    self.translation_progress_label.configure(text=str(data['phase']))
             return
         if event.topic=='runtime.progress' and data.get('service')=='subtitles':
             if hasattr(self,'subtitle_status'):
