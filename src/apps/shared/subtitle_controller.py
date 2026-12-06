@@ -22,13 +22,20 @@ FORMAT_KEYS = {(value[0] if len(value) == 1 else 'both'): value for value in FOR
 FORMAT_NAMES = {(value[0] if len(value) == 1 else 'both'): label for label, value in FORMATS.items()}
 QUALITY_NAMES = {value: label for label, value in QUALITIES.items()}
 LINE_NAMES = {value: label for label, value in LINES.items()}
+# 번역 중 구간 번역 밖에서 시간이 드는 단계(services.tools.translation.PHASES). 번역·자막 화면이 함께 쓴다.
+TRANSLATE_PHASES = {'pre_review': '번역 전 용어 검토(추론)', 'audit_think': '마무리 검수 · 문제 줄 추론 재번역',
+                    'audit': '마무리 검수 · 문제 줄 다시 번역', 'repair': '마무리 · 남은 원문 조각 고치기',
+                    'verify': '저장 전 검사'}
 STAGES = {'audio': '오디오 추출', 'speech': '음성 인식', 'review': '의심 구간 재확인', 'write': '자막 쓰기',
-          'translate': '번역'}
+          'translate': '번역', **TRANSLATE_PHASES}
 # (시작, 폭): 단계별 진행률을 전체 진행률로. 번역이 있으면 인식 몫을 줄인다.
 _WEIGHTS = {False: {'audio': (0.0, 0.06), 'speech': (0.06, 0.72), 'review': (0.78, 0.18),
                     'write': (0.96, 0.04)},
             True: {'audio': (0.0, 0.04), 'speech': (0.04, 0.46), 'review': (0.50, 0.12),
-                   'write': (0.62, 0.02), 'translate': (0.64, 0.36)}}
+                   'write': (0.62, 0.02), 'translate': (0.64, 0.36),
+                   # 번역 전 검토는 번역 시작 자리에, 마무리 단계는 다 찬 막대에서 단계 이름으로 보인다
+                   'pre_review': (0.64, 0.0), 'audit_think': (1.0, 0.0), 'audit': (1.0, 0.0),
+                   'repair': (1.0, 0.0), 'verify': (1.0, 0.0)}}
 
 
 def overall(stage, fraction, translating):

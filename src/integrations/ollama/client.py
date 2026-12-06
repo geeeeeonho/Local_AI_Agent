@@ -1,5 +1,6 @@
 """Bounded loopback-only Ollama API transport; no environment proxies/redirects."""
 from __future__ import annotations
+import http.client
 import json
 import re
 import urllib.error
@@ -8,6 +9,22 @@ from urllib.parse import urlsplit
 
 _MAX_JSON = 4 * 1024 * 1024
 _MAX_LINE = 128 * 1024
+
+
+class ModelServerError(RuntimeError):
+    """The model server failed while answering, not the request itself.
+
+    A runner that crashed mid-answer (HTTP 5xx, or an {"error": ...} line in
+    the stream), a busy queue (503) and a stream cut off halfway usually go
+    away on the next request, which reloads the model, so a caller may retry
+    these where it would not retry a refused request (4xx). It stays a
+    RuntimeError so Ollama's own words still reach the user.
+    """
+
+
+class OutputLimitError(ValueError):
+    """The answer ran into num_predict: usually a repetition loop or endless
+    reasoning. Asking the same thing again tends to run to the limit again."""
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -82,9 +99,9 @@ class OllamaClient:
                 error.close()
             except Exception:
                 pass
-        if detail:
-            return RuntimeError(detail)
-        return RuntimeError('Ollama refused the request (HTTP %s)' % (error.code,))
+        failure = RuntimeError(detail or 'Ollama refused the request (HTTP %s)' % (error.code,))
+        failure.status = error.code
+        return failure
 
     def _open(self, request, timeout):
         try:
@@ -187,7 +204,7 @@ class OllamaClient:
                     if not isinstance(message, dict):
                         raise ValueError('Ollama chat chunk must be an object')
                     if message.get('error'):
-                        raise RuntimeError(str(message['error']))
+                        raise ModelServerError(str(message['error']))
                     body = message.get('message')
                     content = body.get('content') if isinstance(body, dict) else None
                     if isinstance(content, str) and content:
@@ -200,16 +217,18 @@ class OllamaClient:
                         break
         except InterruptedError:
             raise
-        except Exception:
+        except Exception as exc:
             if self._aborted:
                 raise InterruptedError('Translation cancelled') from None
+            if isinstance(exc, http.client.HTTPException) or getattr(exc, 'status', 0) >= 500:
+                raise ModelServerError(str(exc) or type(exc).__name__) from exc
             raise
         finally:
             self._active = None
         if self._aborted:
             raise InterruptedError('Translation cancelled')
         if reason == 'length':
-            raise ValueError('Model output hit the length limit')
+            raise OutputLimitError('Model output hit the length limit')
         return ''.join(parts)
 
     def abort(self):
