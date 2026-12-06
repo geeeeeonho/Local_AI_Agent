@@ -310,6 +310,7 @@ class TranslationController:
         if is_media(path):
             return self.start_media_translation(options)
         options['phase']=self._translation_phase
+        options['partial']=True         # 중지·실패하면 그때까지 번역한 만큼 '(부분 번역)' 파일로 남긴다
         self.save_translation_preferences()
         self._translation_cancel=Event()
         self.translation_start_button.configure(state='disabled')
@@ -452,13 +453,19 @@ class TranslationController:
             self.translation_tabs.select(2)
         def failed(exc):
             unlock()
+            part=getattr(exc,'partial',None)
+            kept=(' · 지금까지 번역한 부분(나머지는 원문): %s'%part) if part else ''
+            if part:                                    # [결과 폴더 열기]로 바로 볼 수 있게
+                self._translation_last_output=Path(part)
+                self.translation_open_button.configure(state='normal')
             if isinstance(exc,InterruptedError):
-                self.translation_say('Waiting','번역 중단됨 · 같은 설정으로 다시 시작하면 이어서 진행합니다.',log=True)
+                self.translation_say('Waiting','번역 중단됨 · 같은 설정으로 다시 시작하면 이어서 진행합니다.'+kept,
+                                     log=True)
             else:
                 # 끝낸 구간은 체크포인트에 있다: 모델·연결 문제로 멈췄으면 다시 시작해 이어 가면 된다.
                 again=(' · 다시 시작하면 끝낸 구간부터 이어서 진행합니다.'
                        if options['resume'] and isinstance(exc,(OSError,ModelServerError)) else '')
-                self.translation_say('Failed','번역 실패: '+friendly_error(exc)+again,log=True,level='error')
+                self.translation_say('Failed','번역 실패: '+friendly_error(exc)+again+kept,log=True,level='error')
                 self.root.bell()
         if not self.run_task('tools.translate',work,done,mutate=False,long=True,
                              announce=False,error=failed):

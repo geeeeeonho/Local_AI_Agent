@@ -979,6 +979,29 @@ def _replace(path,data:bytes):
         Path(temp).unlink(missing_ok=True)
 
 
+PARTIAL_MARK = ' (부분 번역)'
+
+
+def partial_output(output):
+    """중지·실패한 작업이 남기는 부분 번역 파일: 'a.ko.txt' → 'a.ko (부분 번역).txt'(형식은 같다)."""
+    output=Path(output)
+    return output.with_name(output.stem+PARTIAL_MARK+output.suffix)
+
+
+def _save_partial(output,doc,state,encoding,source_path):
+    """끝낸 구간은 번역문, 나머지는 원문으로 결과 파일을 만들어 partial_output에 쓴다(있으면 고쳐 쓴다).
+    JSON·자막 등 구조는 완성본과 같다. 저장하지 못하면 None: 원래 오류를 가리지 않는다."""
+    units,complete=state['units'],state['complete']
+    saved={index:complete.get(index,unit.text) for index,unit in enumerate(units)}
+    try:
+        text=_assemble(doc,units,state['prefixes'],state['maps'],saved)
+        path=partial_output(output)
+        _replace(path,output_bytes(doc,text,encoding,source_path))
+        return path
+    except Exception:
+        return None
+
+
 def _save_new(path,data:bytes):
     # 임시 파일에 쓰고 동기화한 다음 새 파일명으로 게시해 덮어쓰기 경쟁을 방지한다.
     fd,temp = tempfile.mkstemp(prefix='.localai-translation-',suffix='.tmp',dir=path.parent)
@@ -1280,6 +1303,8 @@ def scan_folder(folder, exclude=None):
             path = here / name
             if name.startswith('.') or path.is_symlink() or name.startswith('.localai-translation-'):
                 continue
+            if path.stem.endswith(PARTIAL_MARK):        # 중단된 작업이 남긴 부분 번역: 원문이 아니다
+                continue
             (files if path.suffix.lower() in SUPPORTED else others).append(path)
     files.sort(key=lambda path: natural_key(path.relative_to(folder)))
     return files, others
@@ -1525,13 +1550,16 @@ class TranslationService:
                        cancelled:Callable[[],bool]|None=None, resume=True,
                        keep_failed=False, glossary=None, precise=False,
                        source_language='auto', shared=None, translate_name=False, pre_review=False,
-                       phase:Callable[[str,int,int],None]|None=None) -> Result:
+                       phase:Callable[[str,int,int],None]|None=None, partial=False) -> Result:
         """shared: 폴더 맥락 공유용 {'memory','lead_in','label','key','reviewed'}. 주면 문서 메모리를 새로
         만들지 않고 폴더 메모리(용어·인물·문체·앞 파일까지의 줄거리)를 이어받는다.
         pre_review: 번역을 시작하기 전에 계획 단계 용어를 원문 예문과 함께 추론 모드로 검토해 고친 뒤
         번역한다(폴더 메모리를 받으면 폴더 쪽에서 이미 검토했다).
         phase(단계, 끝낸 수, 전체 수): 구간 번역(progress) 밖에서 시간이 드는 단계를 알린다. 단계는
-        PHASES의 키다. 이게 없으면 화면은 0%(번역 전 검토)나 100%(마무리 검수)에서 멈춘 것처럼 보였다."""
+        PHASES의 키다. 이게 없으면 화면은 0%(번역 전 검토)나 100%(마무리 검수)에서 멈춘 것처럼 보였다.
+        partial: 중지·실패로 끝나면 그때까지 번역한 구간과 나머지 원문을 합친 '부분 번역' 파일
+        (partial_output)을 남기고, 그 경로를 예외의 partial 속성에 붙인다. 끝까지 마치면 지운다.
+        이어하기는 이 파일이 아니라 체크포인트에서 이어 간다(내용은 같다)."""
         def tell(key,done=0,total=0):
             if phase:
                 phase(key,done,total)
@@ -1600,6 +1628,7 @@ class TranslationService:
             (self.checkpoint_dir/(key+'.sqlite3')).unlink(missing_ok=True)
             checkpoint=Checkpoint(self.checkpoint_dir,key,protector=self.protector)
         success=False
+        progress_state={}       # 부분 번역 파일용: 구간·번역 기록(번역을 시작한 뒤에만 채워진다)
         try:
             memory=checkpoint.memory()
             if memory is None and shared:
@@ -1633,6 +1662,7 @@ class TranslationService:
             if allow!=frozenset(user_terms):
                 units,prefixes,maps=_units(doc,allow,cjk)
             complete=checkpoint.completed()
+            progress_state.update(units=units,prefixes=prefixes,maps=maps,complete=complete)
             failures=checkpoint.failed()
             review=set(json.loads(checkpoint.get('review') or '[]'))
             resumed=len(complete)
@@ -1823,11 +1853,14 @@ class TranslationService:
                                cancelled=cancelled)
             current_source,_=read_source(path)
             if current_source != source:
+                progress_state.clear()          # 원본이 바뀌었다: 옛 원문 기준 부분 번역은 남기지 않는다
                 raise RuntimeError('Source file changed while translating; result was not saved')
             if output.exists():
                 raise FileExistsError('Another process has created the output file')
             _save_new(output,output_bytes(doc,output_text,encoding,path))
             success=True
+            if partial:
+                partial_output(output).unlink(missing_ok=True)     # 지난번 중단 때 남긴 부분 번역
             def lines(indexes):
                 return tuple(sorted({doc.source.count('\n',0,doc.segments[units[i].segment_index].start)+1
                                      for i in indexes if i<len(units)}))
@@ -1843,6 +1876,12 @@ class TranslationService:
                           memory.summary,memory.style,dict(memory.terms),resumed,client.calls,kept,
                           lines(review-failures),memory.rolling,tail,audit,fixed,len(alias),
                           revision=revision,pre_review=pre_advice)
+        except Exception as exc:
+            if partial and progress_state.get('complete'):
+                saved=_save_partial(output,doc,progress_state,encoding,path)
+                if saved:
+                    exc.partial=saved
+            raise
         finally:
             self._active=None
             checkpoint.close(success=success)
@@ -2311,8 +2350,8 @@ class TranslationService:
                             'key':point.path.stem,'reviewed':carry['reviewed']}
                 file_options=dict(options)
                 file_options.pop('translate_dirs',None)       # 폴더 단위 선택(파일 번역에는 넘기지 않는다)
-                if job:
-                    file_options.update(kind='subtitle',source_language=job[1].language)
+                if job:     # 임시 자막을 번역한다: 부분 번역 파일은 결과 폴더에 남기지 않는다
+                    file_options.update(kind='subtitle',source_language=job[1].language,partial=False)
                 result=self.translate_file(path,output_path=dest,cancelled=cancelled,shared=shared,
                                            progress=lambda n,_t,base=base:report(base+n),**file_options)
                 if job:

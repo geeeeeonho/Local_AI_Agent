@@ -339,9 +339,10 @@ def test_a_server_that_keeps_failing_stops_with_its_own_words_and_keeps_the_prog
     text = ''.join('Sato %d smiled.\nSato %d left.\n' % (i, i) for i in range(30))
     path = _story(tmp_path, text)
     model = Dies()
-    with pytest.raises(ModelServerError, match='system memory'):
-        _service(tmp_path, model).translate_file(path, model='m:1')
+    with pytest.raises(ModelServerError, match='system memory') as failed:
+        _service(tmp_path, model).translate_file(path, model='m:1', partial=True)
     assert model.translations == 2 + translation.SERVER_RETRIES       # 몇 번만 다시 묻고 멈춘다
+    assert failed.value.partial.read_text(encoding='utf-8').startswith('사또 0 웃었다.')   # 실패해도 남긴다
     resumed = _service(tmp_path, Model()).translate_file(path, model='m:1')
     assert resumed.resumed_units == 20                                  # 첫 배치는 그대로 이어 쓴다
 
@@ -364,3 +365,73 @@ def test_cancelling_while_waiting_to_retry_stops_at_once(tmp_path, monkeypatch):
     with pytest.raises(InterruptedError):
         client.chat('m:1', [])
     assert time.monotonic() - started < 2
+
+
+# ── 중지해도 그때까지 번역한 만큼 파일로 남긴다 ──
+class _StopAfter(Model):
+    """번역 요청 n번을 마친 뒤 사용자가 [중지]를 누른다."""
+    def __init__(self, n):
+        super().__init__()
+        self.n, self.done = n, 0
+
+    def chat(self, name, messages, **kwargs):
+        answer = super().chat(name, messages, **kwargs)
+        if 'items' in json.loads(messages[-1]['content']):
+            self.done += 1
+        return answer
+
+    def stopped(self):
+        return self.done >= self.n
+
+
+def test_stopping_leaves_a_partial_file_and_resuming_finishes_and_removes_it(tmp_path):
+    import pytest
+    from services.tools.translation import partial_output
+    lines = ['Sato %d smiled.' % i for i in range(50)]
+    path = _story(tmp_path, '\n'.join(lines) + '\n')
+    model = _StopAfter(1)
+    with pytest.raises(InterruptedError) as stop:
+        _service(tmp_path, model).translate_file(path, model='m:1', partial=True, cancelled=model.stopped)
+    part = stop.value.partial
+    assert part == partial_output(tmp_path / 'story.ko.txt') and part.name == 'story.ko (부분 번역).txt'
+    done = part.read_text(encoding='utf-8').splitlines()
+    assert done[:20] == ['사또 %d 웃었다.' % i for i in range(20)]     # 첫 배치(20줄)는 번역
+    assert done[20:] == lines[20:]                                      # 나머지는 원문 그대로
+    assert not (tmp_path / 'story.ko.txt').exists()                     # 완성본으로 착각하지 않게 다른 이름
+
+    result = _service(tmp_path, Model()).translate_file(path, model='m:1', partial=True)
+    assert result.resumed_units == 20 and not part.exists()            # 이어서 끝내면 부분 번역은 지운다
+    assert result.output.read_text(encoding='utf-8').splitlines() == ['사또 %d 웃었다.' % i for i in range(50)]
+
+
+def test_a_partial_json_keeps_its_structure(tmp_path):
+    import pytest
+    path = tmp_path / 'lines.json'
+    path.write_text(json.dumps({'k%d' % i: 'Sato %d smiled.' % i for i in range(30)}), encoding='utf-8')
+    model = _StopAfter(1)
+    with pytest.raises(InterruptedError) as stop:
+        _service(tmp_path, model).translate_file(path, model='m:1', partial=True, cancelled=model.stopped)
+    data = json.loads(stop.value.partial.read_text(encoding='utf-8'))
+    assert data['k0'] == '사또 0 웃었다.' and data['k29'] == 'Sato 29 smiled.'
+
+
+def test_without_the_option_or_before_any_line_is_done_no_partial_file_is_made(tmp_path):
+    import pytest
+    path = _story(tmp_path, ''.join('Sato %d smiled.\n' % i for i in range(30)))
+    model = _StopAfter(1)
+    with pytest.raises(InterruptedError) as stop:                # 기본값(자막 도구 등): 남기지 않음
+        _service(tmp_path, model).translate_file(path, model='m:1', cancelled=model.stopped)
+    assert not hasattr(stop.value, 'partial')
+    with pytest.raises(InterruptedError) as early:               # 계획 단계에서 중지: 남길 번역이 없다
+        _service(tmp_path, Model()).translate_file(path, model='m:1', partial=True, resume=False,
+                                                    cancelled=lambda: True)
+    assert not hasattr(early.value, 'partial')
+    assert not list(tmp_path.glob('*부분 번역*'))
+
+
+def test_a_folder_scan_does_not_take_a_partial_file_for_a_source(tmp_path):
+    from services.tools.translation import scan_folder
+    (tmp_path / 'a.txt').write_text('x', encoding='utf-8')
+    (tmp_path / 'a.ko (부분 번역).txt').write_text('x', encoding='utf-8')
+    files, _others = scan_folder(tmp_path)
+    assert [path.name for path in files] == ['a.txt']
