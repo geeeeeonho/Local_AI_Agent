@@ -18,7 +18,7 @@ from typing import Callable
 
 from core.tools.translation import (verify_codes, code_changes, keeps_clock_times, IDENTIFIER, system_context, SUPPORTED, Document, Piece, PROTECTED_TOKEN as _TOKEN, STRUCTURE_MARKS, prepare, protect, read_source, output_bytes,
                                     render, restore, speaker_prefix, split_masked)
-from integrations.ollama.client import OllamaClient, local_model_name
+from integrations.ollama.client import ModelServerError, OllamaClient, local_model_name
 from collections import Counter
 from .translation_memory import (Checkpoint, TranslationMemory, default_protector, initial_memory, name_counts,
                                  job_key, json_object, prune, strip_reasoning, update_rolling)
@@ -89,6 +89,8 @@ _LABEL_PREFIX = re.compile(r'^\s*[^\s:：「」"\'()（）]{1,24}(?:\s[^\s:：�
                            r'(?:\s*[(（][^()（）:：\r\n]{1,24}[)）])?\s*[:：]\s*')
 SINGLE_SCHEMA = {'type':'object','properties':{'translation':{'type':'string'}},'required':['translation']}
 TRANSPORT_RETRIES = 2
+SERVER_RETRIES = 3        # 모델 서버 오류(실행기 종료·서버 바쁨·응답 끊김)를 다시 묻는 횟수
+SERVER_RETRY_DELAY = 5    # 초. 다시 물을 때마다 늘린다(5·10·15초): 실행기가 다시 뜰 시간
 READY_WAIT = 15.0      # Ollama가 막 켜졌을 때 모델 목록을 기다리는 최대 초
 
 _CLASSICAL_MARK = re.compile(r'[ゐゑ]|けり|けむ|らむ|なむ|べし|ざりき|たまふ|はべり|をかし|いと[^\s]')
@@ -1011,6 +1013,7 @@ class _CountedClient:
     def __init__(self, client, cancelled=None, contexts=None):
         self.client = client
         self.calls = 0
+        self.server_retries = 0
         self.cancelled = cancelled
         # 모델별 문맥 창 크기(num_ctx). Ollama는 num_ctx가 바뀌면 모델을 다시 올리므로(수 초~수십 초)
         # 한 번 커진 값을 줄이지 않고 계획·요약·번역 요청 모두에 같은 값을 쓴다.
@@ -1033,7 +1036,21 @@ class _CountedClient:
         kwargs.setdefault('keep_alive', '30m')   # 파일 사이·잠깐 쉬는 동안 모델이 내려가지 않게
         allowed = {key:value for key,value in kwargs.items()
                    if key == 'temperature' or key in self.accepts}
-        return self.client.chat(model, messages, **allowed)
+        # 모델 실행기가 답하다 죽거나(메모리 부족·드라이버 오류) 서버가 바쁘면 다음 요청에서 모델을 다시
+        # 올려 대개 이어진다. 몇 시간짜리 작업이 한 번의 오류로 끝나지 않게 모든 단계(계획·번역·검수·
+        # 용어 검토)에서 같은 방식으로 몇 번 다시 묻는다. 계속 실패하면 그 오류를 그대로 알린다.
+        for attempt in range(SERVER_RETRIES + 1):
+            try:
+                return self.client.chat(model, messages, **allowed)
+            except ModelServerError:
+                if attempt >= SERVER_RETRIES or (self.cancelled is not None and self.cancelled()):
+                    raise
+                self.server_retries += 1
+                end = time.monotonic() + SERVER_RETRY_DELAY * (attempt + 1)
+                while time.monotonic() < end:           # 기다리는 중에도 [중지]에 바로 멈춘다
+                    if self.cancelled is not None and self.cancelled():
+                        raise InterruptedError('Translation cancelled; progress is saved') from None
+                    time.sleep(min(.25, max(0, end - time.monotonic())))
 
     def abort(self):
         abort = getattr(self.client, 'abort', None)

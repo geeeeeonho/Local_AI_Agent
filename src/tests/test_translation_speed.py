@@ -262,3 +262,105 @@ def test_a_review_batch_that_runs_out_of_output_keeps_the_others(tmp_path):
     terms['B'] = 'b'
     advice = _review_glossary(Client(), 'm:1', terms, lambda *_: [], 'English', '한국어', '')
     assert [(a.source, a.suggestion) for a in advice] == [('B', '비')]
+
+
+# ── 오래 걸리는 작업: 모델 서버가 한 번 멈춰도 작업 전체가 끝나지 않는다 ──
+def _client(answers):
+    """answers: 요청마다 돌려줄 것(스트림 줄 목록 또는 HTTPError)."""
+    import io
+    import urllib.error
+    from integrations.ollama.client import OllamaClient
+
+    class Response(io.BytesIO):
+        def __enter__(self): return self
+        def __exit__(self, *a): self.close()
+
+    class Opener:
+        def open(self, request, timeout):
+            answer = answers.pop(0)
+            if isinstance(answer, int):
+                raise urllib.error.HTTPError('u', answer, 'x', {}, io.BytesIO(
+                    json.dumps({'error': 'llama runner process has terminated'}).encode()))
+            return Response(b''.join(json.dumps(x).encode() + b'\n' for x in answer))
+    return OllamaClient(opener=Opener(), timeout=5)
+
+
+def test_a_crashed_runner_is_reported_as_a_server_error_but_a_refused_request_is_not():
+    import pytest
+    from integrations.ollama.client import ModelServerError
+    with pytest.raises(ModelServerError, match='runner'):
+        _client([500]).chat('m:1', [])
+    with pytest.raises(ModelServerError, match='out of memory'):          # 답하는 도중 죽음
+        _client([[{'message': {'content': '{"tr'}}, {'error': 'CUDA error: out of memory'}]]).chat('m:1', [])
+    with pytest.raises(RuntimeError) as refused:                          # 4xx: 다시 물어도 같다
+        _client([404]).chat('m:1', [])
+    assert not isinstance(refused.value, ModelServerError)
+
+
+def test_a_server_error_in_the_middle_of_a_long_job_is_retried_instead_of_ending_it(tmp_path, monkeypatch):
+    from integrations.ollama.client import ModelServerError
+    monkeypatch.setattr(translation, 'SERVER_RETRY_DELAY', 0)
+
+    class Crashy(Model):
+        def __init__(self, crash_at):
+            super().__init__()
+            self.n, self.crash_at = 0, set(crash_at)
+
+        def chat(self, name, messages, **kwargs):
+            self.n += 1
+            if self.n in self.crash_at:
+                raise ModelServerError('llama runner process has terminated: exit status 2')
+            return super().chat(name, messages, **kwargs)
+
+    path = _story(tmp_path, ''.join('Sato %d smiled.\nSato %d left.\n' % (i, i) for i in range(60)))
+    model = Crashy(crash_at=(1, 3, 4))            # 계획 단계, 번역 중 연달아 두 번
+    result = _service(tmp_path, model).translate_file(path, model='m:1', resume=False)
+    assert result.count == 120 and 'Sato' not in result.output.read_text(encoding='utf-8')
+    assert model.n > 3                           # 계획·번역 모두 실패한 요청을 다시 물었다
+
+
+def test_a_server_that_keeps_failing_stops_with_its_own_words_and_keeps_the_progress(tmp_path, monkeypatch):
+    import pytest
+    from integrations.ollama.client import ModelServerError
+    monkeypatch.setattr(translation, 'SERVER_RETRY_DELAY', 0)
+
+    class Dies(Model):
+        def __init__(self):
+            super().__init__()
+            self.translations = 0
+
+        def chat(self, name, messages, **kwargs):
+            if 'items' in json.loads(messages[-1]['content']):
+                self.translations += 1
+                if self.translations > 1:
+                    raise ModelServerError('model requires more system memory')
+            return super().chat(name, messages, **kwargs)
+
+    text = ''.join('Sato %d smiled.\nSato %d left.\n' % (i, i) for i in range(30))
+    path = _story(tmp_path, text)
+    model = Dies()
+    with pytest.raises(ModelServerError, match='system memory'):
+        _service(tmp_path, model).translate_file(path, model='m:1')
+    assert model.translations == 2 + translation.SERVER_RETRIES       # 몇 번만 다시 묻고 멈춘다
+    resumed = _service(tmp_path, Model()).translate_file(path, model='m:1')
+    assert resumed.resumed_units == 20                                  # 첫 배치는 그대로 이어 쓴다
+
+
+def test_cancelling_while_waiting_to_retry_stops_at_once(tmp_path, monkeypatch):
+    import time
+    import pytest
+    from integrations.ollama.client import ModelServerError
+    monkeypatch.setattr(translation, 'SERVER_RETRY_DELAY', 30)
+    stop = {'now': False}
+
+    class Down:
+        def chat(self, name, messages, **kwargs):
+            raise ModelServerError('server busy')
+
+    import threading
+    client = translation._CountedClient(Down(), cancelled=lambda: stop['now'])
+    threading.Timer(.3, lambda: stop.update(now=True)).start()    # 기다리는 동안 [중지]
+    started = time.monotonic()
+    with pytest.raises(InterruptedError):
+        client.chat('m:1', [])
+    assert time.monotonic() - started < 2

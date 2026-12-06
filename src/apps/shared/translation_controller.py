@@ -10,7 +10,7 @@ from .widgets import set_text, set_status, finished_level
 from .glossary_editor import AutoReview
 from core.tools.speech import MEDIA
 from services.tools.subtitles import Translate, scan as scan_media
-from services.tools.translation import AUTO_REVIEW_TERMS, place_as_original
+from services.tools.translation import AUTO_REVIEW_TERMS, ModelServerError, place_as_original
 from .subtitle_controller import (options_from, overall, report_text, friendly as subtitle_error, STAGES,
                                   TRANSLATE_PHASES)
 from .subtitle_view import MEDIA_PATTERN
@@ -455,7 +455,10 @@ class TranslationController:
             if isinstance(exc,InterruptedError):
                 self.translation_say('Waiting','번역 중단됨 · 같은 설정으로 다시 시작하면 이어서 진행합니다.',log=True)
             else:
-                self.translation_say('Failed','번역 실패: '+friendly_error(exc),log=True,level='error')
+                # 끝낸 구간은 체크포인트에 있다: 모델·연결 문제로 멈췄으면 다시 시작해 이어 가면 된다.
+                again=(' · 다시 시작하면 끝낸 구간부터 이어서 진행합니다.'
+                       if options['resume'] and isinstance(exc,(OSError,ModelServerError)) else '')
+                self.translation_say('Failed','번역 실패: '+friendly_error(exc)+again,log=True,level='error')
                 self.root.bell()
         if not self.run_task('tools.translate',work,done,mutate=False,long=True,
                              announce=False,error=failed):
@@ -781,6 +784,10 @@ _FRIENDLY=(
     ('cannot overwrite the original','원본 파일에는 덮어쓸 수 없습니다. 다른 출력 파일을 고르세요.'),
     ('output directory does not exist','출력 폴더가 없습니다.'),
     ('too large','파일이 너무 큽니다(최대 32MiB). 나누어 번역하세요.'),
+    ('system memory','PC 메모리가 모자라 모델을 실행하지 못했습니다. 더 작은 모델을 고르거나 다른 프로그램을 닫으세요.'),
+    ('out of memory','메모리(그래픽 메모리 포함)가 모자라 모델이 멈췄습니다. 더 작은 모델을 고르거나 정밀 모드를 끄세요.'),
+    ('runner process','Ollama 모델 실행이 여러 번 비정상 종료되었습니다. 메모리 부족일 수 있습니다.'),
+    ('unexpectedly stopped','Ollama 모델 실행이 여러 번 비정상 종료되었습니다. 메모리 부족일 수 있습니다.'),
     ('too many translation','번역 구간이 너무 많습니다. 파일을 나누어 번역하세요.'),
     ('encoding','파일 인코딩을 알 수 없습니다. 메모장 등에서 UTF-8로 저장한 뒤 다시 시도하세요.'),
     ('decode','파일 인코딩을 알 수 없습니다. UTF-8로 저장한 뒤 다시 시도하세요.'),
