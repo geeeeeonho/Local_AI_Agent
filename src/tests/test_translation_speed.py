@@ -435,3 +435,57 @@ def test_a_folder_scan_does_not_take_a_partial_file_for_a_source(tmp_path):
     (tmp_path / 'a.ko (부분 번역).txt').write_text('x', encoding='utf-8')
     files, _others = scan_folder(tmp_path)
     assert [path.name for path in files] == ['a.txt']
+
+
+# ── 반복 루프·끝없는 추론: 출력 한도에 닿은 요청을 같은 모양으로 되풀이하지 않는다 ──
+class _Runaway(Model):
+    """poison 줄을 번역하려 하면 출력 한도까지 되풀이한다(think_only면 추론할 때만)."""
+    def __init__(self, poison, think_only=False):
+        super().__init__()
+        self.poison, self.think_only, self.loops, self.think_loops = poison, think_only, 0, 0
+
+    def chat(self, name, messages, **kwargs):
+        from integrations.ollama.client import OutputLimitError
+        body = messages[-1]['content']
+        if body.startswith('TRANSLATE_SINGLE:'):
+            texts = [body.split('\n', 1)[1]]
+        else:
+            data = json.loads(body)
+            texts = [row['text'] for row in data.get('items', ())]
+        if self.poison in texts and (kwargs.get('think') or not self.think_only):
+            self.loops += 1
+            self.think_loops += bool(kwargs.get('think'))
+            raise OutputLimitError('Model output hit the length limit')
+        if body.startswith('TRANSLATE_SINGLE:'):
+            return json.dumps({'translation': texts[0].replace('Sato', '사또').replace('smiled.', '웃었다.')},
+                              ensure_ascii=False)
+        return super().chat(name, messages, **kwargs)
+
+
+def _numbered(tmp_path, count=40):
+    return _story(tmp_path, ''.join('Sato %d smiled.\n' % i for i in range(count)))
+
+
+def test_the_client_reports_a_length_cut_answer_as_an_output_limit():
+    import pytest
+    from integrations.ollama.client import OutputLimitError
+    with pytest.raises(OutputLimitError):
+        _client([[{'message': {'content': 'ha ha'}, 'done': True, 'done_reason': 'length'}]]).chat('m:1', [])
+    assert issubclass(OutputLimitError, ValueError)         # 예전처럼 ValueError로 받는 곳도 그대로
+
+
+def test_endless_reasoning_on_one_line_is_retried_once_without_reasoning(tmp_path):
+    model = _Runaway('Sato 7 smiled.', think_only=True)
+    result = _service(tmp_path, model).translate_file(_numbered(tmp_path), model='m:1', precise=True,
+                                                      keep_failed=True)
+    assert model.loops == 1 and not result.kept_lines                  # 예전: 11번 한도까지 생성하고 원문 유지
+    assert '사또 7 웃었다.' in result.output.read_text(encoding='utf-8')
+
+
+def test_a_line_that_always_loops_is_narrowed_down_without_repeating_the_same_request(tmp_path):
+    model = _Runaway('Sato 7 smiled.')
+    result = _service(tmp_path, model).translate_file(_numbered(tmp_path), model='m:1', precise=True,
+                                                      keep_failed=True)
+    assert result.kept_lines == (8,)                                    # 그 줄만 원문 유지, 나머지는 번역
+    assert model.loops <= 8                                             # 예전: 11번(정밀 모드 7만여 토큰)
+    assert model.think_loops <= 2       # 추론으로는 번역 때·검수 때 한 번씩만(그 뒤는 추론 없이)

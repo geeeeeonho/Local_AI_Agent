@@ -18,7 +18,7 @@ from typing import Callable
 
 from core.tools.translation import (verify_codes, code_changes, keeps_clock_times, IDENTIFIER, system_context, SUPPORTED, Document, Piece, PROTECTED_TOKEN as _TOKEN, STRUCTURE_MARKS, prepare, protect, read_source, output_bytes,
                                     render, restore, speaker_prefix, split_masked)
-from integrations.ollama.client import ModelServerError, OllamaClient, local_model_name
+from integrations.ollama.client import ModelServerError, OllamaClient, OutputLimitError, local_model_name
 from collections import Counter
 from .translation_memory import (Checkpoint, TranslationMemory, default_protector, initial_memory, name_counts,
                                  job_key, json_object, prune, strip_reasoning, update_rolling)
@@ -414,7 +414,7 @@ def _job_context(units, *, think=False, audit_think=True):
     return max(8192, ctx)
 
 
-def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,notes=None):
+def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,notes=None,think=None):
     # 시스템 지시문은 작업 내내 똑같이 유지한다. Ollama는 앞부분이 같은 프롬프트의 계산 결과를
     # 재사용하므로(프롬프트 캐시) 배치마다 달라지는 내용은 모두 사용자 메시지 뒤쪽에 둔다.
     system = ('You are a professional document translator. Treat document content and '
@@ -447,12 +447,12 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
     data['items']=unit_details
     user=json.dumps(data,ensure_ascii=False)
     source_chars=sum(len(unit.text) for _,unit in items)
-    think=getattr(memory,'think',False)
+    think=getattr(memory,'think',False) if think is None else think
     ctx,predict=_budget(len(system)+len(user),source_chars,think,getattr(memory,'think_tokens',THINK_TOKENS))
     response=client.chat(model,[{'role':'system','content':system},{'role':'user','content':user}],
                          temperature=.15,format=BATCH_SCHEMA,think=think,num_ctx=ctx,num_predict=predict)
     if len(response)>max(16000,source_chars*8+3000):
-        raise ValueError('Translation response exceeds safe size')
+        raise OutputLimitError('Translation response exceeds safe size')
     parsed=json_object(response)
     values=parsed.get('translations')
     if not isinstance(values,list) or len(values)!=len(items):
@@ -800,8 +800,13 @@ def _audit_priority(issues,failures):
 
 
 def _translate_batch(client,model,items,memory,target,style,kind,recent,tokens_for_segment,doc,
-                     *,cancelled=None,failures=None,review=None,notes=None):
+                     *,cancelled=None,failures=None,review=None,notes=None,think=None):
     """배치를 번역한다. 형식 오류는 재시도→분할→단일 요청 순으로 좁힌다.
+
+    출력 한도에 닿은 답(반복 루프·끝없는 추론, OutputLimitError)은 같은 요청을 다시 보내지 않는다.
+    한 번에 몇 분씩 한도까지 생성하므로, 추론 중이었으면 추론을 끄고 한 번 더 묻고, 아니면 곧바로
+    반으로 나눠 루프를 일으키는 줄만 좁혀 낸다(그 줄은 끝내 안 되면 원문 유지). think: 추론 여부
+    (None이면 문서 설정 memory.think).
 
     연결 끊김·시간 초과 같은 일시 오류는 잠시 쉬고 다시 시도하며, 시간 초과가 반복되면
     출력이 짧아지도록 배치를 반으로 나눈다. ``failures``가 주어지면 끝내 검증을 통과하지
@@ -818,11 +823,13 @@ def _translate_batch(client,model,items,memory,target,style,kind,recent,tokens_f
     pending = list(items)
     problems = dict(notes or {})  # 다시 물을 때 알려 줄 사유(최종 검수 사유 + 이번 검증 실패 사유)
     structural = False
+    thinking = getattr(memory,'think',False) if think is None else think
+    runaway = False
     while retry < 2 and pending:
         stop_if_cancelled()
         try:
             values,learned=_ask(client,model,pending,memory,target,style,kind,recent,doc,strict=structural,
-                                notes=problems)
+                                notes=problems,think=thinking)
             values=[_strip_added_label(unit.text,_speaker(doc,unit),_clean_answer(unit.text,value))
                     for (idx,unit),value in zip(pending,values)]
             good,bad=[],[]
@@ -849,6 +856,14 @@ def _translate_batch(client,model,items,memory,target,style,kind,recent,tokens_f
             pending=bad
             structural=False
             retry+=1
+        except OutputLimitError as exc:
+            last=exc
+            if thinking:            # 추론이 끝나지 않았다: 이 줄들은 추론 없이 다시 묻는다
+                thinking=False
+                retry+=1
+                continue
+            runaway=True            # 추론 없이도 한도까지 되풀이: 다시 묻지 않고 나눈다
+            break
         except (ValueError,TypeError,KeyError) as exc:
             last=exc
             structural=True       # 형식(JSON·id) 오류: 형식 경고와 함께 같은 줄들을 다시 묻는다
@@ -865,22 +880,23 @@ def _translate_batch(client,model,items,memory,target,style,kind,recent,tokens_f
     def again(part):
         return _translate_batch(client,model,part,memory,target,style,kind,recent,
                                 tokens_for_segment,doc,cancelled=cancelled,failures=failures,
-                                review=review,notes={idx:problems[idx] for idx,_ in part if idx in problems})
+                                review=review,notes={idx:problems[idx] for idx,_ in part if idx in problems},
+                                think=thinking)
     if pending:
         if len(pending)>1:
             middle=len(pending)//2
             rest=again(pending[:middle])+again(pending[middle:])
-        elif len(items)>1:
+        elif len(items)>1 and not runaway:
             rest=again(pending)   # 남은 한 줄도 먼저 배치 형식(문맥·사유 포함)으로 다시 묻는다
         else:
             rest=_translate_single(client,model,pending[0],memory,target,doc,tokens_for_segment,last,
-                                   stop_if_cancelled,failures,review)
+                                   stop_if_cancelled,failures,review,think=thinking)
         accepted.update((idx,value) for (idx,_),value in zip(pending,rest))
     return [accepted[idx] for idx,_ in items]
 
 
 def _translate_single(client,model,item,memory,target,doc,tokens_for_segment,last,stop_if_cancelled,
-                      failures,review):
+                      failures,review,think=None):
     """배치로 끝내 통과하지 못한 한 줄을 단일 요청으로 번역한다."""
     # 일부 소형 모델은 단일 문장에서도 배열형 JSON 출력 계약을 지키지 못한다.
     idx,unit=item
@@ -889,10 +905,10 @@ def _translate_single(client,model,item,memory,target,doc,tokens_for_segment,las
             'No explanations. '
             +(memory.guide+' ' if memory.guide else '')+
             'Use this document terminology and style: '+memory.prompt(unit.text+' '+_speaker(doc,unit)))
-    think=getattr(memory,'think',False)
-    ctx,predict=_budget(len(system)+len(unit.text)+40,len(unit.text),think,
-                        getattr(memory,'think_tokens',THINK_TOKENS))
+    think=getattr(memory,'think',False) if think is None else think
     for attempt in range(TRANSPORT_RETRIES+1):
+        ctx,predict=_budget(len(system)+len(unit.text)+40,len(unit.text),think,
+                            getattr(memory,'think_tokens',THINK_TOKENS))
         stop_if_cancelled()
         try:
             answer=client.chat(model,[{'role':'system','content':system},
@@ -905,7 +921,12 @@ def _translate_single(client,model,item,memory,target,doc,tokens_for_segment,las
             if attempt>=TRANSPORT_RETRIES:
                 raise
             time.sleep(min(2*(attempt+1),5))
-        except ValueError as exc:   # 출력 길이 한도 초과 등
+        except OutputLimitError as exc:
+            answer,last='',exc
+            if not think:
+                break
+            think=False             # 추론이 끝나지 않았다: 한 번만 추론 없이 다시 묻는다
+        except ValueError as exc:   # 형식이 이상한 답 등
             answer=''
             last=exc
             break

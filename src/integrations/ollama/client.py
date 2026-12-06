@@ -22,6 +22,11 @@ class ModelServerError(RuntimeError):
     """
 
 
+class OutputLimitError(ValueError):
+    """The answer ran into num_predict: usually a repetition loop or endless
+    reasoning. Asking the same thing again tends to run to the limit again."""
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise RuntimeError('Ollama API redirect refused')
@@ -223,7 +228,7 @@ class OllamaClient:
         if self._aborted:
             raise InterruptedError('Translation cancelled')
         if reason == 'length':
-            raise ValueError('Model output hit the length limit')
+            raise OutputLimitError('Model output hit the length limit')
         return ''.join(parts)
 
     def abort(self):
