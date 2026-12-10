@@ -183,3 +183,15 @@ def test_latin_target_still_reports_a_dropped_or_changed_identifier():
     assert code_changes(mixed, 'Autopsy findings', cjk=LATIN_TARGET)[0] == {'Report': 1}
     # 한중일 언어로 옮길 때는 예전처럼 늘어난 라틴 토큰도 잡는다
     assert code_changes(before, 'システム: CG HX-07 SF', cjk=True)[1] == {'SF': 1}
+
+
+def test_a_speaker_name_wrapped_in_control_codes_is_a_speaker_label():
+    """게임 대사 '\\C[3]하린\\C[0]: …'의 이름을 화자로 보지 않으면 모델이 제어 코드를 걷어 내고
+    'Harin: …'으로 옮겨 '원문에 없는 이름표'로 반려된다(실측: 소형 모델에서 파일 전체 실패).
+    이름만 화자로 떼어 내고 제어 코드는 번역 대상 밖에 그대로 둔다."""
+    from core.tools.translation import speaker_prefix
+    match = speaker_prefix('\\C[3]하린\\C[0]: 오늘 밤은 집에 가기 싫어.')
+    assert match.group(1) == '하린' and match.end() == len('\\C[3]하린\\C[0]: ')
+    assert speaker_prefix('Alice: hi').group(1) == 'Alice'
+    assert speaker_prefix('\\N[1]: hi') is None                       # 이름 글자가 없는 코드만은 화자가 아니다
+    assert speaker_prefix('\\C[2]「첫날밤」\\C[0]이 해금되었다.') is None

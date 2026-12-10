@@ -354,7 +354,7 @@ def _speaker(doc, unit):
     start=doc.source.rfind('\n',0,segment.start)+1
     prefix=doc.source[start:segment.start]
     match=speaker_prefix(prefix)
-    return match.group().split(':',1)[0].strip() if match else ''
+    return match.group(1).strip() if match else ''
 
 
 # 절 제목: Markdown 제목, Chapter/Scene, 추출 텍스트의 '===== [BTL_001] 廃機関区 =====' 같은 구획 줄
