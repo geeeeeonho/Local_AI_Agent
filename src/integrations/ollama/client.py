@@ -3,12 +3,16 @@ from __future__ import annotations
 import http.client
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
 _MAX_JSON = 4 * 1024 * 1024
 _MAX_LINE = 128 * 1024
+# chat 응답 마지막 줄의 실측값(나노초·토큰 수). 모델 평가가 속도·처리량을 잴 때 쓴다.
+_STATS = ('total_duration', 'load_duration', 'prompt_eval_count', 'prompt_eval_duration',
+          'eval_count', 'eval_duration')
 
 
 class ModelServerError(RuntimeError):
@@ -148,13 +152,15 @@ class OllamaClient:
 
     def chat(self, name: str, messages: list[dict], *, temperature: float = 0.2,
              format=None, think=False, num_ctx=None, num_predict=None, cancelled=None,
-             keep_alive=None) -> str:
+             keep_alive=None, stats=None) -> str:
         """로컬 모델에 요청하고 답변 문자열을 돌려준다.
 
         스트리밍으로 받으므로 소켓 제한 시간은 "전체 생성 시간"이 아니라 "토큰 사이 대기"에만
         적용된다. 느린 CPU·대형 모델도 생성이 이어지는 한 끊기지 않으며, 토큰 사이마다 취소를
         확인한다. ``think=False``는 추론 모델의 <think> 출력을 끈다. 이 옵션이나 ``format``을
         모르는 구버전 Ollama가 거부하면 한 번만 해당 옵션 없이 다시 요청한다.
+        ``stats``(dict)를 주면 첫 글자까지 걸린 초(ttft_s)와 Ollama가 마지막 줄에 알려 준 시간·토큰 수
+        (total_duration, load_duration, prompt_eval_count/duration, eval_count/duration, 나노초)를 채운다.
         """
         options = {'temperature': float(temperature)}
         if num_ctx:
@@ -170,7 +176,7 @@ class OllamaClient:
         if think is not None and not getattr(self, '_no_think', False):
             payload['think'] = bool(think)
         try:
-            return self._chat_stream(payload, cancelled)
+            return self._chat_stream(payload, cancelled, stats)
         except RuntimeError as exc:
             detail = str(exc).lower()
             retry = False
@@ -182,11 +188,12 @@ class OllamaClient:
                 payload.pop('format')
             if not retry:
                 raise
-            return self._chat_stream(payload, cancelled)
+            return self._chat_stream(payload, cancelled, stats)
 
-    def _chat_stream(self, payload, cancelled):
+    def _chat_stream(self, payload, cancelled, stats=None):
         self._aborted = False
         parts, size, reason = [], 0, ''
+        started = time.monotonic()
         try:
             with self._open(self._request('/api/chat', payload), self.timeout) as response:
                 self._active = response
@@ -208,12 +215,16 @@ class OllamaClient:
                     body = message.get('message')
                     content = body.get('content') if isinstance(body, dict) else None
                     if isinstance(content, str) and content:
+                        if stats is not None and not parts:
+                            stats['ttft_s'] = time.monotonic() - started
                         parts.append(content)
                         size += len(content)
                         if size > _MAX_JSON:
                             raise RuntimeError('Ollama chat response exceeds size limit')
                     if message.get('done'):
                         reason = str(message.get('done_reason') or '')
+                        if stats is not None:
+                            stats.update((key, message[key]) for key in _STATS if isinstance(message.get(key), int))
                         break
         except InterruptedError:
             raise
