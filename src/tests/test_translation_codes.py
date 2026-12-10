@@ -177,5 +177,9 @@ def test_latin_target_still_reports_a_dropped_or_changed_identifier():
     assert 'HX-07' in missing
     missing, _ = code_changes(before, 'System: CG HX-08 unlocked', cjk=LATIN_TARGET)
     assert 'HX-07' in missing
+    # 한글과 영어가 섞인 원문: 번역으로 같은 낱말이 더 생겨도('부검 소견서' → 'Autopsy Report') 통과
+    mixed = 'Autopsy Report / 부검 소견서'
+    assert code_changes(mixed, 'Autopsy Report / Autopsy Report', cjk=LATIN_TARGET) == ({}, {})
+    assert code_changes(mixed, 'Autopsy findings', cjk=LATIN_TARGET)[0] == {'Report': 1}
     # 한중일 언어로 옮길 때는 예전처럼 늘어난 라틴 토큰도 잡는다
     assert code_changes(before, 'システム: CG HX-07 SF', cjk=True)[1] == {'SF': 1}
