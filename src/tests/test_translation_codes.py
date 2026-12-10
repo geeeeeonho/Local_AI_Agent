@@ -144,3 +144,38 @@ def test_a_speaker_name_learned_in_the_wrong_script_is_translated_again():
     assert names == {'林见微': '린젠웨이', '赫连澈': '혁련철'}
     assert model.asked == [['林见微']]                       # 쓸 수 있는 기억 용어는 다시 묻지 않는다
     assert memory.terms['林见微'] == '린젠웨이'
+
+
+class EnglishModel(CodeModel):
+    """같은 원문을 영어로 옮기는 모의 모델: 한자 덩어리를 영어 낱말로 바꾼다."""
+    def chat(self, name, messages, **kwargs):
+        answer = super().chat(name, messages, **kwargs)
+        answer = answer.replace('공상과학', 'science fiction').replace('번역', ' Translated words')
+        return re.sub(r'(?<=[(":/]) | (?=[ .])', '', answer)
+
+
+def test_cjk_source_translated_into_a_latin_script_language_is_saved(tmp_path):
+    """한중일 원문을 영어로 옮기면 번역문의 보통 낱말이 모두 라틴 토큰이다. 이를 '원문에 없던 식별자'로
+    세면 모든 줄이 반려되어 파일이 저장되지 않는다(실측: 한국어 대사 → 영어). 원문의 식별자는 계속 지킨다."""
+    from services.tools.translation import TranslationService
+    source = tmp_path / 'hearing.txt'
+    source.write_text(SOURCE, encoding='utf-8')
+    service = TranslationService(Inference(), lambda _: EnglishModel(), checkpoint_dir=tmp_path / 'cp',
+                                 protector=None)
+    result = service.translate_file(source, model='m:1', target='English', keep_failed=True,
+                                    source_language='简体中文')
+    text = result.output.read_text(encoding='utf-8')
+    assert result.kept_lines == () and 'science fiction' in text
+    assert 'witness_id=LW-19.' in text and 'access=GRANTED' in text
+
+
+def test_latin_target_still_reports_a_dropped_or_changed_identifier():
+    from core.tools.translation import LATIN_TARGET
+    before = '시스템: CG HX-07 해금'
+    assert code_changes(before, 'System: CG HX-07 unlocked', cjk=LATIN_TARGET) == ({}, {})
+    missing, _ = code_changes(before, 'System: CG unlocked', cjk=LATIN_TARGET)
+    assert 'HX-07' in missing
+    missing, _ = code_changes(before, 'System: CG HX-08 unlocked', cjk=LATIN_TARGET)
+    assert 'HX-07' in missing
+    # 한중일 언어로 옮길 때는 예전처럼 늘어난 라틴 토큰도 잡는다
+    assert code_changes(before, 'システム: CG HX-07 SF', cjk=True)[1] == {'SF': 1}

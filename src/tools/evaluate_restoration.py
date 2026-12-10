@@ -518,7 +518,10 @@ class _Endpoint:
         return self.url
 
     def local_models(self):
-        return [item.get('name') or item.get('model') for item in self.client.list_models()]
+        """설치된 모델 이름. Ollama는 'x'와 'x:latest'를 같은 모델로 보므로 둘 다 낸다
+        (번역 파이프라인은 이름을 그대로 대조한다)."""
+        names = [item.get('name') or item.get('model') for item in self.client.list_models()]
+        return names + [name[:-len(':latest')] for name in names if str(name).endswith(':latest')]
 
 
 def evaluate(args, model, tier, level, endpoint, echo=print):

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
-from core.tools.translation import (verify_codes, code_changes, keeps_clock_times, IDENTIFIER, system_context, SUPPORTED, Document, Piece, PROTECTED_TOKEN as _TOKEN, STRUCTURE_MARKS, prepare, protect, read_source, output_bytes,
+from core.tools.translation import (verify_codes, code_changes, LATIN_TARGET, keeps_clock_times, IDENTIFIER, system_context, SUPPORTED, Document, Piece, PROTECTED_TOKEN as _TOKEN, STRUCTURE_MARKS, prepare, protect, read_source, output_bytes,
                                     render, restore, speaker_prefix, split_masked)
 from integrations.ollama.client import ModelServerError, OllamaClient, OutputLimitError, local_model_name
 from collections import Counter
@@ -1616,6 +1616,8 @@ class TranslationService:
         if not doc.segments:
             raise ValueError('No translatable content was found')
         cjk=resolve_source(doc,source_language) in CJK_SOURCES
+        if cjk and 'latin' in getattr(LANGUAGE_BY_NAME.get(LANGUAGES.get(target,target)),'scripts',()):
+            cjk=LATIN_TARGET  # 라틴 문자 언어로 옮길 때: 원문에 있던 라틴 토큰만 검사한다
         units,prefixes,maps=_units(doc,frozenset(user_terms),cjk)
         if not units:
             raise ValueError('No translation units were found')
