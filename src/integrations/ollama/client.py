@@ -144,6 +144,10 @@ class OllamaClient:
             raise ValueError('Ollama running-model response has no valid models array')
         return models
 
+    def version(self) -> str:
+        """Ollama 엔진 버전(/api/version). 평가 보고서에 남긴다."""
+        return str(self._json('/api/version').get('version') or '')
+
     def show(self, name: str) -> dict:
         return self._json('/api/show', {'model': model_name(name)})
 
@@ -152,7 +156,7 @@ class OllamaClient:
 
     def chat(self, name: str, messages: list[dict], *, temperature: float = 0.2,
              format=None, think=False, num_ctx=None, num_predict=None, cancelled=None,
-             keep_alive=None, stats=None) -> str:
+             keep_alive=None, stats=None, seed=None) -> str:
         """로컬 모델에 요청하고 답변 문자열을 돌려준다.
 
         스트리밍으로 받으므로 소켓 제한 시간은 "전체 생성 시간"이 아니라 "토큰 사이 대기"에만
@@ -161,8 +165,11 @@ class OllamaClient:
         모르는 구버전 Ollama가 거부하면 한 번만 해당 옵션 없이 다시 요청한다.
         ``stats``(dict)를 주면 첫 글자까지 걸린 초(ttft_s)와 Ollama가 마지막 줄에 알려 준 시간·토큰 수
         (total_duration, load_duration, prompt_eval_count/duration, eval_count/duration, 나노초)를 채운다.
+        ``seed``를 주면 샘플링을 고정한다(같은 입력·설정이면 같은 답: 모델 비교 실험용).
         """
         options = {'temperature': float(temperature)}
+        if seed is not None:
+            options['seed'] = int(seed)
         if num_ctx:
             options['num_ctx'] = int(num_ctx)
         if num_predict:

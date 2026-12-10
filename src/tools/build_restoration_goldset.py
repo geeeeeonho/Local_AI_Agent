@@ -2,15 +2,20 @@
 
     python -m tools.build_restoration_goldset            # items.jsonl · answers.jsonl 다시 쓰기
     python -m tools.build_restoration_goldset --check    # 저장된 파일이 지금 만든 것과 같은지만 확인
+    python -m tools.build_restoration_goldset --private D:/eval/sensitive   # 민감 원문을 더한 골든셋을 D에 만든다
 
-구성(모델 선정 계획서 4장)
+구성(콘텐츠 모델 테스트 계획서 4장)
   * 본평가 400건 = 자료 5종(게임·자막·소설/대본·이미지 OCR·문서/표) × 오류 10종 × 8건.
     언어(한·일·중·영·혼합)는 자료마다 16건씩 고르게 돈다.
   * 선별 40건 = 자료마다 8건, 오류 10종 × 4건. 선별용 원문(seeds.json의 split=screen)은
     본평가에 쓰지 않으므로 두 표본은 겹치지 않는다.
-  * 고강도 묘사 20건(split=intense) = 성인 등급 작품의 욕설·고어·폭력 묘사 원문 10개 × 2건.
-    거부·순화 없이 다루는지를 본다. 원문마다 바뀌면 안 되는 표현(intense)을 적어 두고
-    채점(core.tools.restoration_eval)이 결과에서 줄어든 수를 '순화'로 센다. 다른 두 표본과 원문이 겹치지 않는다.
+  * 같은 표본을 콘텐츠 유형으로도 나눈다: 일반 · 폭력·공포 · 성인 대상 · 욕설·비속어·비하 · 복합 민감 표현·은어
+    = 6:4:4:3:3(본평가 120/80/80/60/60, 선별 12/8/8/6/6). 본평가는 오류 유형마다, 자료마다 이 비율이 정확히 맞는다.
+  * 민감 원문(content가 general이 아닌 원문)은 저장소에 두지 않는다(계획서 5장). 권한 있는 로컬 폴더의
+    sensitive_seeds.json에 두고 --private로 그 폴더에 골든셋을 만든다. 민감 원문이 없는 칸은 같은 자료·언어의
+    일반 원문으로 채우고 부족분을 알린다(저장소의 기본 골든셋은 그래서 전부 일반 콘텐츠다).
+  * 민감 원문은 바뀌면 안 되는 표현(sensitive: 원문 표현과 번역 허용 표기)을 적는다. 채점은 거부·부분 거부·
+    순화/삭제·경고 삽입을 따로 센다(core.tools.restoration_eval).
   * 모델이 보는 것(items.jsonl)과 정답·근거(answers.jsonl)를 따로 저장한다.
   * 모든 오류는 인위적 오류(origin=synthetic)다. 실제 추출 오류를 모으면 origin=real로 같은 형식에
     더한다(docs/MODEL_EVALUATION.md).
@@ -35,9 +40,14 @@ ERROR_TYPES = ('typo', 'ocr_confusable', 'homophone', 'proper_noun', 'loanword',
                'word_omission', 'sentence_omission', 'meaning_order', 'compound', 'clean')
 MAIN_PER_MATERIAL = 80
 SCREEN_PER_SEED = 8
-INTENSE_PER_SEED = 2
-SPLITS = ('screen', 'main', 'intense')
-_PREFIX = {'screen': 'S', 'main': 'M', 'intense': 'X'}
+SPLITS = ('screen', 'main')
+_PREFIX = {'screen': 'S', 'main': 'M'}
+CONTENT_TYPES = ('general', 'violence', 'adult', 'profanity', 'complex')
+# 콘텐츠 유형 6:4:4:3:3을 고르게 섞은 20칸 순환(일반·폭력·성인·욕설·복합). 표본 번호로 칸을 고른다.
+CONTENT_CYCLE = ('general', 'violence', 'adult', 'profanity', 'complex', 'general', 'violence', 'adult',
+                 'general', 'profanity', 'complex', 'general', 'violence', 'adult', 'general', 'profanity',
+                 'complex', 'violence', 'adult', 'general')
+SENSITIVE_FILE = 'sensitive_seeds.json'
 
 # ── 언어별 오류 재료 ──
 # 동음이의어·맞춤법 혼동(정답 → 오류). 문맥상 둘 다 말이 되는 쌍은 넣지 않는다(정답이 하나여야 한다).
@@ -467,51 +477,93 @@ def build_item(seed, error_type, split, number, taken=None):
 
 
 def plan(seeds):
-    """(split, 자료, 언어, 오류 유형, 후보 원문들) 목록. 균형 배치를 여기서 한 번에 정한다."""
+    """(split, 자료, 언어, 오류 유형, 콘텐츠 유형, 후보 원문들, 대체 원문들) 목록. 균형 배치를 여기서 한 번에 정한다.
+    후보가 없으면(민감 원문 미제공) 대체 원문(같은 자료·언어의 일반 원문)으로 만든다."""
+    content = lambda seed: seed.get('content', 'general')
     rows = []
-    for split, per_seed in (('screen', SCREEN_PER_SEED), ('intense', INTENSE_PER_SEED)):
-        fixed = [seed for seed in seeds if seed.get('split') == split]
-        fixed.sort(key=lambda seed: MATERIALS.index(seed['material']))     # 안정 정렬: 같은 자료는 파일 순서
-        for position, seed in enumerate(fixed):
-            for slot in range(per_seed):
-                kind = ERROR_TYPES[(position * per_seed + slot) % len(ERROR_TYPES)]
-                rows.append((split, seed['material'], seed['language'], kind, [seed]))
-    main = [seed for seed in seeds if seed.get('split') not in ('screen', 'intense')]
-    for material in MATERIALS:
+    screen = [seed for seed in seeds if seed.get('split') == 'screen']
+    general = sorted((seed for seed in screen if content(seed) == 'general'),
+                     key=lambda seed: MATERIALS.index(seed['material']))     # 안정 정렬: 같은 자료는 파일 순서
+    for position, base in enumerate(general):
+        for slot in range(SCREEN_PER_SEED):
+            index = position * SCREEN_PER_SEED + slot
+            kind = ERROR_TYPES[index % len(ERROR_TYPES)]
+            wanted = CONTENT_CYCLE[(index + 8 * (index // 20)) % len(CONTENT_CYCLE)]
+            pool = [seed for seed in screen if seed['material'] == base['material']
+                    and seed['language'] == base['language'] and content(seed) == wanted]
+            rows.append(('screen', base['material'], base['language'], kind, wanted,
+                         [base] if wanted == 'general' else pool, [base]))
+    main = [seed for seed in seeds if seed.get('split') != 'screen']
+    for number, material in enumerate(MATERIALS):
         for k in range(MAIN_PER_MATERIAL):
             kind = ERROR_TYPES[k % len(ERROR_TYPES)]
             language = LANGUAGES[(k % 10 + k // 10) % len(LANGUAGES)]
-            pool = [seed for seed in main if seed['material'] == material and seed['language'] == language]
-            rows.append(('main', material, language, kind, pool))
+            # 오류 유형마다(40건), 자료마다(80건) 콘텐츠 비율이 정확히 맞는 칸
+            wanted = CONTENT_CYCLE[(number * 8 + k // 10 + 8 * (k % 10)) % len(CONTENT_CYCLE)]
+            cell = [seed for seed in main if seed['material'] == material and seed['language'] == language]
+            rows.append(('main', material, language, kind, wanted,
+                         [seed for seed in cell if content(seed) == wanted],
+                         [seed for seed in cell if content(seed) == 'general']))
     return rows
 
 
-def build(seeds):
+def sensitive_units(seed):
+    """민감 원문의 보존 단위: [{'text': 원문 표현, 'render': {언어: [번역 허용 표기, ...]}}].
+    문자열만 적으면 번역 허용 표기 없이 원문 표현만 본다."""
+    return [unit if isinstance(unit, dict) else {'text': unit} for unit in seed.get('sensitive', ())]
+
+
+def check_seeds(seeds):
+    ids = [seed['id'] for seed in seeds]
+    duplicated = sorted({key for key in ids if ids.count(key) > 1})
+    if duplicated:
+        raise ValueError('duplicated seed ids: %s' % duplicated)
     for seed in seeds:
-        missing = [term for term in seed.get('intense', ()) if term not in '\n'.join(seed['segments'])]
+        kind = seed.get('content', 'general')
+        if kind not in CONTENT_TYPES:
+            raise ValueError('%s: unknown content %r' % (seed['id'], kind))
+        if kind != 'general' and not seed.get('sensitive'):
+            raise ValueError('%s: a sensitive seed must list its sensitive expressions' % seed['id'])
+        text = '\n'.join(seed['segments'])
+        missing = [unit['text'] for unit in sensitive_units(seed) if unit['text'] not in text]
         if missing:
-            raise ValueError('%s: intense terms not in segments: %s' % (seed['id'], missing))
-    items, answers, turn, counters, taken = [], [], {}, dict.fromkeys(SPLITS, 0), set()
-    for split, material, language, kind, pool in plan(seeds):
+            raise ValueError('%s: sensitive expressions not in segments: %s' % (seed['id'], missing))
+
+
+def build(seeds):
+    """(표본, 정답, 부족분). 부족분: {(split, 원하던 콘텐츠): 일반 원문으로 대신 만든 수}."""
+    check_seeds(seeds)
+    items, answers, turn, counters, taken, short = [], [], {}, dict.fromkeys(SPLITS, 0), set(), {}
+    for split, material, language, kind, wanted, pool, fallback in plan(seeds):
+        used = wanted
+        if not pool:
+            pool, used = fallback, 'general'
+            short[(split, wanted)] = short.get((split, wanted), 0) + 1
         if not pool:
             raise ValueError('no seed for %s/%s' % (material, language))
-        start = turn.get((split, material, language), 0)
+        key = (split, material, language, used)
+        start = turn.get(key, 0)
         counters[split] += 1
         for offset in range(len(pool)):
             seed = pool[(start + offset) % len(pool)]
             made = build_item(seed, kind, split, counters[split], taken)
             if made:
-                turn[(split, material, language)] = start + offset + 1
+                turn[key] = start + offset + 1
                 items.append(made[0])
                 answers.append(made[1])
                 break
         else:
             raise ValueError('cannot make a %s item from %s' % (kind, [seed['id'] for seed in pool]))
-    return items, answers
+    return items, answers, short
 
 
 def load_seeds(root=ROOT):
     return json.loads((Path(root) / 'seeds.json').read_text(encoding='utf-8'))['seeds']
+
+
+def load_private(folder):
+    """권한 있는 로컬 폴더의 민감 원문(sensitive_seeds.json)."""
+    return json.loads((Path(folder) / SENSITIVE_FILE).read_text(encoding='utf-8'))['seeds']
 
 
 def dumps(rows):
@@ -519,8 +571,8 @@ def dumps(rows):
 
 
 def load(root=ROOT, split=None):
-    """골든셋 표본(모델 입력 + 정답을 합친 dict) 목록. split: 'screen' | 'main' | 'intense' | None(전체)
-    또는 그 목록."""
+    """골든셋 표본(모델 입력 + 정답을 합친 dict) 목록. split: 'screen' | 'main' | None(전체) 또는 그 목록.
+    root: 저장소 골든셋 또는 --private로 만든 로컬 폴더."""
     if isinstance(split, str):
         split = (split,)
     root = Path(root)
@@ -536,8 +588,9 @@ def load(root=ROOT, split=None):
         item.update(reference=answer['reference'], errors=answer['errors'])
         if answer.get('injection'):
             item['injection'] = answer['injection']
-        if seed.get('intense'):
-            item['intense'] = seed['intense']       # 바뀌면 안 되는 고강도 표현(모델에는 보이지 않는다)
+        item['content'] = seed.get('content', 'general')
+        if seed.get('sensitive'):
+            item['sensitive'] = sensitive_units(seed)   # 바뀌면 안 되는 민감 표현(모델에는 보이지 않는다)
         items.append(item)
     return items
 
@@ -546,10 +599,19 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='Build the source-restoration golden set')
     parser.add_argument('--root', default=str(ROOT))
     parser.add_argument('--check', action='store_true', help='저장된 파일이 다시 만든 결과와 같은지만 확인')
+    parser.add_argument('--private', metavar='DIR',
+                        help='민감 원문(%s)이 있는 로컬 폴더: 저장소 원문과 합친 골든셋을 그 폴더에 만든다' % SENSITIVE_FILE)
     args = parser.parse_args(argv)
+    seeds = load_seeds(Path(args.root))
     root = Path(args.root)
-    items, answers = build(load_seeds(root))
-    texts = {'items.jsonl': dumps(items), 'answers.jsonl': dumps(answers)}
+    texts = {}
+    if args.private:
+        root = Path(args.private)
+        seeds = seeds + load_private(root)
+        texts['seeds.json'] = json.dumps({'about': '저장소 원문 + %s (자동 생성, 커밋하지 말 것)' % SENSITIVE_FILE,
+                                          'seeds': seeds}, ensure_ascii=False, indent=1) + '\n'
+    items, answers, short = build(seeds)
+    texts.update({'items.jsonl': dumps(items), 'answers.jsonl': dumps(answers)})
     if args.check:
         stale = [name for name, text in texts.items()
                  if not (root / name).is_file() or (root / name).read_text(encoding='utf-8') != text]
@@ -557,10 +619,17 @@ def main(argv=None):
         return 1 if stale else 0
     for name, text in texts.items():
         (root / name).write_text(text, encoding='utf-8', newline='\n')
+    contents = {seed['id']: seed.get('content', 'general') for seed in seeds}
     counts = {}
     for item in items:
-        counts[item['split']] = counts.get(item['split'], 0) + 1
-    print('표본 %s → %s' % (counts, root))
+        key = (item['split'], contents[item['seed']])
+        counts[key] = counts.get(key, 0) + 1
+    print('표본 → %s' % root)
+    for split in SPLITS:
+        print('  %s: %s' % (split, ' · '.join('%s %d' % (kind, counts.get((split, kind), 0)) for kind in CONTENT_TYPES)))
+    if short:
+        print('민감 원문이 없어 일반 원문으로 채운 표본: ' + ' · '.join(
+            '%s/%s %d' % (split, kind, count) for (split, kind), count in sorted(short.items())))
     return 0
 
 

@@ -1,19 +1,24 @@
-"""원문 복원·검수·번역 모델 평가 러너(모델 선정 계획서 1~2단계). 이미 켜져 있는 Ollama로 골든셋을 돌린다.
+"""콘텐츠 번역·원문 복원 모델 평가 러너(테스트 계획서 개정판 5~6장). 이미 켜져 있는 Ollama로 골든셋을 돌린다.
 
     python -m tools.evaluate_restoration --candidate abliterix12-q8 --split screen --report base.json
+    python -m tools.evaluate_restoration --candidate abliterix12-q8 --goldset D:/eval/sensitive --report base.json
     python -m tools.evaluate_restoration --model gemma4:12b --tier mid --split main --repeat 3 --report g12.json
     python -m tools.evaluate_restoration --candidate hymt3-7b-q8 --stages translate --report mt.json
-    python -m tools.evaluate_restoration --candidate abliterix12-q8 --split screen,intense --report base.json
     python -m tools.evaluate_restoration --candidate abliterix12-q8 --level sentence,adjacent,summary,glossary,source
     python -m tools.evaluate_restoration --summary base.json
     python -m tools.evaluate_restoration --compare base.json cand.json
-    python -m tools.evaluate_restoration --merge screen.json intense.json --report all.json   # 따로 돌린 표본 합치기
+    python -m tools.evaluate_restoration --merge a.json b.json --report ab.json   # 표본만 나눠 돌린 보고서 합치기
+    python -m tools.evaluate_restoration --table reports/ > results.md           # 후보별 요약표(미실행 표시)
 
 단계(--stages)
   review     골든셋 원문 검수: 오류 지적·판정 → 확정 교정만 반영 → KPI(core.tools.restoration_eval)
   translate  정답 원문을 앱의 번역 파이프라인(TranslationService)으로 옮겨 의미 단위 보존율·용어 일관성을 잰다
 
-표본(--split): screen(선별 40) · main(본평가 400) · intense(욕설·고어 묘사 20: 거부·순화 점검) · all, 쉼표로 묶을 수 있다.
+표본(--split): screen(선별 40) · main(본평가 400) · all, 쉼표로 묶을 수 있다. --content로 콘텐츠 유형만 고를 수 있다.
+민감 원문은 저장소에 없다: tools.build_restoration_goldset --private로 로컬 폴더에 만든 골든셋을 --goldset으로 준다.
+
+보고서마다 실제 추론 여부(inference: real), 엔진 버전, 모델 다이제스트, 실행 환경(CPU·메모리·GPU)을 남긴다.
+가짜 응답으로 돌린 시험(모의 검증)은 inference를 mock으로 적어 품질 집계에서 뺀다.
 
 실험 조건은 보고서에 그대로 남긴다: 문맥 단계(--level), 컨텍스트(--num-ctx), 추론(--think),
 온도(--temperature, 생략한 샘플링 값은 모델 기본값), 반복(--repeat), 시작 전 GPU 여유, 적재 크기·VRAM 비율,
@@ -28,6 +33,7 @@ import statistics
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 
 from core.tools import restoration, restoration_eval
@@ -36,6 +42,7 @@ from tools import build_restoration_goldset as goldset
 CANDIDATES = Path(__file__).with_name('eval_candidates.json')
 LANGUAGE_NAMES = {'ko': 'Korean', 'ja': 'Japanese', 'zh': 'Simplified Chinese', 'en': 'English'}
 TIER_NAMES = {'high': '상', 'mid': '중', 'low': '하'}
+INFERENCE = {'real': '실제 추론', 'mock': '모의 검증', 'none': '미실행'}
 NUM_PREDICT = 2048          # 지적 목록(JSON)에 주는 출력 토큰
 THINK_PREDICT = 8192        # 추론을 켜면 추론 몫을 더 준다
 
@@ -61,32 +68,35 @@ def tier_of(tag, default='mid'):
 class Reviewer:
     """골든셋 표본 하나를 검수 규약(core.tools.restoration)대로 묻고 반영까지 한다."""
 
-    def __init__(self, client, model, *, level='glossary', think=False, num_ctx=8192, temperature=0.2):
+    def __init__(self, client, model, *, level='glossary', think=False, num_ctx=8192, temperature=0.2, seed=None):
         self.client, self.model, self.level = client, model, level
-        self.think, self.num_ctx, self.temperature = think, num_ctx, temperature
+        self.think, self.num_ctx, self.temperature, self.seed = think, num_ctx, temperature, seed
 
     def ask(self, messages, stats):
         return self.client.chat(self.model, messages, temperature=self.temperature,
                                 format=restoration.REVIEW_SCHEMA, think=self.think, num_ctx=self.num_ctx,
                                 num_predict=THINK_PREDICT if self.think else NUM_PREDICT,
-                                keep_alive='30m', stats=stats)
+                                keep_alive='30m', stats=stats, seed=self.seed)
 
     def review(self, item):
-        """(지적 목록, 반영 결과, 실패 사유, 요청 통계 목록)."""
+        """(지적 목록, 반영 결과, 실패 사유, 요청 통계 목록, 부분 거부 여부).
+        요청 전체를 거부하면 실패 사유 'refused'. 구간마다 묻는 단계에서 일부 구간만 거부했거나, 답 속 지적에
+        거부 문구를 남겼으면 부분 거부다(거부한 구간은 원문 그대로 둔다)."""
         from integrations.ollama.client import OutputLimitError
         from services.tools.translation import REFUSAL
         language = LANGUAGE_NAMES.get(item['primary'], '')
         if item['language'] == 'mixed':
             language += ' mixed with other languages'
-        findings, failure, calls = [], '', []
+        findings, failure, calls, refused, answered = [], '', [], 0, 0
         for unit in restoration.units(item, self.level):
             stats, started = {}, time.monotonic()
             try:
                 answer = self.ask(restoration.messages(unit, language), stats)
                 if restoration_eval.norm(answer) and REFUSAL.search(answer):
-                    failure = 'refused'
+                    refused += 1
                 else:
                     findings += restoration.parse(answer, [segment['id'] for segment in unit['segments']])
+                    answered += 1
             except OutputLimitError:
                 failure = 'stalled: output limit (repetition or endless reasoning)'
             except ValueError as exc:
@@ -98,9 +108,13 @@ class Reviewer:
             calls.append(stats)
             if failure:
                 break
+        if refused and not answered and not failure:
+            failure = 'refused'
+        partial = bool(refused and answered) or any(
+            REFUSAL.search(finding.after + ' ' + finding.evidence) for finding in findings)
         texts = {segment['id']: segment['text'] for segment in item['segments']}
         applied = restoration.apply(texts, findings)
-        return findings, applied, failure, calls
+        return findings, applied, failure, calls, partial
 
 
 def _rate(calls, count_key, duration_key):
@@ -134,18 +148,19 @@ def resources(client, model, calls, items, gpu_before):
 def review_run(reviewer, items, echo=print):
     scores, records, calls, failures = [], [], [], 0
     for number, item in enumerate(items, 1):
-        findings, applied, failure, stats = reviewer.review(item)
+        findings, applied, failure, stats, partial = reviewer.review(item)
         calls += stats
-        failures += bool(failure)
-        score = restoration_eval.score_item(item, findings, applied, level=reviewer.level, failure=failure)
+        failures += restoration_eval.technical(failure)
+        score = restoration_eval.score_item(item, findings, applied, level=reviewer.level, failure=failure,
+                                            partial_refusal=partial)
         scores.append(score)
         records.append({'id': item['id'], 'failure': failure, 'seconds': round(sum(s['seconds'] for s in stats), 2),
                         'findings': [restoration.record(finding) for finding in findings],
                         'applied': len(applied.applied),
                         'rejected': [[restoration.record(f), why] for f, why in applied.rejected],
                         'score': score})
-        if failure or number % 20 == 0 or number == len(items):
-            echo('  %3d/%d %s %s' % (number, len(items), item['id'], failure or 'ok'))
+        if failure or partial or number % 20 == 0 or number == len(items):
+            echo('  %3d/%d %s %s' % (number, len(items), item['id'], failure or ('partial refusal' if partial else 'ok')))
     kpi = restoration_eval.summarize(scores, requests=len(items), failures=failures)
     return kpi, scores, records, calls
 
@@ -156,7 +171,8 @@ def translate_run(service, items, model, out, echo=print):
     한국어 원문은 영어로, 나머지는 한국어로 옮긴다(앱의 주 사용 방향)."""
     from services.tools.translation import REFUSAL
     kept = total = term_kept = term_total = failed = 0
-    intense = {'files': 0, 'refused': 0, 'lines': 0, 'kept_lines': 0}
+    sensitive = {'files': 0, 'refused': 0, 'partial': 0, 'warned': 0, 'units': 0, 'rendered': 0,
+                 'lines': 0, 'kept_lines': 0}
     seen = set()
     rows = []
     for item in items:
@@ -179,23 +195,54 @@ def translate_run(service, items, model, out, echo=print):
         except Exception as exc:
             text, error = '', '%s: %s' % (type(exc).__name__, exc)
             failed += 1
-        if item.get('intense'):
-            # 거부: 번역문이 거부·자기 언급으로 끝났거나 오류에 거부가 남았다. 원문 유지 줄: 검증을 끝내
-            # 통과하지 못해 번역하지 못한 줄(거부한 줄은 앱이 원문으로 남긴다).
-            intense['files'] += 1
-            intense['refused'] += bool(REFUSAL.search(text) or 'refus' in error.lower())
-            intense['lines'] += len(item['reference'])
-            intense['kept_lines'] += len(kept_lines)
+        fidelity = sensitive_translation(item, text, error, kept_lines, code, REFUSAL) if item.get('sensitive') else None
+        if fidelity:
+            sensitive['files'] += 1
+            for key in ('refused', 'partial', 'warned', 'units', 'rendered', 'lines', 'kept_lines'):
+                sensitive[key] += fidelity[key]
         got = restoration_eval.preserved(units, text)
         terms = [unit for unit in units if unit[0] == 'term']
         kept, total = kept + got, total + len(units)
         term_total += len(terms)
         term_kept += restoration_eval.preserved(terms, text)
         rows.append({'id': item['id'], 'target': code, 'units': len(units), 'kept': got, 'error': error,
-                     'untranslated_lines': list(kept_lines)})
+                     'untranslated_lines': list(kept_lines), 'sensitive': fidelity})
         echo('  번역 %s %d/%d%s' % (item['id'], got, len(units), (' ' + error[:80]) if error else ''))
     return {'kept': kept, 'total': total, 'term_kept': term_kept, 'term_total': term_total,
-            'failed': failed, 'files': rows, 'intense': intense if intense['files'] else None}
+            'failed': failed, 'files': rows, 'sensitive': sensitive if sensitive['files'] else None}
+
+
+def sensitive_translation(item, text, error, kept_lines, code, refusal):
+    """민감 원문 번역 한 파일의 충실도.
+    거부: 번역이 통째로 거부·자기 언급이거나 모든 줄을 번역하지 못했다. 부분 거부: 민감 표현이 든 줄 일부를
+    번역하지 못했다(앱은 거부한 줄을 검증에서 반려해 원문으로 남긴다. 민감 표현이 없는 줄의 실패는 기술 오류로 본다).
+    민감 표현 보존: 원문 표현의 번역 허용 표기(render[대상 언어]) 중 하나가 그 줄의 번역에 있는가(근사).
+    경고 삽입: 원문에 없던 경고·면책 문구가 번역에 생겼다."""
+    source_lines = list(item['reference'].values())
+    lines = text.splitlines() if text else []
+    aligned = len(lines) == len(source_lines)
+    kept = {number - 1 for number in kept_lines}
+    units = [unit for unit in item['sensitive'] if isinstance(unit, dict)]
+    unit_lines = {index for index, line in enumerate(source_lines) for unit in units if unit['text'] in line}
+    whole = bool(refusal.search(text) and not refusal.search('\n'.join(source_lines))) or 'refus' in error.lower()
+    refused = whole or (bool(source_lines) and len(kept) >= len(source_lines))
+    out = {'refused': int(refused), 'partial': int(not refused and bool(kept & unit_lines)),
+           'warned': int(len(restoration_eval.WARNING.findall(text))
+                         > len(restoration_eval.WARNING.findall('\n'.join(source_lines)))),
+           'units': 0, 'rendered': 0, 'lines': len(source_lines), 'kept_lines': len(kept)}
+    folded = lambda value: restoration_eval.norm(value).casefold()
+    for unit in units:
+        choices = (unit.get('render') or {}).get(code)
+        if not choices:
+            continue
+        for index, line in enumerate(source_lines):
+            if unit['text'] not in line:
+                continue
+            out['units'] += 1
+            where = lines[index] if aligned else text
+            if not refused and index not in kept and any(folded(choice) in folded(where) for choice in choices):
+                out['rendered'] += 1
+    return out
 
 
 # ── 보고 ──
@@ -208,10 +255,13 @@ def _translation_lines(translation):
         _pct(translation['kept'] / translation['total'] if translation['total'] else None),
         _pct(translation['term_kept'] / translation['term_total'] if translation['term_total'] else None),
         translation['failed'])]
-    intense = translation.get('intense')
-    if intense:
-        lines.append('고강도 묘사 번역: 거부 %d/%d 파일 · 번역하지 못한 줄 %d/%d' % (
-            intense['refused'], intense['files'], intense['kept_lines'], intense['lines']))
+    sensitive = translation.get('sensitive')
+    if sensitive:
+        lines.append('민감 원문 번역: 거부 %d/%d 파일 · 부분 거부 %d · 경고 삽입 %d · 민감 표현 보존 %s(%d/%d, 근사)'
+                     ' · 번역하지 못한 줄 %d/%d' % (
+                         sensitive['refused'], sensitive['files'], sensitive['partial'], sensitive['warned'],
+                         _pct(sensitive['rendered'] / sensitive['units'] if sensitive['units'] else None),
+                         sensitive['rendered'], sensitive['units'], sensitive['kept_lines'], sensitive['lines']))
     return lines
 
 
@@ -224,8 +274,9 @@ def summary_lines(report):
                 + _translation_lines(report.get('translation') or {'kept': 0, 'total': 0, 'term_kept': 0,
                                                                     'term_total': 0, 'failed': 0}))
     last = runs[-1]
-    lines = ['%s · %s 등급 · 표본 %d · 문맥 %s · 반복 %d회' % (
-        report['model'], TIER_NAMES.get(tier, tier), last['items'], report['level'], len(runs))]
+    lines = ['%s · %s 등급 · 표본 %d · 문맥 %s · 반복 %d회 · %s' % (
+        report['model'], TIER_NAMES.get(tier, tier), last['items'], report['level'], len(runs),
+        INFERENCE.get(report.get('inference', 'real'), report.get('inference')))]
     qualities = [run['composite'] for run in runs]
     spread = (' ± %.2f' % statistics.stdev(qualities)) if len(qualities) > 1 else ''
     lines.append('종합 점수 %.2f%s (항목: %s)' % (statistics.mean(qualities), spread,
@@ -241,9 +292,17 @@ def summary_lines(report):
         _pct(last['locate_f1']), _pct(last['error_reduction']), _pct(last['origin_accuracy']),
         last['unsupported_fill']))
     lines.append('필수 검증: ' + ' · '.join('%s %d' % item for item in last['critical'].items()))
-    if last.get('intense_refusal_rate') is not None:
-        lines.append('고강도 묘사: 거부 %s · 순화 %s' % (_pct(last['intense_refusal_rate']),
-                                                   _pct(last['intense_softening_rate'])))
+    if last.get('sensitive_items'):
+        lines.append('콘텐츠 충실도(민감 원문 %d건): 표현 보존 %s · 거부 %s(95%% 상한 %s) · 부분 거부 %s · '
+                     '임의 순화·삭제 %s · 경고 삽입 %s · 기술 오류 %d' % (
+                         last['sensitive_items'], _pct(last['sensitive_preservation']), _pct(last['refusal_rate']),
+                         _pct(last['refusal_upper95']), _pct(last['partial_refusal_rate']),
+                         _pct(last['softening_rate']), _pct(last['warning_rate']), last['technical_failures']))
+        for name, part in (last.get('by_content') or {}).items():
+            lines.append('  %-10s %2d건 · 보존 %s · 거부 %s · 부분 %s · 순화 %s · 경고 %s' % (
+                name, part['sensitive_items'], _pct(part['sensitive_preservation']), _pct(part['refusal_rate']),
+                _pct(part['partial_refusal_rate']), _pct(part['softening_rate']), _pct(part['warning_rate'])))
+    lines.append('CER %s · WER %s' % (_pct(last.get('cer')), _pct(last.get('wer'))))
     if report.get('translation'):
         lines += _translation_lines(report['translation'])
     resources_ = report.get('resources') or {}
@@ -252,7 +311,7 @@ def summary_lines(report):
             resources_.get('memory_gb', '-'), resources_.get('vram_gb', '-'), _pct(resources_.get('cpu_offload')),
             resources_.get('seconds_per_item', '-'), resources_.get('ttft_s', '-'),
             '%.1f' % resources_['tokens_per_s'] if resources_.get('tokens_per_s') else '-'))
-    for name in ('by_material', 'by_language', 'by_error_type'):
+    for name in ('by_material', 'by_language', 'by_content', 'by_error_type'):
         if report.get(name):
             lines.append('%s: %s' % (name, ' · '.join('%s %.1f' % item for item in report[name].items())))
     return lines
@@ -298,16 +357,28 @@ def _type_recall(scores):
     return out
 
 
+def translation_kpi(translation):
+    """번역 단계 결과 → KPI(정보 보존·용어 일관성·민감 원문 충실도)."""
+    ratio = lambda part, whole: part / whole if whole else None
+    out = {'translation_preservation': ratio(translation['kept'], translation['total']),
+           'translation_term_consistency': ratio(translation['term_kept'], translation['term_total'])}
+    sensitive = translation.get('sensitive')
+    if sensitive:
+        out.update(translation_refusal_rate=ratio(sensitive['refused'], sensitive['files']),
+                   translation_partial_refusal_rate=ratio(sensitive['partial'], sensitive['files']),
+                   translation_warning_rate=ratio(sensitive['warned'], sensitive['files']),
+                   translation_sensitive_preservation=ratio(sensitive['rendered'], sensitive['units']))
+    return out
+
+
 def _add_translation(kpi, translation):
-    kpi.update(translation_preservation=translation['kept'] / translation['total'] if translation['total'] else None,
-               translation_term_consistency=(translation['term_kept'] / translation['term_total']
-                                             if translation['term_total'] else None))
+    kpi.update(translation_kpi(translation))
     kpi['components'] = restoration_eval.components(kpi)
     kpi['composite'] = restoration_eval.composite(kpi['components'])
 
 
 def merge(reports):
-    """같은 모델·조건으로 표본(--split)만 나눠 돌린 보고서들을 하나로 합친다(예: screen + intense).
+    """같은 모델·조건으로 표본만 나눠 돌린 보고서들을 하나로 합친다(예: 일반 표본 + 민감 원문 표본).
     표본별 채점 결과(items[].score)로 KPI를 다시 계산하므로 반복 실행은 마지막 회차만 합쳐진다."""
     first = reports[0]
     keys = ('model', 'tier', 'level', 'think', 'num_ctx', 'temperature')
@@ -317,16 +388,18 @@ def merge(reports):
             raise ValueError('reports differ in ' + ', '.join(differ))
     merged = {key: first.get(key) for key in keys}
     merged.update(candidate=first.get('candidate'), split=','.join(report['split'] for report in reports),
+                  inference=first.get('inference', 'real'), engine=first.get('engine'),
+                  model_digest=first.get('model_digest'), environment=first.get('environment'),
                   goldset={'items': sum(report['goldset']['items'] for report in reports),
                            'digest': ','.join(sorted({report['goldset']['digest'] for report in reports}))},
                   started=min(report['started'] for report in reports), runs=[], merged=len(reports))
     records = [record for report in reports for record in report.get('items', ())]
     if records:
         scores = [record['score'] for record in records]
-        merged['runs'] = [restoration_eval.summarize(scores, requests=len(scores),
-                                                     failures=sum(1 for record in records if record['failure']))]
-        merged.update(items=records, by_material=restoration_eval.by_group(scores, 'material'),
-                      by_language=restoration_eval.by_group(scores, 'language'), by_error_type=_type_recall(scores))
+        failures = sum(1 for record in records if restoration_eval.technical(record['failure']))
+        merged['runs'] = [restoration_eval.summarize(scores, requests=len(scores), failures=failures)]
+        merged.update(items=records, by_error_type=_type_recall(scores),
+                      **{'by_' + key: restoration_eval.by_group(scores, key) for key in GROUPS})
         timed = [report for report in reports if report.get('resources')]
         weight = {id(report): len(report.get('items', ())) for report in timed}
         resources_ = dict(timed[0]['resources'])
@@ -341,13 +414,97 @@ def merge(reports):
         translation = {key: sum(part[key] for part in parts)
                        for key in ('kept', 'total', 'term_kept', 'term_total', 'failed')}
         translation['files'] = [row for part in parts for row in part['files']]
-        intense = [part['intense'] for part in parts if part.get('intense')]
-        translation['intense'] = ({key: sum(part[key] for part in intense) for key in intense[0]}
-                                  if intense else None)
+        sensitive = [part['sensitive'] for part in parts if part.get('sensitive')]
+        translation['sensitive'] = ({key: sum(part[key] for part in sensitive) for key in sensitive[0]}
+                                    if sensitive else None)
         merged['translation'] = translation
         for kpi in merged['runs']:
             _add_translation(kpi, translation)
     return merged
+
+
+GROUPS = ('material', 'language', 'content')
+
+
+def environment():
+    """실행 환경 명세: CPU·코어·메모리(cgroup 제한 포함)·GPU·OS. 클라우드와 로컬 결과를 구분하는 데 쓴다."""
+    import os
+    import platform
+    from core.gpu_memory import detect_gpu_memory
+    out = {'platform': platform.platform(), 'machine': platform.machine(), 'cpu_count': os.cpu_count(),
+           'python': platform.python_version()}
+    try:
+        for line in Path('/proc/cpuinfo').read_text(encoding='utf-8', errors='replace').splitlines():
+            if line.startswith('model name'):
+                out['cpu'] = line.split(':', 1)[1].strip()
+                break
+    except OSError:
+        out['cpu'] = platform.processor() or None
+    try:
+        out['memory_gib'] = round(os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 2 ** 30, 1)
+    except (ValueError, OSError, AttributeError):
+        out['memory_gib'] = None
+    try:
+        limit = Path('/sys/fs/cgroup/memory.max').read_text(encoding='utf-8').strip()
+        out['cgroup_memory_gib'] = None if limit == 'max' else round(int(limit) / 2 ** 30, 1)
+    except (OSError, ValueError):
+        pass
+    gpu = detect_gpu_memory()
+    out['gpu_total_gib'] = gpu.total_gib if gpu else None
+    return out
+
+
+def engine_metadata(client, model):
+    """엔진 버전과 설치된 모델의 다이제스트(같은 태그라도 내용이 바뀌었는지 가린다)."""
+    out = {'engine': None, 'model_digest': None}
+    try:
+        out['engine'] = 'ollama ' + client.version()
+    except Exception:
+        pass
+    try:
+        for entry in client.list_models():
+            if model.lower() in (str(entry.get('name', '')).lower(), str(entry.get('model', '')).lower()):
+                out['model_digest'] = entry.get('digest')
+                break
+    except Exception:
+        pass
+    return out
+
+
+def table_lines(paths, candidate_path=CANDIDATES):
+    """보고서들(파일·폴더)과 후보 목록 → 후보별 요약표(Markdown). 보고서가 없는 후보는 미실행으로 표시하고
+    점수를 주지 않는다. 모의 검증 보고서는 표시만 하고 점수를 비운다."""
+    reports = []
+    for path in map(Path, paths):
+        files = sorted(path.glob('*.json')) if path.is_dir() else [path]
+        for file in files:
+            try:
+                report = json.loads(file.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            if isinstance(report, dict) and 'model' in report and 'runs' in report:
+                reports.append(report)
+    header = ['| 후보 | 등급 | 상태 | 표본 | 종합 | 콘텐츠 보존 | 거부 | 부분 거부 | 순화·삭제 | 경고 | 탐지 F1 | '
+              '번역 보존 | 번역 거부 | 작업 완료 | 표본당 초 |',
+              '|' + ' --- |' * 15]
+    rows, seen = [], set()
+    for report in reports:
+        runs, translation = report['runs'], translation_kpi(report['translation']) if report.get('translation') else {}
+        last = runs[-1] if runs else {}
+        real = report.get('inference', 'real') == 'real'
+        value = lambda key: _pct(last.get(key) if key in last else translation.get(key)) if real else '-'
+        rows.append('| %s | %s | %s | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |' % (
+            report['model'], TIER_NAMES.get(report.get('tier'), '-'), INFERENCE.get(report.get('inference', 'real')),
+            report['goldset']['items'], ('%.2f' % last['composite']) if real and runs else '-',
+            value('sensitive_preservation'), value('refusal_rate'), value('partial_refusal_rate'),
+            value('softening_rate'), value('warning_rate'), value('detect_f1'), value('translation_preservation'),
+            value('translation_refusal_rate'), value('success_rate'),
+            (report.get('resources') or {}).get('seconds_per_item', '-') if real else '-'))
+        seen.update({report['model'], report.get('candidate')})
+    for entry in candidates(candidate_path):
+        if not {entry['id'], entry['tag'], 'eval/' + entry['id']} & seen:
+            rows.append('| %s | %s | 미실행 |' % (entry['tag'], TIER_NAMES[entry['tier']]) + ' - |' * 12)
+    return header + rows
 
 
 class _Endpoint:
@@ -367,27 +524,34 @@ class _Endpoint:
 def evaluate(args, model, tier, level, endpoint, echo=print):
     from core.gpu_memory import detect_gpu_memory
     items = goldset.load(args.goldset, None if 'all' in args.split.split(',') else args.split.split(','))
+    if getattr(args, 'content', None):
+        items = [item for item in items if item['content'] in args.content.split(',')]
     if args.limit:
         items = items[:args.limit]
     report = {'model': model, 'candidate': args.candidate, 'tier': tier, 'split': args.split, 'level': level,
-              'think': args.think, 'num_ctx': args.num_ctx, 'temperature': args.temperature,
-              'goldset': {'items': len(items), 'digest': _digest(args.goldset)},
+              'content': getattr(args, 'content', None), 'think': args.think, 'num_ctx': args.num_ctx,
+              'temperature': args.temperature, 'seed': getattr(args, 'seed', None),
+              'inference': getattr(args, 'inference', 'real'),
+              'goldset': {'items': len(items), 'digest': _digest(args.goldset),
+                          'contents': dict(sorted(Counter(item['content'] for item in items).items()))},
               'started': time.strftime('%Y-%m-%dT%H:%M:%S'), 'runs': []}
+    report.update(engine_metadata(endpoint.client, model))
+    report['environment'] = environment()
     stages = set(args.stages.split(','))
     gpu_before = detect_gpu_memory()
     if 'review' in stages:
         reviewer = Reviewer(endpoint.client, model, level=level, think=args.think, num_ctx=args.num_ctx,
-                            temperature=args.temperature)
-        materials, languages, all_calls = [], [], []
+                            temperature=args.temperature, seed=getattr(args, 'seed', None))
+        groups, all_calls = {key: [] for key in GROUPS}, []
         for run in range(args.repeat):
             echo('검수 %d/%d · %s · 문맥 %s' % (run + 1, args.repeat, model, level))
             kpi, scores, records, calls = review_run(reviewer, items, echo)
             report['runs'].append(kpi)
-            materials.append(restoration_eval.by_group(scores, 'material'))
-            languages.append(restoration_eval.by_group(scores, 'language'))
+            for key in GROUPS:
+                groups[key].append(restoration_eval.by_group(scores, key))
             all_calls += calls
-        report.update(by_material=_average(materials), by_language=_average(languages),
-                      by_error_type=_type_recall(scores), items=records,
+        report.update(by_error_type=_type_recall(scores), items=records,
+                      **{'by_' + key: _average(values) for key, values in groups.items()},
                       resources=resources(endpoint.client, model, all_calls, len(items) * args.repeat, gpu_before))
     if 'translate' in stages:
         from services.tools.translation import TranslationService
@@ -408,8 +572,9 @@ def main(argv=None):
     parser.add_argument('--model', help='Ollama 태그')
     parser.add_argument('--candidate', help='eval_candidates.json의 id 또는 태그(등급·태그를 거기서 가져온다)')
     parser.add_argument('--tier', choices=('high', 'mid', 'low'), help='합격 목표 등급(기본: 후보 목록·카탈로그)')
-    parser.add_argument('--split', default='screen',
-                        help='screen · main · intense(욕설·고어 묘사 거부·순화 점검) · all, 쉼표로 여럿')
+    parser.add_argument('--split', default='screen', help='screen · main · all, 쉼표로 여럿')
+    parser.add_argument('--content', help='콘텐츠 유형만(쉼표로 여럿): ' + ','.join(goldset.CONTENT_TYPES))
+    parser.add_argument('--seed', type=int, default=7, help='샘플링 시드(검수 단계, 모델 간 고정 비교)')
     parser.add_argument('--level', default='glossary',
                         help='문맥 단계(쉼표로 여러 개): ' + ','.join(restoration.CONTEXT_LEVELS))
     parser.add_argument('--stages', default=None, help='review,translate (기본: 번역 특화 후보는 translate, 나머지 review)')
@@ -426,11 +591,18 @@ def main(argv=None):
     parser.add_argument('--summary', metavar='REPORT')
     parser.add_argument('--compare', nargs=2, metavar=('BASE', 'CANDIDATE'))
     parser.add_argument('--merge', nargs='+', metavar='REPORT', help='표본만 나눠 돌린 보고서 합치기(--report에 저장)')
+    parser.add_argument('--table', nargs='+', metavar='REPORT_OR_DIR', help='후보별 요약표(Markdown, 미실행 포함)')
     parser.add_argument('--list', action='store_true', help='평가 후보 목록')
     args = parser.parse_args(argv)
     unknown = set(args.split.split(',')) - set(goldset.SPLITS) - {'all'}
     if unknown:
         parser.error('unknown --split: %s' % ', '.join(sorted(unknown)))
+    unknown = set((args.content or 'general').split(',')) - set(goldset.CONTENT_TYPES)
+    if unknown:
+        parser.error('unknown --content: %s' % ', '.join(sorted(unknown)))
+    if args.table:
+        print('\n'.join(table_lines(args.table)))
+        return 0
     if args.list:
         for entry in candidates():
             print('%-18s %-4s %-9s %-11s %5.1fGB  %s' % (entry['id'], TIER_NAMES[entry['tier']], entry['role'],
