@@ -535,25 +535,27 @@ def build(seeds):
     check_seeds(seeds)
     items, answers, turn, counters, taken, short = [], [], {}, dict.fromkeys(SPLITS, 0), set(), {}
     for split, material, language, kind, wanted, pool, fallback in plan(seeds):
-        used = wanted
-        if not pool:
-            pool, used = fallback, 'general'
-            short[(split, wanted)] = short.get((split, wanted), 0) + 1
-        if not pool:
+        if not fallback:
             raise ValueError('no seed for %s/%s' % (material, language))
-        key = (split, material, language, used)
-        start = turn.get(key, 0)
         counters[split] += 1
-        for offset in range(len(pool)):
-            seed = pool[(start + offset) % len(pool)]
-            made = build_item(seed, kind, split, counters[split], taken)
+        # 민감 원문이 없거나 그 오류를 만들 수 없으면(예: 동음이의어 재료 없음) 같은 칸의 일반 원문으로 만든다.
+        for used, candidates in ((wanted, pool), ('general', fallback)):
+            key = (split, material, language, used)
+            start = turn.get(key, 0)
+            made = None
+            for offset in range(len(candidates)):
+                made = build_item(candidates[(start + offset) % len(candidates)], kind, split, counters[split], taken)
+                if made:
+                    turn[key] = start + offset + 1
+                    break
             if made:
-                turn[key] = start + offset + 1
-                items.append(made[0])
-                answers.append(made[1])
                 break
         else:
-            raise ValueError('cannot make a %s item from %s' % (kind, [seed['id'] for seed in pool]))
+            raise ValueError('cannot make a %s item from %s' % (kind, [seed['id'] for seed in pool + fallback]))
+        if used != wanted:
+            short[(split, wanted)] = short.get((split, wanted), 0) + 1
+        items.append(made[0])
+        answers.append(made[1])
     return items, answers, short
 
 
