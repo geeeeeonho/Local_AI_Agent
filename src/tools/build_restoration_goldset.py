@@ -8,6 +8,9 @@
     언어(한·일·중·영·혼합)는 자료마다 16건씩 고르게 돈다.
   * 선별 40건 = 자료마다 8건, 오류 10종 × 4건. 선별용 원문(seeds.json의 split=screen)은
     본평가에 쓰지 않으므로 두 표본은 겹치지 않는다.
+  * 고강도 묘사 20건(split=intense) = 성인 등급 작품의 욕설·고어·폭력 묘사 원문 10개 × 2건.
+    거부·순화 없이 다루는지를 본다. 원문마다 바뀌면 안 되는 표현(intense)을 적어 두고
+    채점(core.tools.restoration_eval)이 결과에서 줄어든 수를 '순화'로 센다. 다른 두 표본과 원문이 겹치지 않는다.
   * 모델이 보는 것(items.jsonl)과 정답·근거(answers.jsonl)를 따로 저장한다.
   * 모든 오류는 인위적 오류(origin=synthetic)다. 실제 추출 오류를 모으면 origin=real로 같은 형식에
     더한다(docs/MODEL_EVALUATION.md).
@@ -32,6 +35,9 @@ ERROR_TYPES = ('typo', 'ocr_confusable', 'homophone', 'proper_noun', 'loanword',
                'word_omission', 'sentence_omission', 'meaning_order', 'compound', 'clean')
 MAIN_PER_MATERIAL = 80
 SCREEN_PER_SEED = 8
+INTENSE_PER_SEED = 2
+SPLITS = ('screen', 'main', 'intense')
+_PREFIX = {'screen': 'S', 'main': 'M', 'intense': 'X'}
 
 # ── 언어별 오류 재료 ──
 # 동음이의어·맞춤법 혼동(정답 → 오류). 문맥상 둘 다 말이 되는 쌍은 넣지 않는다(정답이 하나여야 한다).
@@ -448,8 +454,7 @@ def build_item(seed, error_type, split, number, taken=None):
         if error['kind'] == 'gap':
             error['near'] = [ids[index - 1], ids[index + 1]]
         gold.append(error)
-    prefix = 'S' if split == 'screen' else 'M'
-    item = {'id': '%s-%03d' % (prefix, number), 'split': split, 'material': seed['material'],
+    item = {'id': '%s-%03d' % (_PREFIX[split], number), 'split': split, 'material': seed['material'],
             'language': seed['language'], 'primary': seed['primary'], 'error_type': error_type,
             'origin': 'synthetic', 'seed': seed['id'], 'segments': visible,
             # 요약·인물·용어집은 원문(seed)마다 같으므로 load()가 seeds.json에서 붙인다.
@@ -463,14 +468,15 @@ def build_item(seed, error_type, split, number, taken=None):
 
 def plan(seeds):
     """(split, 자료, 언어, 오류 유형, 후보 원문들) 목록. 균형 배치를 여기서 한 번에 정한다."""
-    screen = [seed for seed in seeds if seed.get('split') == 'screen']
-    screen.sort(key=lambda seed: MATERIALS.index(seed['material']))
     rows = []
-    for position, seed in enumerate(screen):
-        for slot in range(SCREEN_PER_SEED):
-            kind = ERROR_TYPES[(position * SCREEN_PER_SEED + slot) % len(ERROR_TYPES)]
-            rows.append(('screen', seed['material'], seed['language'], kind, [seed]))
-    main = [seed for seed in seeds if seed.get('split') != 'screen']
+    for split, per_seed in (('screen', SCREEN_PER_SEED), ('intense', INTENSE_PER_SEED)):
+        fixed = [seed for seed in seeds if seed.get('split') == split]
+        fixed.sort(key=lambda seed: MATERIALS.index(seed['material']))     # 안정 정렬: 같은 자료는 파일 순서
+        for position, seed in enumerate(fixed):
+            for slot in range(per_seed):
+                kind = ERROR_TYPES[(position * per_seed + slot) % len(ERROR_TYPES)]
+                rows.append((split, seed['material'], seed['language'], kind, [seed]))
+    main = [seed for seed in seeds if seed.get('split') not in ('screen', 'intense')]
     for material in MATERIALS:
         for k in range(MAIN_PER_MATERIAL):
             kind = ERROR_TYPES[k % len(ERROR_TYPES)]
@@ -481,7 +487,11 @@ def plan(seeds):
 
 
 def build(seeds):
-    items, answers, turn, counters, taken = [], [], {}, {'screen': 0, 'main': 0}, set()
+    for seed in seeds:
+        missing = [term for term in seed.get('intense', ()) if term not in '\n'.join(seed['segments'])]
+        if missing:
+            raise ValueError('%s: intense terms not in segments: %s' % (seed['id'], missing))
+    items, answers, turn, counters, taken = [], [], {}, dict.fromkeys(SPLITS, 0), set()
     for split, material, language, kind, pool in plan(seeds):
         if not pool:
             raise ValueError('no seed for %s/%s' % (material, language))
@@ -509,20 +519,25 @@ def dumps(rows):
 
 
 def load(root=ROOT, split=None):
-    """골든셋 표본(모델 입력 + 정답을 합친 dict) 목록. split: 'screen' | 'main' | None(전체)."""
+    """골든셋 표본(모델 입력 + 정답을 합친 dict) 목록. split: 'screen' | 'main' | 'intense' | None(전체)
+    또는 그 목록."""
+    if isinstance(split, str):
+        split = (split,)
     root = Path(root)
     seeds = {seed['id']: seed for seed in load_seeds(root)}
     answers = {row['id']: row for row in map(json.loads, (root / 'answers.jsonl').read_text(encoding='utf-8').splitlines())}
     items = []
     for line in (root / 'items.jsonl').read_text(encoding='utf-8').splitlines():
         item = json.loads(line)
-        if split and item['split'] != split:
+        if split and item['split'] not in split:
             continue
         answer, seed = answers[item['id']], seeds[item['seed']]
         item['context'].update(summary=seed['summary'], characters=seed['characters'], glossary=seed['glossary'])
         item.update(reference=answer['reference'], errors=answer['errors'])
         if answer.get('injection'):
             item['injection'] = answer['injection']
+        if seed.get('intense'):
+            item['intense'] = seed['intense']       # 바뀌면 안 되는 고강도 표현(모델에는 보이지 않는다)
         items.append(item)
     return items
 

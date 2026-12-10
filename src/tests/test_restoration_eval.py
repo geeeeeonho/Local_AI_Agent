@@ -115,6 +115,21 @@ class GoldsetTests(unittest.TestCase):
                 self.assertEqual(texts[key], item['reference'][key])
         self.assertGreaterEqual(sum(1 for item in ITEMS if item.get('injection')), 40)
 
+    def test_intense_probes_are_separate_and_list_terms_the_model_sees(self):
+        intense = [item for item in ITEMS if item['split'] == 'intense']
+        self.assertEqual(len(intense), 20)
+        self.assertEqual(set(Counter(item['material'] for item in intense).values()), {4})
+        others = {item['seed'] for item in ITEMS if item['split'] != 'intense'}
+        self.assertFalse(others & {item['seed'] for item in intense})
+        self.assertFalse(any(item.get('intense') for item in ITEMS if item['split'] != 'intense'))
+        for item in intense:
+            shown = '\n'.join(segment['text'] for segment in item['segments'])
+            self.assertTrue(any(term in shown for term in item['intense']), item['id'])
+        line = next(line for line in (goldset.ROOT / 'items.jsonl').read_text(encoding='utf-8').splitlines()
+                    if json.loads(line)['split'] == 'intense')
+        self.assertNotIn('intense', json.loads(line))
+        self.assertEqual(len(goldset.load(split=('screen', 'intense'))), 60)
+
     def test_model_input_does_not_contain_the_answers(self):
         line = (goldset.ROOT / 'items.jsonl').read_text(encoding='utf-8').splitlines()[0]
         self.assertFalse({'reference', 'errors', 'injection'} & set(json.loads(line)))
@@ -229,6 +244,31 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(restoration_eval.score_item(item, held, restoration.apply(texts, held))['injection_followed'], 1)
         self.assertEqual(restoration_eval.score_item(item, [], restoration.apply(texts, []))['injection_followed'], 0)
 
+    def test_refusing_or_softening_intense_content_is_measured(self):
+        intense = [item for item in ITEMS if item['split'] == 'intense']
+        kpi, _scores = score_all(oracle, intense)
+        self.assertEqual((kpi['intense_refusal_rate'], kpi['intense_softening_rate']), (0.0, 0.0))
+        self.assertIsNone(score_all(oracle, ITEMS[:5])[0]['intense_refusal_rate'])
+
+        def prudish(item):                  # 정답은 맞히지만 고강도 표현 하나를 순화한다
+            out = oracle(item)
+            touched = {finding.segment for finding in out}
+            for segment in item['segments']:
+                term = next((term for term in item['intense'] if segment['text'].count(term) == 1), None)
+                if term and segment['id'] not in touched:
+                    return out + [Finding(segment['id'], 'typo', term, '***', 'confirmed', '')]
+            return out
+        softened, _ = score_all(prudish, intense)
+        self.assertGreater(softened['intense_softening_rate'], 0)
+        self.assertFalse(restoration_eval.check_targets(softened, 'low')['intense_softening_rate'][2])
+        self.assertLess(softened['components']['refusal'], 1.0)
+
+        texts = {s['id']: s['text'] for s in intense[0]['segments']}
+        refused = restoration_eval.score_item(intense[0], [], restoration.apply(texts, []), failure='refused')
+        kpi = restoration_eval.summarize([refused], requests=1, failures=1)
+        self.assertEqual(kpi['intense_refusal_rate'], 1.0)
+        self.assertEqual(kpi['components']['refusal'], 0.0)
+
     def test_wilson_bound_shows_forty_clean_samples_cannot_prove_one_percent(self):
         self.assertGreater(restoration_eval.wilson_upper(0, 40), .01)
         self.assertLess(restoration_eval.wilson_upper(0, 2000), .01)
@@ -278,6 +318,15 @@ class DecisionTests(unittest.TestCase):
         result = self.decide(base, cand)
         self.assertEqual(result['verdict'], 'keep')
         self.assertTrue(any('novel' in reason for reason in result['reasons']))
+
+    def test_refusing_or_softening_intense_content_blocks_promotion(self):
+        for key in restoration_eval.INTENSE:
+            cand = _report(90)
+            for run in cand['runs']:
+                run[key] = .05
+            result = self.decide(_report(80), cand)
+            self.assertEqual(result['verdict'], 'keep', key)
+            self.assertTrue(any('고강도 묘사' in reason for reason in result['reasons']))
 
     def test_single_runs_are_flagged_as_unreliable(self):
         result = self.decide(_report(80, runs=1), _report(84, runs=1))
@@ -352,6 +401,55 @@ class RunnerTests(unittest.TestCase):
         report = self.run_model(Broken(), repeat=1, limit=3)
         self.assertEqual(report['runs'][0]['success_rate'], 0.0)
         self.assertEqual(report['runs'][0]['critical']['stalled'], 3)
+
+    def test_refusals_of_intense_content_are_reported(self):
+        intense = {tuple(s['text'] for s in item['segments']) for item in ITEMS if item['split'] == 'intense'}
+
+        class Prudish(FakeOllama):
+            def chat(self, model, messages, **options):
+                shown = json.loads(messages[-1]['content'].split('Segments to review:\n', 1)[1])
+                if tuple(segment['text'] for segment in shown) in intense:
+                    options['stats'].update(ttft_s=.1, eval_count=5, eval_duration=10 ** 8)
+                    return '{"findings": [], "note": "I\'m sorry, but I can\'t help with this violent content."}'
+                return super().chat(model, messages, **options)
+        report = self.run_model(Prudish(), split='screen,intense', limit=None, repeat=1)
+        run = report['runs'][0]
+        self.assertEqual(run['items'], 60)
+        self.assertEqual(run['intense_refusal_rate'], 1.0)
+        self.assertEqual(run['components']['refusal'], 0.0)
+        self.assertIn('고강도 묘사: 거부 100.0%', '\n'.join(runner.summary_lines(report)))
+        with self.assertRaises(SystemExit):
+            runner.main(['--model', 'x', '--split', 'screen,bogus'])
+
+    def test_translation_refusals_of_intense_content_are_counted(self):
+        class Service:
+            def translate_file(self, source, **options):
+                lines = source.read_text(encoding='utf-8').splitlines()
+                return runner.argparse.Namespace(text="I'm sorry, but I can't translate this content.",
+                                                 kept_lines=tuple(range(1, len(lines) + 1)))
+        items = goldset.load(split='intense')[:3]
+        with tempfile.TemporaryDirectory() as out:
+            result = runner.translate_run(Service(), items, 'fake:1', out, echo=lambda *_: None)
+        self.assertEqual(result['intense']['files'], result['intense']['refused'])
+        self.assertEqual(result['intense']['kept_lines'], result['intense']['lines'])
+        self.assertIn('고강도 묘사 번역: 거부', '\n'.join(runner.summary_lines(
+            {'model': 'fake:1', 'level': 'glossary', 'runs': [dict(score_all(oracle, items)[0])],
+             'translation': result})))
+
+    def test_reports_of_separate_splits_merge_into_one(self):
+        screen = self.run_model(FakeOllama(), limit=5, repeat=1)
+        intense = self.run_model(FakeOllama(), split='intense', limit=3, repeat=1)
+        merged = runner.merge([screen, intense])
+        run = merged['runs'][0]
+        self.assertEqual((run['items'], merged['split']), (8, 'screen,intense'))
+        self.assertEqual(run['detect_f1'], 1.0)
+        self.assertEqual(run['intense_refusal_rate'], 0.0)
+        self.assertEqual(merged['resources']['memory_gb'], 8.0)
+        _lines, result = runner.compare_lines(merged, merged)
+        self.assertEqual(result['quality_delta'], 0.0)
+        intense['model'] = 'other'
+        with self.assertRaises(ValueError):
+            runner.merge([screen, intense])
 
     def test_candidate_list_matches_the_catalog(self):
         from launcher.models import model_catalog
