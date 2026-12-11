@@ -195,3 +195,9 @@ def test_a_speaker_name_wrapped_in_control_codes_is_a_speaker_label():
     assert speaker_prefix('Alice: hi').group(1) == 'Alice'
     assert speaker_prefix('\\N[1]: hi') is None                       # 이름 글자가 없는 코드만은 화자가 아니다
     assert speaker_prefix('\\C[2]「첫날밤」\\C[0]이 해금되었다.') is None
+    # 식별자 꼬리표 뒤의 화자(게임 채팅 기록): 꼬리표는 번역 밖에 두고 이름만 화자로
+    match = speaker_prefix('[CHAT_045.toxic] 준호: 진짜 꺼져라.')
+    assert match.group(1) == '준호' and match.end() == len('[CHAT_045.toxic] 준호: ')
+    assert speaker_prefix('[Party] Alice: hi') is None                 # 낱말 꼬리표는 예전처럼 함께 번역
+    assert speaker_prefix('[00:01:23] Alice: hi') is None              # 시간표시는 꼬리표가 아니다
+    assert speaker_prefix('[NPC_301.dealer] 골목 끝에서 웃었다.') is None

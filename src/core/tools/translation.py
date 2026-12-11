@@ -25,7 +25,10 @@ LINE = re.compile(r'[^\r\n]*(?:\r\n|\n|\r|$)')
 # 화자 이름: 숫자로 시작하지 않고, 반각 ': ' 또는 전각 '：' 뒤에 대사가 온다.
 # 게임 대사처럼 이름이 제어 코드로 감싸여 있어도('\C[3]하린\C[0]: …') 이름만 화자로 잡는다.
 _NAME_CODES = r'(?:\\[A-Za-z]{1,8}(?:\[[^\]\r\n]*\])?)*'
-SPEAKER = re.compile(r'^\s*(?:[-*]\s*)?' + _NAME_CODES + r'([^\W\d_][\w .\'-]{0,30}?)' + _NAME_CODES +
+# 대사 앞 식별자 꼬리표('[CHAT_045.toxic] 준호: …')도 이름 앞에 둘 수 있다. 숫자·_·.가 든 꼬리표만:
+# '[Party] Alice:'의 '[Party]'처럼 낱말 꼬리표는 예전처럼 대사와 함께 번역한다.
+_ID_TAG = r'(?:\[(?=[^\]\r\n]*[\d_.])[A-Za-z0-9_.-]{1,40}\]\s*)?'
+SPEAKER = re.compile(r'^\s*(?:[-*]\s*)?' + _ID_TAG + _NAME_CODES + r'([^\W\d_][\w .\'-]{0,30}?)' + _NAME_CODES +
                      r'\s*(?::[ \t]+|：\s*)', re.UNICODE)
 # 'Note:' 'Step 1:' 같은 문서 라벨은 화자가 아니다.
 NOT_SPEAKER = re.compile(
