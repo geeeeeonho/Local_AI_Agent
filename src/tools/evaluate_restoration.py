@@ -511,11 +511,14 @@ def warm_up(client, model, num_ctx, attempts=3, echo=print):
     """측정 전에 모델을 한 번 올려 둔다. 콜드 디스크에서 처음 적재하다 시간이 넘으면 첫 표본이
     모델 탓이 아닌 '기술 오류'로 남고 적재 시간이 첫 응답 시간에 섞이므로, 몇 번 다시 시도한다.
     검수·번역과 같은 num_ctx로 올려야 본 요청에서 다시 적재하지 않는다."""
+    from integrations.ollama.client import OutputLimitError
     last = None
     for attempt in range(1, attempts + 1):
         try:
             client.chat(model, [{'role': 'user', 'content': 'ok'}], num_ctx=num_ctx, num_predict=1,
                         keep_alive='30m')
+            return True
+        except OutputLimitError:        # 한 글자 상한에 걸렸다 = 적재되어 답하기 시작했다
             return True
         except Exception as exc:  # 적재 실패는 다음 시도에서 이미 읽힌 파일로 대개 성공한다
             last = exc

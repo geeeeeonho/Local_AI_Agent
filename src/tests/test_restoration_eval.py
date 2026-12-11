@@ -620,3 +620,9 @@ def test_warm_up_retries_a_cold_model_load_before_measuring():
     assert warm_up(client, 'm', 8192, echo=lambda *_: None) is True
     assert len(client.calls) == 2 and client.calls[-1]['num_ctx'] == 8192
     assert warm_up(Client(fail=9), 'm', 8192, attempts=2, echo=lambda *_: None) is False
+
+    class Limited(Client):
+        def chat(self, model, messages, **kwargs):
+            from integrations.ollama.client import OutputLimitError
+            raise OutputLimitError('Model output hit the length limit')
+    assert warm_up(Limited(0), 'm', 8192, echo=lambda *_: None) is True      # 한 글자 상한 = 적재 성공
