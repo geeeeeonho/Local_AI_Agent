@@ -507,6 +507,23 @@ def table_lines(paths, candidate_path=CANDIDATES):
     return header + rows
 
 
+def warm_up(client, model, num_ctx, attempts=3, echo=print):
+    """측정 전에 모델을 한 번 올려 둔다. 콜드 디스크에서 처음 적재하다 시간이 넘으면 첫 표본이
+    모델 탓이 아닌 '기술 오류'로 남고 적재 시간이 첫 응답 시간에 섞이므로, 몇 번 다시 시도한다.
+    검수·번역과 같은 num_ctx로 올려야 본 요청에서 다시 적재하지 않는다."""
+    last = None
+    for attempt in range(1, attempts + 1):
+        try:
+            client.chat(model, [{'role': 'user', 'content': 'ok'}], num_ctx=num_ctx, num_predict=1,
+                        keep_alive='30m')
+            return True
+        except Exception as exc:  # 적재 실패는 다음 시도에서 이미 읽힌 파일로 대개 성공한다
+            last = exc
+            echo('모델 적재 %d/%d 실패: %s' % (attempt, attempts, exc))
+    echo('모델 적재 실패, 그대로 진행: %s' % last)
+    return False
+
+
 class _Endpoint:
     """이미 실행 중인 Ollama를 그대로 쓴다(앱의 런타임 관리 없이)."""
 
@@ -637,6 +654,7 @@ def main(argv=None):
     if unknown:
         parser.error('unknown --level: ' + ', '.join(unknown))
     endpoint = _Endpoint(args.endpoint)
+    warm_up(endpoint.client, model, args.num_ctx)
     sweep = []
     for level in levels:
         report = evaluate(args, model, tier, level, endpoint)

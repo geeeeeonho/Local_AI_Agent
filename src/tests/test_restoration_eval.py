@@ -600,3 +600,23 @@ class ChatStatsTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_warm_up_retries_a_cold_model_load_before_measuring():
+    """콜드 디스크에서 첫 적재가 시간 초과되면 첫 표본이 모델 탓이 아닌 기술 오류로 남는다."""
+    from tools.evaluate_restoration import warm_up
+
+    class Client:
+        def __init__(self, fail):
+            self.fail, self.calls = fail, []
+
+        def chat(self, model, messages, **kwargs):
+            self.calls.append(kwargs)
+            if len(self.calls) <= self.fail:
+                raise RuntimeError('timed out waiting for llama-server to start')
+            return 'ok'
+
+    client = Client(fail=1)
+    assert warm_up(client, 'm', 8192, echo=lambda *_: None) is True
+    assert len(client.calls) == 2 and client.calls[-1]['num_ctx'] == 8192
+    assert warm_up(Client(fail=9), 'm', 8192, attempts=2, echo=lambda *_: None) is False
