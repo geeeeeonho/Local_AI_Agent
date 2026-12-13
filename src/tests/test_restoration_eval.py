@@ -4,6 +4,7 @@
 아무것도 안 하는 모델은 탐지 0, 멀쩡한 글을 고치는 모델은 과잉 교정으로 걸러지는지 본다.
 실제 모델은 부르지 않는다(가짜 Ollama).
 """
+import contextlib
 import io
 import json
 from contextlib import redirect_stdout
@@ -541,6 +542,17 @@ class RunnerTests(unittest.TestCase):
         sensitive['model'] = 'other'
         with self.assertRaises(ValueError):
             runner.merge([general, sensitive])
+    def test_shards_split_the_sample_without_overlap_and_merge_back(self):
+        parts = [self.run_model(FakeOllama(), limit=None, repeat=1, shard=(k, 3)) for k in (1, 2, 3)]
+        self.assertEqual([part['goldset']['items'] for part in parts], [14, 13, 13])
+        self.assertEqual([part['shard'] for part in parts], ['1/3', '2/3', '3/3'])
+        merged = runner.merge(parts)
+        self.assertEqual(merged['runs'][0]['items'], 40)
+        whole = self.run_model(FakeOllama(), limit=None, repeat=1)
+        self.assertEqual(merged['runs'][0]['detect_f1'], whole['runs'][0]['detect_f1'])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            runner.main(['--model', 'x', '--shard', '4/3'])
+
     def test_candidate_list_matches_the_catalog(self):
         from launcher.models import model_catalog
         entries = runner.candidates()

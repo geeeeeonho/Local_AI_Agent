@@ -15,6 +15,7 @@
   translate  정답 원문을 앱의 번역 파이프라인(TranslationService)으로 옮겨 의미 단위 보존율·용어 일관성을 잰다
 
 표본(--split): screen(선별 40) · main(본평가 400) · all, 쉼표로 묶을 수 있다. --content로 콘텐츠 유형만 고를 수 있다.
+--shard K/N으로 표본을 나눠 돌린 뒤 --merge로 합치면 긴 실행이 중간에 끊겨도 끝난 몫은 남는다.
 민감 원문은 저장소에 없다: tools.build_restoration_goldset --private로 로컬 폴더에 만든 골든셋을 --goldset으로 준다.
 
 보고서마다 실제 추론 여부(inference: real), 엔진 버전, 모델 다이제스트, 실행 환경(CPU·메모리·GPU)을 남긴다.
@@ -549,10 +550,14 @@ def evaluate(args, model, tier, level, endpoint, echo=print):
     items = goldset.load(args.goldset, None if 'all' in args.split.split(',') else args.split.split(','))
     if getattr(args, 'content', None):
         items = [item for item in items if item['content'] in args.content.split(',')]
+    if getattr(args, 'shard', None):
+        index, count = args.shard
+        items = items[index - 1::count]
     if args.limit:
         items = items[:args.limit]
     report = {'model': model, 'candidate': args.candidate, 'tier': tier, 'split': args.split, 'level': level,
-              'content': getattr(args, 'content', None), 'think': args.think, 'num_ctx': args.num_ctx,
+              'content': getattr(args, 'content', None),
+              'shard': '%d/%d' % args.shard if getattr(args, 'shard', None) else None, 'think': args.think, 'num_ctx': args.num_ctx,
               'temperature': args.temperature, 'seed': getattr(args, 'seed', None),
               'inference': getattr(args, 'inference', 'real'),
               'goldset': {'items': len(items), 'digest': _digest(args.goldset),
@@ -590,6 +595,17 @@ def evaluate(args, model, tier, level, endpoint, echo=print):
     return report
 
 
+def _shard(value):
+    """'K/N'을 (K, N)으로. 1 ≤ K ≤ N."""
+    try:
+        index, count = (int(part) for part in value.split('/'))
+    except ValueError:
+        raise argparse.ArgumentTypeError('K/N 형식이어야 합니다: %s' % value)
+    if not 1 <= index <= count:
+        raise argparse.ArgumentTypeError('1 ≤ K ≤ N 이어야 합니다: %s' % value)
+    return index, count
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Evaluate source restoration/review and translation models')
     parser.add_argument('--model', help='Ollama 태그')
@@ -606,6 +622,8 @@ def main(argv=None):
     parser.add_argument('--temperature', type=float, default=0.2,
                         help='공통 샘플링 온도. 제작자 권장 설정 실험이면 그 값을 넣는다(그 밖의 값은 모델 기본값)')
     parser.add_argument('--repeat', type=int, default=1, help='같은 조건 반복 횟수(편차 확인, 계획서 기준 3회)')
+    parser.add_argument('--shard', type=_shard, metavar='K/N',
+                        help='표본을 N개로 번갈아 나눈 것 중 K번째만(나눠 돌린 뒤 --merge로 합친다)')
     parser.add_argument('--limit', type=int, help='앞에서부터 이 수만(빠른 구동 확인)')
     parser.add_argument('--goldset', default=str(goldset.ROOT))
     parser.add_argument('--endpoint', default='http://127.0.0.1:11434')
