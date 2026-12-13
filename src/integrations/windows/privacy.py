@@ -38,7 +38,7 @@ import stat
 from pathlib import Path
 from typing import Optional
 
-from core import accounts, sddl
+from core import accounts
 from . import acl
 
 #: Language-neutral SIDs for the three that keep access.

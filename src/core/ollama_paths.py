@@ -195,24 +195,3 @@ def setup_command(installer: Path, target: Path) -> list:
     ``OLLAMA_MODELS=C:\\LocalAI\\models`` into the managed broker.
     """
     return [str(installer), '/DIR=' + str(target), '/VERYSILENT', '/NORESTART']
-
-
-def find_executable(environ=None, extra=(), fallback=()) -> Path | None:
-    """An Ollama already on this machine, or None.
-
-    Diagnostic/helper search with the LocalAI-managed directory first.
-    Production installation and service startup still pin their executable
-    directly to ``PROJECT_INSTALL_DIR`` and never substitute an external copy.
-    """
-    import shutil
-    environ = os.environ if environ is None else environ
-    for folder in tuple(extra) + install_candidates(environ) + tuple(fallback):
-        for name in executable_names():
-            candidate = Path(folder) / name
-            try:
-                if candidate.is_file():
-                    return candidate
-            except OSError:
-                continue
-    found = shutil.which('ollama', path=environ.get('PATH'))
-    return Path(found) if found else None

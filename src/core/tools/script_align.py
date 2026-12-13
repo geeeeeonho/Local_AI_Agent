@@ -219,7 +219,7 @@ def align(text, words, *, spaced=True, speech=()):
         raise ValueError('The script does not match the speech in this file')
 
     # 낱말마다: 맞은 글자의 시각(없으면 None), 비교 글자 수
-    items, coverage, offset_of = [], [], {}
+    items, coverage = [], []
     for line_index, line in enumerate(token_keys):
         offset, matched = 0, 0
         for token_index, keys in enumerate(line):

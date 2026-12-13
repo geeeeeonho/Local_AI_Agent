@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Iterable, Optional
 
-from project_paths import (ACCOUNT_ROOT, ENV_DIRNAME, LOGS_DIRNAME,
+from project_paths import (ACCOUNT_ROOT, LOGS_DIRNAME,
                            MODEL_STORAGE_DIR, OLLAMA_INSTALL_DIR,
                            USER_DATA_DIRNAME, model_control_dir,
                            model_registry_path, model_mutation_lock_path)

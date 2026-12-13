@@ -141,7 +141,7 @@ def test_apply_pulls_and_removes_through_the_guarded_setup_service(ui, monkeypat
     w.set_selection('none')
     wanted = sorted(w.choice_vars)[0]
     w.choice_vars[wanted].set(True)
-    monkeypatch.setattr('apps.shared.window.messagebox.askyesno', lambda *a, **k: True)
+    w.apply_selection()          # the plan includes a removal: confirm on screen
     w.apply_selection()
     pump(w, lambda: ('pull', wanted) in backend.calls and ('remove', tag) in backend.calls)
     # Removal runs first so a disk-full store is not asked to hold both copies.
@@ -366,21 +366,20 @@ def test_a_store_that_does_not_exist_yet_is_explained_not_hidden(ui, monkeypatch
 
 
 def test_the_confirmation_repeats_where_it_goes_and_whether_it_fits(ui, monkeypatch):
-    w, svc, _ = ui
+    w, svc, backend = ui
     open_models(w)
     real = svc.models.storage
     monkeypatch.setattr(svc.models, 'storage',
                         lambda: dict(real(), free_bytes=1024 ** 3, total_bytes=2 * 1024 ** 3))
     w.set_selection('recommended')
-    asked = {}
-    def capture(title, message, **kw):
-        asked['message'] = message
-        return False
-    monkeypatch.setattr('apps.shared.window.messagebox.askyesno', capture)
+    calls_before = list(backend.calls)
     w.apply_selection()
-    assert str(svc.model_dir) in asked['message']
-    assert '부족' in asked['message']
-    assert '중간에 실패' in asked['message']
+    asked = w.choice_plan.get()
+    assert str(svc.model_dir) in asked
+    assert '부족' in asked
+    assert '중간에 실패' in asked
+    pump(w, lambda: not w.runner.busy('models.apply'))
+    assert backend.calls == calls_before, 'nothing starts before the second press'
 
 
 def test_the_disk_tab_reports_used_and_free_at_the_store(ui):
@@ -666,7 +665,8 @@ def test_fold_controls_remain_visible_at_minimum_window_size(ui):
     from tkinter import ttk
     tools = w.choice_body.winfo_children()[0]
     buttons = [node for node in tools.winfo_children() if isinstance(node, ttk.Button)]
-    assert {btn.cget('text') for btn in buttons} == {'모두 펼치기', '모두 접기'}
+    # One toggle that names what its next press does.
+    assert buttons and {btn.cget('text') for btn in buttons} <= {'옵션 모두 펼치기', '옵션 모두 접기'}
     assert all(btn.winfo_ismapped() and btn.winfo_width() >= 60 for btn in buttons)
 
 
@@ -737,7 +737,8 @@ def test_model_installation_count_is_separate_from_pending_selection(ui):
     assert '현재 설치 1/' in w.catalog_install_count.get()
     w.set_selection('none')
     assert '현재 설치 1/' in w.catalog_install_count.get()
-    assert '삭제 예정' in w.choice_plan.get()
+    assert '삭제 예정 1개' in w.choice_summary.get()
+    assert '삭제 대상' in w.choice_plan.get()
     assert w.choice_summary_label.cget('style') == 'Model.SummaryRemove.TLabel'
     w.set_selection('recommended')
     assert w.choice_summary_label.cget('style') == 'Section.TLabel'
@@ -763,7 +764,11 @@ def test_compact_name_keeps_quantization_suffix_and_expanded_view_has_full_tag(u
     open_models(w)
     card=w.choice_checkbuttons[tag][0].master
     from tkinter import ttk
-    names=[node.cget('text') for node in card.winfo_children()
+    def descendants(widget):
+        for child in widget.winfo_children():
+            yield child
+            yield from descendants(child)
+    names=[node.cget('text') for node in descendants(card)
            if isinstance(node, ttk.Label)]
     assert visible in names
     desc, button=w.catalog_detail_widgets[tag][0]

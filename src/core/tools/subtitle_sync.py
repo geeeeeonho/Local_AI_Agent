@@ -21,7 +21,6 @@ from itertools import accumulate
 from operator import add, sub
 
 from core.tools import script_align, subtitles
-from core.tools.subtitles import Cue
 
 STEP_MS = 100                  # 겹침을 재는 시간 칸
 SEARCH_MS = 120_000            # 전체 밀림을 찾는 범위(앞뒤)
@@ -246,7 +245,7 @@ def review(cues, rules, words=()):
         merged.append([cue, numbers])
     # 2) 어색한 경계(기대는 말 앞뒤)를 가까운 자연스러운 경계로
     for index in range(len(merged) - 1):
-        (left, left_numbers), (right, right_numbers) = merged[index], merged[index + 1]
+        (left, _), (right, right_numbers) = merged[index], merged[index + 1]
         moved = _better_boundary(left, right, rules, words=words)
         if moved is not None:
             merged[index][0], merged[index + 1][0] = moved

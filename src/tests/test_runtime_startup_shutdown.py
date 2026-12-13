@@ -214,7 +214,7 @@ def test_auto_starting_docker_desktop_registers_a_last_stage_teardown(docker, mo
     assert docker._started_by_us is True
     # Containers are stopped by earlier callbacks; pulling the daemon out from
     # under them would make every one of those fail.
-    assert registered == [{'last': True}]
+    assert registered == [{'stage': 'daemon'}]
 
 
 def test_a_docker_we_did_not_start_is_left_alone(docker, monkeypatch):
@@ -486,7 +486,7 @@ def test_a_service_that_raises_on_stop_is_unverified_not_a_crash(tmp_path):
 def test_every_service_is_asked_to_stop_even_after_one_refuses(tmp_path):
     from test_desktop_services import make
     services, backend = make(tmp_path)
-    services.chat.start('warp')
+    services.chat.start('warp', search=True)
     backend.chat_stop = lambda: False
     services.close()
     assert ('search_stop',) in backend.calls, \
@@ -563,6 +563,7 @@ def test_searxng_registers_the_teardown_every_other_runtime_had(monkeypatch, tmp
     monkeypatch.setattr(searxng_runtime, '_CLEANUP_REGISTERED', False)
     monkeypatch.setattr(searxng_runtime, 'is_running', lambda: True)
     monkeypatch.setattr(searxng_runtime, 'running_mode', lambda: 'block')
+    monkeypatch.setenv('NET_MODE', 'block')
     registered = []
     monkeypatch.setattr(lifelog, 'register_cleanup', lambda fn, **kw: registered.append(fn))
     assert searxng_runtime.start(tmp_path) is True
@@ -642,6 +643,6 @@ def test_every_module_that_starts_a_container_registers_its_teardown():
 def test_the_owned_search_runtime_is_stopped_by_the_services_that_own_it(tmp_path):
     from test_desktop_services import make
     services, backend = make(tmp_path)
-    services.chat.start('warp')
+    services.chat.start('warp', search=True)
     assert services.close() is True
     assert ('search_stop',) in backend.calls

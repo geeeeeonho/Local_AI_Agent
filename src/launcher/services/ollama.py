@@ -36,11 +36,6 @@ def _same_path(left: Path, right: Path) -> bool:
     )
 
 
-def _shared_log() -> bool:
-    """The machine-wide broker log exists on Windows installs only."""
-    return os.name == "nt"
-
-
 class OllamaService:
     """프로젝트가 설치한 Ollama 포터블 서비스 제어."""
 
@@ -286,7 +281,15 @@ class OllamaService:
 
     def describe_store(self, timeout: float = 5) -> str:
         """One line about which store the running server is serving from."""
-        situation, detail = self.inspect_store(timeout=timeout)
+        return self._describe(*self.inspect_store(timeout=timeout))
+
+    def _describe(self, situation, detail) -> str:
+        """Word an inspection the caller already holds.
+
+        Every inspection probes the server and lists the store on disk, so a
+        caller that has just inspected reuses that answer instead of paying for
+        a second probe that can also disagree with the first.
+        """
         if situation == self.READY:
             return "모델 저장소 일치: %s (로컬 모델 %d개)" % (
                 self.model_dir, len(detail.get('served') or ()))
@@ -560,6 +563,12 @@ class OllamaService:
         e.pop("OLLAMA_DEBUG", None)
         # One loaded model at a time keeps large LLMs from competing for VRAM.
         e.setdefault("OLLAMA_MAX_LOADED_MODELS", "1")
+        # Ollama reserves a KV cache for every parallel slot, so a window of N
+        # tokens costs N x slots of VRAM. Requests from this product are
+        # sequential (Chat, Agent and translation each wait for their answer),
+        # so extra slots only take memory the model itself could use. Ollama
+        # still queues concurrent requests from other accounts.
+        e.setdefault("OLLAMA_NUM_PARALLEL", "1")
         # Shorter idle retention gives VRAM back sooner on workstations.
         # Respect an explicit OLLAMA_KEEP_ALIVE in the user's environment.
         e.setdefault("OLLAMA_KEEP_ALIVE", "2m")
@@ -739,7 +748,7 @@ class OllamaService:
         """
         situation, detail = self.inspect_store()
         if situation not in (self.STORE_NOT_READ, self.OTHER_STORE):
-            self._info("지금은 다시 시작할 이유가 없습니다: " + self.describe_store())
+            self._info("지금은 다시 시작할 이유가 없습니다: " + self._describe(situation, detail))
             return situation in (self.READY, self.NOTHING_INSTALLED)
 
         pid = self._listener_pid()
@@ -783,7 +792,7 @@ class OllamaService:
             self._ok("다시 시작 완료 · 공용 모델 저장소가 비어 있습니다.")
             return True
         self._err("다시 시작했지만 공용 모델 저장소를 정상적으로 읽지 못합니다.")
-        self._info(self.describe_store())
+        self._info(self._describe(situation, detail))
         return False
 
     def register_exit_cleanup(self) -> bool:
@@ -797,31 +806,23 @@ class OllamaService:
         return True
 
     # ── 시작 ──
-    def _open_log(self):
-        """공용 Ollama 서버의 원시 출력은 디스크에 저장하지 않습니다.
-
-        여러 사용자 요청의 메타데이터가 섞일 수 있어 개인 폴더로 옮기는
-        것도 격리가 아닙니다. 계정별 실행 진단은 암호화된 lifelog에만 기록합니다.
-        """
-        return None
-
     def _launch(self) -> int:
+        """Start the shared broker with its raw output discarded.
+
+        공용 Ollama 서버의 원시 출력은 디스크에 저장하지 않습니다. 여러 사용자
+        요청의 메타데이터가 섞일 수 있어 개인 폴더로 옮기는 것도 격리가
+        아닙니다. 계정별 실행 진단은 암호화된 lifelog에만 기록합니다.
+        """
         self.model_dir.mkdir(parents=True, exist_ok=True)
-        f = self._open_log()
-        try:
-            output = f if f is not None else subprocess.DEVNULL
-            kwargs = {
-                "stdout": output,
-                "stderr": output,
-                "env": self.env_vars(),
-            }
-            if os.name == "nt":
-                kwargs["creationflags"] = config.WIN_CREATE_NO_WINDOW
-            process = subprocess.Popen([str(self.exe), "serve"], **kwargs)
-            return int(process.pid)
-        finally:
-            if f is not None:
-                f.close()
+        kwargs = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "env": self.env_vars(),
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = config.WIN_CREATE_NO_WINDOW
+        process = subprocess.Popen([str(self.exe), "serve"], **kwargs)
+        return int(process.pid)
 
     def ensure_running(self, boot_timeout: Optional[int] = None) -> bool:
         """공용 모델 경로를 쓰는 관리형 Ollama만 재사용/기동한다."""

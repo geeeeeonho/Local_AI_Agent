@@ -4,7 +4,13 @@ from installer.core.filesystem import create_environment
 from installer.steps import python_tools
 
 
-def test_environment_contains_shared_binary_and_private_interpreter_home(tmp_path):
+def test_environment_contains_shared_binary_and_private_interpreter_home(tmp_path, monkeypatch):
+    from installer.core import filesystem
+    # Layout only: the Windows ACL steps have their own tests and cannot run
+    # off Windows, where create_environment would refuse an unlockable folder.
+    for name in ("ensure_shared_runtime_access", "ensure_shared_model_access",
+                 "publish_shared_model_dir", "ensure_private_account"):
+        monkeypatch.setattr(filesystem, name, lambda *a, **k: True)
     env = tmp_path / "LocalAI" / "environment"
     account = tmp_path / "LocalAI" / "users" / "Tester"
     paths = create_environment(

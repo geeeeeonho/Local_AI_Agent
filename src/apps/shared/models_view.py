@@ -12,7 +12,7 @@ Ollama still owns the store.
 import tkinter as tk
 from tkinter import ttk
 
-from .widgets import PanelHost, ScrollArea, Disclosure, note, set_text, text_box, wrap_to_parent
+from .widgets import PanelHost, ScrollArea, Disclosure, set_text, text_box, wrap_to_parent
 from . import speech_models_view
 
 

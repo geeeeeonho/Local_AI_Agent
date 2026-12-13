@@ -117,12 +117,18 @@ class StatusBar:
         except tk.TclError:
             return
 
-        # 폴러 호출 (백그라운드)
-        for name, fn in self._pollers.items():
-            if fn is None:
-                self._apply_result(name, False)
-            else:
-                self._start_async_check(name, fn, root)
+        # 최소화된 창의 상태줄은 아무도 보지 않는다 — Docker CLI 를 5초마다
+        # 띄울 이유가 없다. 다음 라운드(복원 후)에 다시 확인한다.
+        try:
+            minimized = root.state() == "iconic"
+        except tk.TclError:
+            minimized = False
+        if not minimized:
+            for name, fn in self._pollers.items():
+                if fn is None:
+                    self._apply_result(name, False)
+                else:
+                    self._start_async_check(name, fn, root)
 
         # 다음 폴링 예약
         try:

@@ -60,7 +60,7 @@ def test_setup_view_only_offers_allowlisted_maintenance_keys():
     offered = {
         element.elts[0].value
         for node in ast.walk(setup_view)
-        if isinstance(node, ast.List)
+        if isinstance(node, (ast.List, ast.Tuple))
         for element in node.elts
         if isinstance(element, ast.Tuple) and element.elts
         and isinstance(element.elts[0], ast.Constant)

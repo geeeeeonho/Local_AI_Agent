@@ -1,4 +1,5 @@
 """Opt-in search, safe network reuse and idle status probe contracts."""
+import pytest
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -98,6 +99,7 @@ def test_health_skips_container_probes_when_docker_is_offline(tmp_path):
 
 def test_gui_idle_tick_uses_250ms_and_agent_tick_uses_100ms(monkeypatch):
     import queue
+    pytest.importorskip("tkinter")
     from apps.shared.window import DesktopWindow
 
     class Runner:
@@ -125,6 +127,56 @@ def test_gui_idle_tick_uses_250ms_and_agent_tick_uses_100ms(monkeypatch):
     w._tick()
     assert w.root.intervals[-1] == 250
 
+    w.agent_session = SimpleNamespace(poll_once=lambda: None)
+    w._tick()
+    assert w.root.intervals[-1] == 100
+
+
+def test_a_minimized_window_ticks_slowly_and_defers_status_probes():
+    import queue
+    pytest.importorskip("tkinter")
+    from apps.shared.window import DesktopWindow
+
+    probes = []
+
+    class Runner:
+        def drain(self):
+            pass
+        def submit(self, *args, **kwargs):
+            return True
+
+    class Root:
+        state_value = "iconic"
+        def __init__(self):
+            self.intervals = []
+        def after(self, interval, fn):
+            self.intervals.append(interval)
+        def state(self):
+            return self.state_value
+
+    w = object.__new__(DesktopWindow)
+    w.root = Root()
+    w.runner = Runner()
+    w.events = queue.Queue()
+    w.closed = w.closing = False
+    w._polling = True
+    w._ticks = 0
+    w._next_health_at = 0.0
+    w._next_theme_at = float("inf")
+    w.refresh_health = lambda: probes.append("health")
+    w.agent_session = None
+
+    w._tick()
+    assert w.root.intervals[-1] == DesktopWindow.MINIMIZED_TICK_MS
+    assert probes == [], "nobody is looking at a minimized window"
+
+    w.root.state_value = "normal"
+    w._tick()
+    assert w.root.intervals[-1] == 250
+    assert probes == ["health"], "the deferred probe runs on the first visible tick"
+
+    # A running Agent keeps its fast poll even while minimized.
+    w.root.state_value = "iconic"
     w.agent_session = SimpleNamespace(poll_once=lambda: None)
     w._tick()
     assert w.root.intervals[-1] == 100

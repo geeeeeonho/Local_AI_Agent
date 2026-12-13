@@ -568,10 +568,12 @@ class DesktopBackend:
         # The broker is genuinely missing. Only prepare its shared locations:
         # installing a model must never create or relax users/<account> ACLs.
         ollama = self.load('installer.steps.ollama')
-        project_paths = self.load('project_paths')
         model_store = Path(self.model_dir)
-        broker = Path(project_paths.OLLAMA_INSTALL_DIR)
+        # Preflight first: a refusal (port taken by another program) must
+        # leave every path untouched, including the ones resolved below.
         ollama.prepare_install(self.env, model_store)
+        project_paths = self.load('project_paths')
+        broker = Path(project_paths.OLLAMA_INSTALL_DIR)
         try:
             broker.mkdir(parents=True, exist_ok=True)
             model_store.mkdir(parents=True, exist_ok=True)

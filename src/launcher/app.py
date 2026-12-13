@@ -169,14 +169,22 @@ class Application:
             except Exception:
                 return False
 
+        # The last daemon answer. A container cannot run without the daemon,
+        # and asking the Docker CLI about one while the daemon is down waits
+        # for the CLI's own timeout on every round.
+        daemon = {"alive": None}
+
         def docker_check():
             try:
                 from .services.docker import DockerService
-                return DockerService.daemon_alive()
+                daemon["alive"] = bool(DockerService.daemon_alive())
             except Exception:
-                return False
+                daemon["alive"] = False
+            return daemon["alive"]
 
         def searxng_check():
+            if daemon["alive"] is False:
+                return False
             try:
                 from .services.docker import DockerService
                 from . import config

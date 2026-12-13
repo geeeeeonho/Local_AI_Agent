@@ -37,7 +37,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from core import accounts, ollama_paths, runtime_root
+from core import accounts, runtime_root
 
 
 SRC_ROOT = Path(__file__).resolve().parent
@@ -90,16 +90,6 @@ def logs_dir() -> Path:
 def workspace_dir() -> Path:
     """Private: the agent's default working folder for this account."""
     return account_dir() / runtime_root.WORKSPACE
-
-
-def _on_windows() -> bool:
-    """One seam for the platform test.
-
-    Patching ``os.name`` itself is not a substitute: ``pathlib`` reads it on
-    every ``Path()``, so a test that flips it globally breaks every other path
-    in the process instead of exercising this one branch.
-    """
-    return os.name == "nt"
 
 
 def app_dir() -> Path:
@@ -202,15 +192,6 @@ ACCOUNTS_DIRNAME = runtime_root.USERS
 
 # Shared LocalAI-managed Ollama broker.
 OLLAMA_INSTALL_DIR = _override("LLM_OLLAMA_DIR", runtime_dir() / runtime_root.OLLAMA)
-
-
-def ollama_log_dir() -> Path:
-    """Account-only diagnostics directory (never shared broker stdout/stderr).
-
-    A single Ollama server serves multiple signed-in users, so its raw output
-    cannot safely be attributed to an individual account. It is not persisted.
-    """
-    return logs_dir() / 'ollama'
 
 
 def _register_record_key() -> None:
