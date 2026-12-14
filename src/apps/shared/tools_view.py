@@ -1,15 +1,17 @@
 """Studio Tools: 부가 기능 목록에서 하나를 골라 연다.
 
 도구를 추가할 때는 TOOLS에 (키, 이름, 설명, 화면 builder, 열 때 할 일) 한 줄을 더한다.
+목록 카드(넓으면 2열)와 도구 화면 맨 위의 도구 바꾸기 목록은 모두 TOOLS에서 만들어진다.
 builder(frame, w, toolbar)는 화면 본문을 frame에, 실행 버튼을 맨 위 줄의 toolbar에 만든다.
 (버튼을 '← 도구 목록'과 같은 줄에 두어 작은 창에서 본문이 쓸 높이를 늘린다.)
 각 도구 화면은 처음 열 때 한 번만 만든다.
 """
 from dataclasses import dataclass
 from typing import Callable
-from tkinter import ttk
+import tkinter as tk
+from tkinter import ttk, font as tkfont
 from . import translation_view, subtitle_view, calendar_view, reminder_view
-from .widgets import ScrollArea, wrap_to_parent
+from .widgets import ResponsiveGrid, ScrollArea, wrap_to_parent
 
 
 @dataclass(frozen=True)
@@ -51,23 +53,57 @@ def build(parent, w):
     w.tool_hub, w.tool_area = hub_scroll.frame, ttk.Frame(parent)
     w.page_scrolls['tools.hub'] = hub_scroll
     ttk.Label(hub, text='사용할 도구를 선택하세요.', style='Section.TLabel').pack(anchor='w', pady=(0, 10))
+    # 넓은 창에서는 두 개씩 나란히 놓아 네 도구가 스크롤 없이 한눈에 보이게 한다.
+    grid = ResponsiveGrid(hub, slot_padding=(0, 0))
+    w.tool_cards = {}
     for tool in TOOLS:
-        card = ttk.Frame(hub, style='Manage.Card.TFrame', padding=11); card.pack(fill='x', pady=(0, 6))
-        ttk.Label(card, text=tool.title, style='Manage.Card.TLabel',
-                  font=('Segoe UI', 12, 'bold')).pack(anchor='w')
+        card = ttk.Frame(grid.add(), style='Manage.Card.TFrame', padding=11)
+        card.pack(fill='both', expand=True)
+        head = ttk.Frame(card, style='Manage.CardBody.TFrame'); head.pack(fill='x')
+        title = ttk.Label(head, text=tool.title, style='Manage.Card.TLabel',
+                          font=('Segoe UI', 12, 'bold'))
+        title.pack(side='left', anchor='w')
+        # 열기 단추는 제목 줄에: 카드마다 단추 한 줄만큼 높이가 줄어든다.
+        ttk.Button(head, text='열기', style='Accent.TButton',
+                   command=lambda key=tool.key: w.open_tool(key)).pack(side='right')
         text = ttk.Label(card, text=tool.description, style='Manage.CardMuted.TLabel',
                          justify='left', wraplength=600)
-        text.pack(anchor='w', fill='x', pady=(4, 10)); wrap_to_parent(text, inset=50)
-        ttk.Button(card, text='열기', style='Accent.TButton',
-                   command=lambda key=tool.key: w.open_tool(key)).pack(anchor='w')
+        text.pack(anchor='w', fill='x', pady=(6, 0)); wrap_to_parent(text, inset=30, minimum=160)
+        # 카드 어디를 눌러도 연다(단추는 키보드·스크린리더용으로 그대로 둔다).
+        for widget in (card, head, title, text):
+            widget.configure(cursor='hand2')
+            widget.bind('<Button-1>', lambda _event, key=tool.key: w.open_tool(key), add='+')
+        w.tool_cards[tool.key] = card
 
     hub_scroll.bind_content()
     top = ttk.Frame(w.tool_area); top.pack(fill='x', pady=(0, 6))
     ttk.Button(top, text='← 도구 목록', command=w.show_tool_hub).pack(side='left')
-    w.tool_title = ttk.Label(top, text='', style='Section.TLabel')
-    w.tool_title.pack(side='left', padx=(12, 12))
+    # 도구 이름 자리가 곧 도구 바꾸기 목록: 목록으로 돌아가지 않고 다른 도구로 옮긴다.
+    w.tool_choice = tk.StringVar(master=w.root, value='')
+    w.tool_title = ttk.Combobox(top, textvariable=w.tool_choice, state='readonly',
+                                values=[tool.title for tool in TOOLS],
+                                width=_title_chars(top))
+    w.tool_title.pack(side='left', padx=(8, 6))
+    w.tool_title.bind('<<ComboboxSelected>>', lambda _event: w.switch_tool(w.tool_choice.get()), add='+')
     w.tool_top = top
     w.tool_body = ttk.Frame(w.tool_area); w.tool_body.pack(fill='both', expand=True)
+
+
+def _title_chars(widget):
+    """Combobox width (in '0' widths) that just fits the longest tool name.
+
+    The width option counts average characters, and a Hangul syllable is about
+    twice as wide as '0'; counting letters would leave the box either cutting
+    names or taking the room of the tool's own buttons beside it.
+    """
+    font = tkfont.nametofont('TkDefaultFont')
+    try:
+        font = tkfont.Font(root=widget, font=ttk.Style(widget).lookup('TCombobox', 'font')
+                           or 'TkDefaultFont')
+    except tk.TclError:
+        pass
+    widest = max(font.measure(tool.title) for tool in TOOLS)
+    return max(6, -(-widest // max(1, font.measure('0'))))
 
 
 class ToolsController:
@@ -84,7 +120,7 @@ class ToolsController:
                 self.tool_toolbars[name].pack_forget()
         self.tool_toolbars[key].pack(side='right')
         self.tool_frames[key].pack(fill='both', expand=True)
-        self.tool_title.configure(text=tool.title)
+        self.tool_choice.set(tool.title)
         self.tool_hub.pack_forget()
         if self.tools_description is not None and self.tools_description.winfo_manager():
             self._tools_description_pack = self.tools_description.pack_info()
@@ -93,6 +129,12 @@ class ToolsController:
         self.current_tool = key
         if tool.on_open:
             getattr(self, tool.on_open)()
+
+    def switch_tool(self, title):
+        """도구 바꾸기 목록에서 고른 이름의 도구를 연다."""
+        tool = next((item for item in TOOLS if item.title == title), None)
+        if tool is not None and tool.key != self.current_tool:
+            self.open_tool(tool.key)
 
     def show_tool_hub(self):
         self.tool_area.pack_forget()

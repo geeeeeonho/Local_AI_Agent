@@ -12,7 +12,8 @@ Ollama still owns the store.
 import tkinter as tk
 from tkinter import ttk
 
-from .widgets import PanelHost, ScrollArea, Disclosure, set_text, text_box, wrap_to_parent
+from .widgets import (PanelHost, ScrollArea, Disclosure, ResponsiveGrid, set_text,
+                      text_box, wrap_to_parent)
 from . import speech_models_view
 
 
@@ -72,62 +73,17 @@ class ModelAccordion:
 
 
 
-class CatalogColumns:
+class CatalogColumns(ResponsiveGrid):
     """Responsive role-card grid: four peers across when space permits.
 
     A model tag may be very long, so cards use wrapped labels instead of
     forcing the grid columns wider than the viewport. On narrower windows the
-    same widgets move to two or one column. No widgets or checkbox variables
-    are recreated during a resize.
+    same widgets move to two or one column (never three).
     """
 
+    STEPS = (4, 2, 1)
     MAX_COLUMNS = 4
     MIN_COLUMN_WIDTH = 240
-
-    @classmethod
-    def columns_for_width(cls, width):
-        # Never squeeze three cards into a width that fits only two legibly.
-        width = int(width)
-        if width >= 4 * cls.MIN_COLUMN_WIDTH:
-            return 4
-        return 2 if width >= 2 * cls.MIN_COLUMN_WIDTH else 1
-
-    def __init__(self, parent):
-        self.parent = parent
-        self.frame = ttk.Frame(parent)
-        self.frame.pack(fill='x')
-        self.slots = []
-        self.columns = 0
-        self._placed = 0
-        # Bind to our own frame, not the persistent ScrollArea.body. The
-        # catalogue destroys/recreates this grid on refresh; a parent-bound
-        # callback would keep referring to the destroyed grid on every resize.
-        self.frame.bind('<Configure>', self._resize, add='+')
-
-    def add(self):
-        slot = ttk.Frame(self.frame, padding=(3, 3))
-        self.slots.append(slot)
-        self.reflow()
-        return slot
-
-    def _resize(self, event):
-        self.reflow(event.width)
-
-    def reflow(self, width=None):
-        if width is None:
-            width = self.frame.winfo_width()
-        columns = self.columns_for_width(width)
-        if columns == self.columns and self._placed == len(self.slots):
-            return
-        self.columns, self._placed = columns, len(self.slots)
-        for slot in self.slots:
-            slot.grid_forget()
-        for column in range(self.MAX_COLUMNS):
-            self.frame.columnconfigure(column, weight=int(column < columns),
-                                       minsize=0)
-        for index, slot in enumerate(self.slots):
-            slot.grid(row=index // columns, column=index % columns,
-                      sticky='nsew', padx=2, pady=2)
 
 
 class MatrixCell:
@@ -205,12 +161,16 @@ class CatalogMatrix:
                 row=0, column=column, sticky='w', padx=6, pady=(0, 4))
         self._row = 1
         self.roles = []
+        # Per role, the widgets that make up its row (separator, label cell,
+        # tier cells), so a filter can take a whole role out and put it back.
+        self.row_widgets = []
 
     def add_role(self, title, detail='', description=''):
         """Rows for one role: separator, its tier cells, and a hidden options row.
         Returns (label cell, {tier number: MatrixCell}, options body)."""
-        ttk.Separator(self.frame, orient='horizontal').grid(
-            row=self._row, column=0, columnspan=self.TIERS + 1, sticky='ew', pady=(2, 2))
+        separator = ttk.Separator(self.frame, orient='horizontal')
+        separator.grid(row=self._row, column=0, columnspan=self.TIERS + 1,
+                       sticky='ew', pady=(2, 2))
         row = self._row + 1
         label = ttk.Frame(self.frame, padding=(4, 1, 8, 1))
         label.grid(row=row, column=0, sticky='nw')
@@ -234,7 +194,16 @@ class CatalogMatrix:
             options.columnconfigure(column, weight=1, uniform='option')
         self._row += 3
         self.roles.append(cells)
+        self.row_widgets.append([separator, label] + [cell.frame for cell in cells.values()])
         return label, cells, options
+
+    def set_row_visible(self, index, visible):
+        """Show or hide one role row; grid remembers where each part goes."""
+        for widget in self.row_widgets[index]:
+            if visible:
+                widget.grid()
+            else:
+                widget.grid_remove()
 
     @staticmethod
     def option_cell(options, number):
@@ -507,9 +476,69 @@ def _selection_toolbar(parent, w):
     more=ttk.Button(main,text='전체 선택 · 해제 ▸',
                     style='Manage.Details.TButton',command=toggle)
     more.pack(side='right')
+    w.model_side_toggle_text=tk.StringVar(master=w.root,value='GPU 패널 숨기기 ▸')
+    ttk.Button(main,textvariable=w.model_side_toggle_text,
+               style='Manage.Details.TButton',
+               command=w.toggle_model_side).pack(side='right',padx=(0,8))
     _button(details,'전체 선택',lambda:w.set_selection('all'))
     _button(details,'전체 해제',lambda:w.set_selection('none'))
     return frame
+
+
+#: Catalogue views: key, label. Keys are what ``catalog_view_key`` returns.
+CATALOG_VIEWS = (
+    ('all', '전체 보기'),
+    ('installed', '설치된 모델만'),
+    ('changes', '바뀔 모델만'),
+)
+
+
+def _filter_row(parent, w):
+    """Name search and view choice for the catalogue, with the legend beside.
+
+    Typing narrows the table to matching cards (tag, description, note or
+    role); the view narrows it to installed models or to the ones applying
+    would change. Esc in the box clears the search.
+    """
+    frame = ttk.Frame(parent)
+    w.catalog_filter_text = tk.StringVar(master=w.root, value='')
+    w.catalog_filter_view = tk.StringVar(master=w.root, value=CATALOG_VIEWS[0][1])
+    w.catalog_filter_count = tk.StringVar(master=w.root, value='')
+    ttk.Label(frame, text='찾기', style='Muted.TLabel').pack(side='left')
+    entry = ttk.Entry(frame, textvariable=w.catalog_filter_text, width=18)
+    entry.pack(side='left', padx=(6, 6))
+    entry.bind('<Escape>', lambda _event: w.catalog_filter_text.set(''))
+    view = ttk.Combobox(frame, textvariable=w.catalog_filter_view, state='readonly',
+                        values=[label for _key, label in CATALOG_VIEWS], width=12)
+    view.pack(side='left')
+    view.bind('<<ComboboxSelected>>', lambda _event: w.apply_catalog_filter(), add='+')
+    w.catalog_filter_text.trace_add('write', lambda *_: w.schedule_catalog_filter())
+    ttk.Label(frame, textvariable=w.catalog_filter_count,
+              style='Muted.TLabel').pack(side='left', padx=(8, 0))
+    w.catalog_filter_entry, w.catalog_filter_combo = entry, view
+    legend = ttk.Label(frame, text='체크 = 설치 또는 유지 · GPU 버튼은 모델 실행 예상량만 확인합니다.',
+                       style='Muted.TLabel')
+    legend.pack(side='right', anchor='e', padx=(12, 0))
+
+    def fit_legend(event):
+        # The legend only repeats what each card's checkbox says. Where it
+        # would wrap, it would take list rows on a small window, so it steps
+        # aside instead (two fixed states, judged from the text's own width).
+        controls = sum(child.winfo_reqwidth() + 8 for child in frame.pack_slaves()
+                       if child is not legend)
+        fits = event.width - controls >= legend.winfo_reqwidth() + 12
+        if fits and not legend.winfo_manager():
+            legend.pack(side='right', anchor='e', padx=(12, 0))
+        elif not fits and legend.winfo_manager():
+            legend.pack_forget()
+    frame.bind('<Configure>', fit_legend, add='+')
+    frame.legend = legend
+    return frame
+
+
+def catalog_view_key(label):
+    """The CATALOG_VIEWS key for a combobox label (unknown labels mean 'all')."""
+    return next((key for key, text in CATALOG_VIEWS if text == label), 'all')
 
 
 def _disk_toolbar(parent, w):
@@ -525,6 +554,11 @@ def _disk_toolbar(parent, w):
     return frame
 
 
+#: Width the role table needs before the GPU panel may take room beside it:
+#: the role column plus three tier cards that still fit a checkbox and badge.
+CATALOG_MIN_WIDTH = CatalogMatrix.ROLE_WIDTH + 3 * 200
+
+
 def _scroll_frame(parent, w):
     """Catalog on the left, always-visible compact uncatalogued models at right."""
     outer = ttk.Frame(parent)
@@ -537,8 +571,14 @@ def _scroll_frame(parent, w):
     w.choice_body = scroller.body
 
     side = ttk.Frame(outer, padding=(4, 2), width=240)
+    w.model_side = side
     side.grid(row=0, column=1, sticky='nsew')
+    # The panel's content is packed, so it is pack propagation that has to be
+    # stopped for ``width`` to hold. With only grid propagation off, the panel
+    # asked for the width of its (1px) canvas and the GPU bars and the extra
+    # installed models were squeezed to an empty scrollbar.
     side.grid_propagate(False)
+    side.pack_propagate(False)
     # The GPU inspector is independently scrollable on very short/high-DPI
     # windows. Its third bar and the extra-model button are never cut off.
     gpu_scroll=ScrollArea(side)
@@ -568,12 +608,25 @@ def _scroll_frame(parent, w):
                     style='Manage.Details.TButton',command=toggle_more)
     more.pack(fill='x',anchor='w')
     gpu_scroll.bind_content()
-    # On a narrow window return some width to the actual model catalogue.
-    def size_side(event):
-        wanted=205 if event.width<700 else 240
-        if int(side.cget('width'))!=wanted:
+    # The panel shows by itself only while the table keeps room for its
+    # cards; narrower, it steps aside until the user asks for it (the toggle,
+    # or a card's GPU button). ``model_side_pref`` is None while automatic.
+    w.model_side_pref = None
+    def place_side(width=None):
+        width = outer.winfo_width() if width is None else int(width)
+        wanted = 205 if width < 700 else 240
+        if int(side.cget('width')) != wanted:
             side.configure(width=wanted)
-    outer.bind('<Configure>',size_side,add='+')
+        roomy = width - wanted >= CATALOG_MIN_WIDTH
+        show = roomy if w.model_side_pref is None else w.model_side_pref
+        if show and not side.winfo_manager():
+            side.grid()
+        elif not show and side.winfo_manager():
+            side.grid_remove()
+        if hasattr(w, 'model_side_toggle_text'):
+            w.model_side_toggle_text.set('GPU 패널 숨기기 ▸' if show else '◂ GPU 패널 보기')
+    w.place_model_side = place_side
+    outer.bind('<Configure>', lambda event: place_side(event.width), add='+')
     return outer
 
 
@@ -624,9 +677,9 @@ def _stack(parent, w):
 def _choose(parent, w):
     layout = Stack(parent)
     layout.fixed(lambda box: _selection_toolbar(box,w),pad=(0,3))
-    layout.fixed(lambda box: _note(box,
-        '체크 = 설치 또는 유지 · GPU 버튼은 모델 실행 예상량만 확인합니다.'),
-        pad=(0,3))
+    # Finding one model among thirty cards meant scrolling the whole table.
+    # The filter shares the row with the legend it used to sit under.
+    layout.fixed(lambda box: _filter_row(box, w), pad=(0, 3))
     # Two lines that each said one short thing, stacked above the list. On a
     # laptop that list had ninety-nine pixels to show twenty-five models in,
     # so the header shares one row and gives the rest back.

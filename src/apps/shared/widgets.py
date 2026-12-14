@@ -66,6 +66,68 @@ def wrap_to_parent(label, *, inset=40, minimum=280):
     return label
 
 
+class ResponsiveGrid:
+    """Cards that sit side by side when the width allows, one per row when not.
+
+    ``STEPS`` lists the column counts this grid may use, widest first. A count
+    is chosen only when every column still gets ``MIN_COLUMN_WIDTH``; a step
+    that is skipped (three, say) never squeezes cards that only fit two
+    legibly. Slots are re-gridded on resize, never recreated, so the widgets
+    and variables inside them survive.
+    """
+
+    STEPS = (2, 1)
+    MIN_COLUMN_WIDTH = 320
+
+    @classmethod
+    def columns_for_width(cls, width):
+        width = int(width)
+        for columns in cls.STEPS:
+            if width >= columns * cls.MIN_COLUMN_WIDTH:
+                return columns
+        return 1
+
+    def __init__(self, parent, *, slot_padding=(3, 3)):
+        self.parent = parent
+        self.frame = ttk.Frame(parent)
+        self.frame.pack(fill='x')
+        self.slots = []
+        self.columns = 0
+        self._placed = 0
+        self._slot_padding = slot_padding
+        # Bind to our own frame, not to a persistent parent: a grid that is
+        # destroyed and rebuilt must not leave a callback on its parent.
+        self.frame.bind('<Configure>', self._resize, add='+')
+
+    def add(self):
+        slot = ttk.Frame(self.frame, padding=self._slot_padding)
+        self.slots.append(slot)
+        self.reflow()
+        return slot
+
+    def _resize(self, event):
+        self.reflow(event.width)
+
+    def reflow(self, width=None):
+        if width is None:
+            width = self.frame.winfo_width()
+        columns = self.columns_for_width(width)
+        if columns == self.columns and self._placed == len(self.slots):
+            return
+        self.columns, self._placed = columns, len(self.slots)
+        for slot in self.slots:
+            slot.grid_forget()
+        for column in range(max(self.STEPS)):
+            used = column < columns
+            # Equal widths among the columns in use; an unused column must not
+            # join the group, or it would be given a share of the width.
+            self.frame.columnconfigure(column, weight=int(used), minsize=0,
+                                       uniform='slot' if used else '')
+        for index, slot in enumerate(self.slots):
+            slot.grid(row=index // columns, column=index % columns,
+                      sticky='nsew', padx=2, pady=2)
+
+
 def heading(parent, title, description, kind=None):
     title_style = kind + '.Title.TLabel' if kind else 'Title.TLabel'
     ttk.Label(parent,text=title,style=title_style).pack(anchor='w',pady=(0,3))

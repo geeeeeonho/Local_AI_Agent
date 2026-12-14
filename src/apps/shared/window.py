@@ -23,8 +23,8 @@ from .subtitle_controller import SubtitleController
 from .speech_models_controller import SpeechModelsController
 from .tools_view import ToolsController
 from .models_view import (ModelAccordion, CatalogColumns, CatalogMatrix, MatrixCell, OptionsRow,
-                          model_display_name)
-from .model_groups import group_catalog
+                          model_display_name, catalog_view_key)
+from .model_groups import group_catalog, search_text, matches_filter
 from .widgets import ScrollArea
 
 
@@ -947,6 +947,20 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
     def inspect_model(self, tag):
         self._gpu_inspected_model = str(tag)
         self.update_gpu_advisor_view()
+        # A card's GPU button must show its answer even where the panel had
+        # stepped aside for a narrow window.
+        if hasattr(self, 'place_model_side') and not self.model_side_visible():
+            self.model_side_pref = True
+            self.place_model_side()
+
+    def model_side_visible(self):
+        side = getattr(self, 'model_side', None)
+        return bool(side is not None and side.winfo_manager())
+
+    def toggle_model_side(self):
+        """Show or hide the GPU · extra-models panel beside the model table."""
+        self.model_side_pref = not self.model_side_visible()
+        self.place_model_side()
 
     def update_gpu_advisor_view(self):
         if not hasattr(self, 'gpu_bars'):
@@ -1166,6 +1180,11 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         self.choice_cards={}
         self.catalog_detail_widgets={}
         self.catalog_groups={}
+        # What the name/view filter works on: each card with its model tag,
+        # the text a search looks in, and each role row of the table.
+        self._catalog_cards=[]
+        self._catalog_search={}
+        self._catalog_role_rows=[]
         groups=group_catalog(catalog)
         # Keep these actions in the scrolling list, not the fixed top toolbar:
         # six full-size buttons overflow the model page at its minimum width.
@@ -1201,6 +1220,10 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
             label_cell,cells,options_body=matrix.add_role(
                 short_title,f'설치 {installed_count}개',role['desc'])
             self.catalog_groups[key]=MatrixCell(label_cell)
+            role_row={'index':len(matrix.row_widgets)-1,'options':None,
+                      'options_key':key+':options',
+                      'tiers':[cell.body for cell in cells.values()],'option_cells':[]}
+            self._catalog_role_rows.append(role_row)
             for tier in role['tiers']:
                 primary=tier['recommended']
                 label=tier['level_label']
@@ -1214,7 +1237,8 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
                     continue
                 self.add_catalog_row(
                     cell.body,primary,
-                    checked=primary['installed'] or primary['recommended'])
+                    checked=primary['installed'] or primary['recommended'],
+                    search_context=short_title)
                 featured=tier.get('featured',())
                 if featured:
                     hint=ttk.Label(
@@ -1226,7 +1250,8 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
                     for model in featured:
                         self.add_catalog_row(
                             cell.body,model,
-                            checked=model['installed'] or model['recommended'])
+                            checked=model['installed'] or model['recommended'],
+                            search_context=short_title)
             if role['optional_count']:
                 options_key=key+':options'
                 options=OptionsRow(
@@ -1234,6 +1259,7 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
                     expanded=states.get(options_key,False),
                     on_change=lambda opened,k=options_key: states.__setitem__(k,opened))
                 self.catalog_groups[options_key]=options
+                role_row['options']=options
                 for tier in role['tiers']:
                     # Featured choices already have a card in the tier cell.
                     featured_tags={model['tag'] for model in tier.get('featured',())}
@@ -1242,12 +1268,14 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
                     if not extra_models:
                         continue
                     cell=matrix.option_cell(options_body,tier['number'])
+                    role_row['option_cells'].append(cell)
                     ttk.Label(cell,text=tier['level_label']+' 단계 선택지',
                               style='Muted.TLabel').pack(anchor='w',pady=(2,0))
                     for model in extra_models:
                         self.add_catalog_row(
                             cell,model,
-                            checked=model['installed'] or model['recommended'])
+                            checked=model['installed'] or model['recommended'],
+                            search_context=short_title)
             else:
                 options_body.grid_remove()
 
@@ -1271,7 +1299,7 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
                 self.add_catalog_row(
                     section.body,model,
                     checked=model['installed'] or model['recommended'],
-                    status='선택 모델',show_role=True)
+                    status='선택 모델',show_role=True,search_context=title)
         # Uncurated local tags live in the always-visible narrow right panel.
         # Keep the original managed checkboxes there so they are still included
         # in change plans; never offer deletion for router-only tags.
@@ -1302,8 +1330,110 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
             box.pack(anchor='w')
             self.choice_checkbuttons[tag].append(box)
 
+        self._catalog_pack_order=self._snapshot_card_order()
         self.choice_scroller.bind_content()
         self.uncatalogued_panel.bind_content()
+        # A refresh keeps whatever the user is searching for.
+        self.apply_catalog_filter(scroll=False)
+
+    # ── catalogue filter (찾기 · 보기) ────────────────────────────────────
+    def _snapshot_card_order(self):
+        """Each card container's packed children in order, with their pack
+        options and, for model cards, their tag - so hidden cards come back
+        exactly where they were."""
+        tags={str(card):tag for tag,card in self._catalog_cards}
+        order=[]
+        for container in dict.fromkeys(card.master for _tag,card in self._catalog_cards):
+            children=[]
+            for child in container.pack_slaves():
+                info={k:v for k,v in child.pack_info().items() if k!='in'}
+                children.append((child,info,tags.get(str(child))))
+            order.append((container,children))
+        return order
+
+    def catalog_filter(self):
+        """(search words, view key) the catalogue is filtered by now."""
+        text=getattr(self,'catalog_filter_text',None)
+        view=getattr(self,'catalog_filter_view',None)
+        return ((text.get() if text is not None else '').strip(),
+                catalog_view_key(view.get()) if view is not None else 'all')
+
+    def schedule_catalog_filter(self):
+        """Filter once typing pauses instead of re-laying out every keystroke."""
+        pending=getattr(self,'_catalog_filter_after',None)
+        if pending:
+            try:self.root.after_cancel(pending)
+            except tk.TclError:pass
+        self._catalog_filter_after=self.root.after(150,self._run_scheduled_filter)
+
+    def _run_scheduled_filter(self):
+        self._catalog_filter_after=None
+        self.apply_catalog_filter()
+
+    def apply_catalog_filter(self,*,scroll=True):
+        """Show only the cards that match the search and the view.
+
+        Cards are unpacked and re-packed in their recorded order, never
+        rebuilt, so checkboxes keep their state. A role whose cards all miss
+        leaves the table; options rows and the sections below open while they
+        hold a match and go back to the user's own fold state afterwards."""
+        order=getattr(self,'_catalog_pack_order',None)
+        if order is None:
+            return
+        query,view=self.catalog_filter()
+        active=bool(query) or view!='all'
+        installed=self.catalog_installed()
+        selected=self.selected_tags()
+        visible={tag for tag,text in self._catalog_search.items()
+                 if not active or matches_filter(text,query,view,
+                                                 installed=tag in installed,
+                                                 selected=tag in selected)}
+        shown=set()
+        for container,children in order:
+            any_card=any(tag in visible for _child,_info,tag in children if tag)
+            if any_card:
+                shown.add(str(container))
+            for child,_info,_tag in children:
+                child.pack_forget()
+            packed=False
+            for child,info,tag in children:
+                if (tag in visible) if tag else (any_card or not active):
+                    child.pack(**info)
+                    packed=True
+            if not packed:
+                # Tk leaves a frame at its old size once its last packed child
+                # goes; ask for 1px so the emptied cell stops holding the row open.
+                container.configure(height=1)
+        states=self._catalog_states()
+        matrix=getattr(self,'catalog_matrix',None)
+        for role in self._catalog_role_rows:
+            in_tiers=any(str(cell) in shown for cell in role['tiers'])
+            in_options=any(str(cell) in shown for cell in role['option_cells'])
+            show=not active or in_tiers or in_options
+            if matrix is not None:
+                matrix.set_row_visible(role['index'],show)
+            options=role['options']
+            if options is None:
+                continue
+            if not show:
+                options.body.grid_remove()
+            else:
+                options.set_expanded(in_options if active
+                                     else states.get(role['options_key'],False),
+                                     notify=False)
+        for key,section in self.catalog_groups.items():
+            if key.startswith('extra:') and key.count(':')==1:
+                section.set_expanded(str(section.body) in shown if active
+                                     else states.get(key,False),notify=False)
+        if hasattr(self,'catalog_filter_count'):
+            if not active:
+                self.catalog_filter_count.set('')
+            elif visible:
+                self.catalog_filter_count.set(f'{len(visible)}개 표시')
+            else:
+                self.catalog_filter_count.set('조건에 맞는 모델이 없습니다')
+        if scroll:
+            self.choice_scroller.canvas.yview_moveto(0)
 
     def _catalog_states(self):
         """Fold state the user chose, kept across catalogue refreshes."""
@@ -1320,7 +1450,8 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         self.catalog_groups[key]=section
         return section
 
-    def add_catalog_row(self,parent,model,*,checked,status='',show_role=False):
+    def add_catalog_row(self,parent,model,*,checked,status='',show_role=False,
+                        search_context=''):
         tag=model['tag']
         var=self.choice_vars.get(tag)
         if var is None:
@@ -1333,6 +1464,12 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         card=ttk.Frame(parent,style='Model.CardMissing.TFrame',padding=(6,4))
         card.pack(fill='x',pady=2)
         self.choice_cards.setdefault(tag,[]).append(card)
+        if hasattr(self,'_catalog_cards'):
+            self._catalog_cards.append((tag,card))
+            # One model can sit in several roles; a search for any of them finds it.
+            text=search_text(model,search_context)
+            known=self._catalog_search.get(tag,'')
+            self._catalog_search[tag]=text if not known else known+' '+text
         state_text=tk.StringVar(master=self.root)
         self.choice_statuses.setdefault(tag,[]).append(state_text)
         visible_name=model_display_name(tag) if model.get('desc') else tag
@@ -1503,13 +1640,19 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         self._model_confirm_signature=None
         if hasattr(self,'apply_button'):
             self.apply_button.configure(text='선택대로 적용')
+        # Name what applying will touch: a count alone sent the user back up
+        # through thirty cards to find which ones they had changed.
         if plan['remove']:
+            also=(f" · 설치 {len(plan['install'])}개: {self.plan_names(plan['install'])}"
+                  if plan['install'] else '')
             self.choice_plan.set(
-                f"주의 · {len(plan['remove'])}개가 삭제 대상입니다. "
+                f"주의 · {len(plan['remove'])}개가 삭제 대상입니다: "
+                f"{self.plan_names(plan['remove'])}{also}. "
                 "적용을 누르면 이 화면에서 한 번 더 확인합니다.")
         elif plan['install']:
             self.choice_plan.set(
-                f"{len(plan['install'])}개 다운로드 예정 · 여러 역할에 같은 모델이 있어도 한 번만 받습니다.")
+                f"{len(plan['install'])}개 다운로드 예정: {self.plan_names(plan['install'])}"
+                " (역할이 겹쳐도 한 번만 받음)")
         else:
             self.choice_plan.set("변경 사항 없음 · 체크된 모델은 그대로 유지합니다.")
         self.choice_summary.set(f"설치 예정 {len(plan['install'])}개 (최대 ~{plan['download_gb']:.1f} GB)"
@@ -1523,6 +1666,17 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         short=plan['fits'] is False and plan['install']
         self.choice_storage_label.configure(style='Alert.TLabel' if short else 'Muted.TLabel')
         self.apply_button.state(['!disabled'] if plan['install'] or plan['remove'] else ['disabled'])
+
+    PLAN_NAMES_SHOWN=3
+    PLAN_NAME_LIMIT=24
+
+    @classmethod
+    def plan_names(cls,tags):
+        """Short names of the first few models in a change plan, then '외 N개'."""
+        tags=list(tags)
+        names=', '.join(model_display_name(tag,limit=cls.PLAN_NAME_LIMIT) for tag in tags[:cls.PLAN_NAMES_SHOWN])
+        rest=len(tags)-cls.PLAN_NAMES_SHOWN
+        return names+(f' 외 {rest}개' if rest>0 else '')
 
     SHARING_UNKNOWN='다른 계정도 쓸 수 있는지 확인하지 못했습니다.'
 

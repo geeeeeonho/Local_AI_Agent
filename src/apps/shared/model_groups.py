@@ -50,3 +50,29 @@ def group_catalog(catalog):
         'extra': [entry for entry in catalog['models']
                   if entry['tag'] not in assigned],
     }
+
+
+def search_text(model, *extra):
+    """Lower-cased text a catalogue search looks in for one model."""
+    parts = [model.get('tag', ''), model.get('desc', ''), model.get('note', ''),
+             model.get('role', ''), model.get('level_label', '')]
+    parts.extend(extra)
+    return ' '.join(str(part) for part in parts if part).lower()
+
+
+def matches_filter(text, query, view, *, installed, selected):
+    """Whether a model card stays visible under a search and a view.
+
+    ``text`` is the model's ``search_text``. Every whitespace-separated word of
+    ``query`` must appear in it (case-insensitive). ``view`` is 'all',
+    'installed' (on disk now) or 'changes' (applying would install or remove
+    it, i.e. its checkbox differs from what is on disk).
+    """
+    words = str(query or '').lower().split()
+    if any(word not in text for word in words):
+        return False
+    if view == 'installed':
+        return bool(installed)
+    if view == 'changes':
+        return bool(installed) != bool(selected)
+    return True
