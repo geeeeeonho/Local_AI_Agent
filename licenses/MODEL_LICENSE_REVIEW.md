@@ -11,8 +11,8 @@
 | `qwen2.5-coder:7b` | 미확인 — 정확한 배포 리비전의 라이선스 확인 필요 |
 | `huihui_ai/qwen3-abliterated:8b` | 미확인 — 정확한 배포 리비전의 라이선스 확인 필요 |
 | `gemma4:26b-a4b-it-qat` | 미확인 — 정확한 배포 리비전의 라이선스 확인 필요 |
-| `hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q8_0` | 미확인 — 정확한 배포 리비전의 라이선스 확인 필요 |
-| `hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q8_0` | 미확인 — 정확한 배포 리비전의 라이선스 확인 필요 |
+| `hf.co/SC117/gemma-4-12B-it-heretic-QAT-GGUF:UD-Q4_K_XL` | 미확인 — 모델 카드 표기 apache-2.0(2026-12-14), 상위 `google/gemma-4-12B-it` 조건과 정확한 리비전 확인 필요 |
+| `hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q6_K` | 미확인 — 모델 카드 표기 apache-2.0(2026-12-14), 상위 모델 조건과 정확한 리비전 확인 필요 |
 | `huihui_ai/qwen3-vl-abliterated:8b` | 미확인 — 정확한 배포 리비전의 라이선스 확인 필요 |
 | `devstral-small-2:24b` | 미확인 — 정확한 배포 리비전의 라이선스 확인 필요 |
 | `hf.co/unsloth/Qwen3.8-27B-GGUF:UD-IQ4_XS` | 미확인 — 정확한 배포 리비전의 라이선스 확인 필요 |

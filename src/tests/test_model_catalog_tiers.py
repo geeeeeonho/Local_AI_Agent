@@ -299,7 +299,11 @@ class InstallPlanTests(unittest.TestCase):
         self.assertTrue(picked <= primaries)
 
     def test_an_8gb_budget_does_not_force_low_models_back_into_defaults(self):
-        self.assertEqual(catalog.recommended_for(8.0), set())
+        # Only middle-level defaults small enough for 8GB (the SC117 uncensored
+        # recommendation) may be picked; low-level models never come back.
+        small = catalog.recommended_for(8.0)
+        self.assertTrue(all(catalog.level_of(tag) == "mid" for tag in small))
+        self.assertTrue(all(catalog.memory_gb(tag) <= 8.0 * catalog._SAFETY for tag in small))
         mid = catalog.recommended_for(12.0)
         self.assertTrue(mid)
         self.assertTrue(all(catalog.level_of(tag) == "mid" for tag in mid))
@@ -454,15 +458,18 @@ class ModernModelPolicyTests(unittest.TestCase):
         self.assertNotIn(tag, catalog.recommended_for(20.0))
 
     def test_uncensored_mid_band_is_covered(self):
-        # Q8_0(12.7GB) 가 안 뜨는 7~13GB 여유에서 8b 하 단계로 바로 떨어지지 않고
-        # 중 단계 대안이 맡는다. 메모리가 남는데 품질만 깎이는 낭비를 막는다.
-        tag = "huihui_ai/qwen3-vl-abliterated:8b"
+        # 7~13GB 여유에서 8b 하 단계로 바로 떨어지지 않고 중 단계가 맡는다.
+        # 메모리가 남는데 품질만 깎이는 낭비를 막는다. 7GB 에서는 SC117(6.7GB)이
+        # 안전 여유를 넘으므로 더 작은 중 단계 대안이 맡는다.
+        low = roles.TIERS["uncensored"][2]["primary"]
         installed = {m for m, _need in roles.LADDERS["uncensored"]}
         for free in (7.0, 9.0, 11.0, 13.0):
-            self.assertEqual(
-                roles.resolve_ladder("uncensored", free_gb=free,
-                                     installed=installed),
-                tag, free)
+            chosen = roles.resolve_ladder("uncensored", free_gb=free, installed=installed)
+            self.assertNotEqual(chosen, low, free)
+            self.assertEqual(catalog.level_of(chosen), "mid", free)
+        self.assertEqual(
+            roles.resolve_ladder("uncensored", free_gb=9.0, installed=installed),
+            roles.TIERS["uncensored"][1]["primary"])
 
 
 class UncensoredGroupTests(unittest.TestCase):

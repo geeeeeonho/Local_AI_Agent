@@ -469,10 +469,11 @@ def test_each_role_options_row_opens_independently_and_survives_refresh(ui):
     assert w.catalog_groups['role:uncensored:options'].expanded
     assert not w.catalog_groups['role:coding:options'].expanded
 
-def test_uncensored_mid_has_abliterix_recommended_and_trevor_previous_as_options(ui):
+def test_uncensored_mid_has_sc117_recommended_and_abliterix_previous_as_options(ui):
     w, _, _ = ui
     open_models(w)
-    primary='hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q8_0'
+    primary='hf.co/SC117/gemma-4-12B-it-heretic-QAT-GGUF:UD-Q4_K_XL'
+    abliterix='hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q6_K'
     trevor='hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q8_0'
     trevor_q4='hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q4_K_M'
     previous='huihui_ai/qwen3-vl-abliterated:8b'
@@ -485,7 +486,8 @@ def test_uncensored_mid_has_abliterix_recommended_and_trevor_previous_as_options
     options=w.catalog_groups['role:uncensored:options'].body
     highest=w.catalog_groups['role:uncensored:tier:1'].body
     assert any(inside(box,mid) for box in w.choice_checkbuttons[primary])
-    assert any(inside(box,options) for box in w.choice_checkbuttons[trevor])
+    assert any(inside(box,options) for box in w.choice_checkbuttons[abliterix])
+    assert trevor not in w.choice_checkbuttons
     assert any(inside(box,options) for box in w.choice_checkbuttons[previous])
     assert trevor_q4 not in w.choice_checkbuttons
     assert any(inside(box,highest) for box in w.choice_checkbuttons[high])

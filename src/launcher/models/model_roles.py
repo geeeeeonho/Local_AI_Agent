@@ -206,11 +206,12 @@ TIERS = {
     "uncensored": [
         {"need": 15.0, "primary": "prutser/gemma-4-26B-A4B-it-ara-abliterated:Q4_K_S",
          "alts": []},
-        # Gemma stays primary for Korean translation quality: abliterix won the
-        # structured/bulk translation comparison, TrevorJS is the same-size
-        # option, and the Qwen3-VL abliteration covers the band below 12.7GB.
-        {"need": 12.7, "primary": "hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q8_0",
-         "alts": ["hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q8_0",
+        # Gemma 4 12B stays primary for Korean translation quality. SC117 Heretic
+        # QAT won the restoration evaluation (docs/MODEL_EVALUATION.md); abliterix
+        # Q6_K is the larger option with the best translation preservation, and the
+        # Qwen3-VL abliteration remains the image-input option.
+        {"need": 6.7, "primary": "hf.co/SC117/gemma-4-12B-it-heretic-QAT-GGUF:UD-Q4_K_XL",
+         "alts": ["hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q6_K",
                   "huihui_ai/qwen3-vl-abliterated:8b"]},
         {"need": 5.0, "primary": "huihui_ai/qwen3-abliterated:8b", "alts": []},
     ],
