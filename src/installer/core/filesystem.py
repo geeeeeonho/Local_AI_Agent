@@ -151,6 +151,16 @@ def create_environment(env: Path, model_dir: Optional[Path] = None,
             "C:\\LocalAI\\users 권한을 먼저 갱신하세요." % account
         ) from exc
     private_state = ensure_private_account(account)
+    from integrations.windows import acl
+    if private_state is None and not acl.on_windows():
+        # Windows 가 아니면 읽어 볼 Windows ACL 이 없어 is_private() 는 늘 "모름"(None)이다.
+        # 그것을 실패로 보면 Windows 밖의 Setup·모델 설치가 무조건 중단됐다.
+        # 소유자 전용 권한(0700)이 같은 역할을 한다.
+        try:
+            account.chmod(0o700)
+        except OSError:
+            pass
+        private_state = True
     if private_state is not True:
         from integrations.windows import privacy
         # The signed-in token could not lock its own folder - typically one an

@@ -414,3 +414,21 @@ def test_private_but_unwritable_account_reports_write_failure(monkeypatch, tmp_p
             tmp_path / 'env', model_dir=tmp_path / 'models',
             account_root=account)
     assert not (account / 'user_data').exists()
+
+
+def test_off_windows_the_account_folder_is_owner_only_instead_of_refused(monkeypatch, tmp_path):
+    """Off Windows there is no ACL to read back, so privacy is "unknown" (None).
+    Failing closed on that aborted every setup and model install there."""
+    import os
+    import stat
+    from installer.core import filesystem
+    monkeypatch.setattr('integrations.windows.acl.on_windows', lambda windows=None: False)
+    monkeypatch.setattr(privacy, 'ensure_private', lambda path, **kw: None)
+    account = tmp_path / 'users' / 'Tester'
+    paths = filesystem.create_environment(tmp_path / 'env',
+                                          model_dir=tmp_path / 'models',
+                                          account_root=account)
+    assert paths['user_data'].is_dir()
+    if os.name != 'nt':
+        assert stat.S_IMODE(account.stat().st_mode) == 0o700
+
