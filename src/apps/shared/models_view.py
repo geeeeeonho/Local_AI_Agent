@@ -417,6 +417,17 @@ def _tree_frame(parent, columns, headings, widths, height):
     return wrapper
 
 
+#: Context lengths offered for the GPU estimate: label, tokens. Ollama's
+#: default is 4K; translation and agents commonly ask for more.
+GPU_CONTEXTS = (('2K', 2048), ('4K', 4096), ('8K', 8192), ('16K', 16384),
+                ('32K', 32768), ('64K', 65536), ('128K', 131072))
+
+
+def context_label(tokens):
+    """GPU_CONTEXTS label for a token count (nearest offered value)."""
+    return min(GPU_CONTEXTS, key=lambda item: abs(item[1] - int(tokens)))[0]
+
+
 def _gpu_panel(side, w):
     """VRAM in three comparable 100% bars, always independent of install choices."""
     frame=ttk.Frame(side)
@@ -430,7 +441,18 @@ def _gpu_panel(side, w):
               wraplength=207,justify='left').pack(anchor='w',pady=(2,4))
     w.gpu_selected_model=tk.StringVar(master=w.root,value='모델을 선택하세요')
     ttk.Label(frame,textvariable=w.gpu_selected_model,style='Manage.Card.TLabel',
-              wraplength=207,justify='left').pack(anchor='w',pady=(0,6))
+              wraplength=207,justify='left').pack(anchor='w',pady=(0,4))
+    # The KV cache grows with the context, so the estimate is only as good as
+    # the context it assumes. Offer the lengths people actually run.
+    context_row=ttk.Frame(frame)
+    context_row.pack(fill='x',pady=(0,6))
+    ttk.Label(context_row,text='컨텍스트',style='Muted.TLabel').pack(side='left')
+    w.gpu_context=tk.StringVar(master=w.root,value=context_label(4096))
+    combo=ttk.Combobox(context_row,textvariable=w.gpu_context,state='readonly',
+                       values=[label for label,_tokens in GPU_CONTEXTS],width=6)
+    combo.pack(side='left',padx=(6,0))
+    combo.bind('<<ComboboxSelected>>',lambda _event:w.gpu_context_changed(),add='+')
+    w.gpu_context_combo=combo
 
     w.gpu_bars={}
     for key,title in (
@@ -443,18 +465,34 @@ def _gpu_panel(side, w):
         bar=ttk.Progressbar(frame,mode='determinate',maximum=100)
         bar.pack(fill='x',pady=(2,6))
         w.gpu_bars[key]=(bar,number)
+    # What the "선택 모델" figure is made of, and where it came from.
+    w.gpu_breakdown=tk.StringVar(master=w.root,value='')
+    ttk.Label(frame,textvariable=w.gpu_breakdown,style='Muted.TLabel',
+              wraplength=207,justify='left').pack(anchor='w',pady=(0,4))
 
     w.gpu_fit_note=tk.StringVar(master=w.root,
         value='모델의 GPU 적재량은 선택해서 확인합니다.')
-    note_widget=ttk.Label(frame,textvariable=w.gpu_fit_note,style='Muted.TLabel',
-              wraplength=182,justify='left')
-    note_widget.pack(anchor='w')
-    # Keep wrapped labels within the actual sidebar width, not its desktop size.
-    def resize_labels(event):
-        width=max(155,frame.winfo_width()-14)
-        note_widget.configure(wraplength=width)
-    frame.bind('<Configure>',resize_labels,add='+')
+    ttk.Label(frame,textvariable=w.gpu_fit_note,style='Muted.TLabel',
+              wraplength=182,justify='left').pack(anchor='w')
     ttk.Separator(side).pack(fill='x',pady=(5,7))
+
+
+def rewrap_labels(container, width):
+    """Give every wrapping label under ``container`` the same wrap width.
+
+    The side panel's width is the user's choice now; labels created with a
+    fixed wraplength would cut text in a narrow panel and leave a wide one
+    half empty.
+    """
+    stack=[container]
+    while stack:
+        widget=stack.pop()
+        stack.extend(widget.winfo_children())
+        if widget.winfo_class()=='TLabel':
+            try:current=int(str(widget.cget('wraplength')) or 0)
+            except (tk.TclError,ValueError):continue
+            if current>0 and abs(current-width)>4:
+                widget.configure(wraplength=width)
 
 
 def _selection_toolbar(parent, w):
@@ -556,13 +594,20 @@ def _disk_toolbar(parent, w):
 
 #: Width the role table needs before the GPU panel may take room beside it:
 #: the role column plus three tier cards that still fit a checkbox and badge.
-CATALOG_MIN_WIDTH = CatalogMatrix.ROLE_WIDTH + 3 * 200
+TIER_MIN_WIDTH = 215
+#: The table's scrollbar, its inner padding and the drag handle.
+CATALOG_CHROME = 46
+CATALOG_MIN_WIDTH = CatalogMatrix.ROLE_WIDTH + 3 * TIER_MIN_WIDTH + CATALOG_CHROME
+#: Narrowest the user may squeeze tier cards by dragging the panel wider.
+CATALOG_DRAG_MIN_WIDTH = CatalogMatrix.ROLE_WIDTH + 3 * 160 + CATALOG_CHROME
 
 
 def _scroll_frame(parent, w):
     """Catalog on the left, always-visible compact uncatalogued models at right."""
     outer = ttk.Frame(parent)
     outer.columnconfigure(0, weight=1)
+    outer.columnconfigure(1, weight=0)
+    outer.columnconfigure(2, weight=0)
     outer.rowconfigure(0, weight=1)
     scroller = ScrollArea(outer, place=False)
     outer.scroller = scroller
@@ -570,15 +615,44 @@ def _scroll_frame(parent, w):
     w.page_scrolls['models.choose'] = scroller
     w.choice_body = scroller.body
 
-    side = ttk.Frame(outer, padding=(4, 2), width=240)
+    w.model_side_width = SIDE_DEFAULT_WIDTH
+    w.model_side_user_sized = False
+    side = ttk.Frame(outer, padding=(4, 2), width=w.model_side_width)
     w.model_side = side
-    side.grid(row=0, column=1, sticky='nsew')
+    side.grid(row=0, column=2, sticky='nsew')
     # The panel's content is packed, so it is pack propagation that has to be
     # stopped for ``width`` to hold. With only grid propagation off, the panel
     # asked for the width of its (1px) canvas and the GPU bars and the extra
     # installed models were squeezed to an empty scrollbar.
     side.grid_propagate(False)
     side.pack_propagate(False)
+    # A handle between the table and the panel: drag it to give either side
+    # more room. The width is remembered for the next start.
+    handle = ttk.Frame(outer, width=SIDE_HANDLE_WIDTH, cursor='sb_h_double_arrow',
+                       style='Sidebar.TFrame')
+    handle.grid(row=0, column=1, sticky='ns', padx=(2, 0))
+    # A visible grip, so the handle reads as something to drag.
+    grip = ttk.Label(handle, text='⋮', style='Sidebar.TLabel', cursor='sb_h_double_arrow')
+    grip.place(relx=0.5, rely=0.5, anchor='center')
+    w.model_side_handle = handle
+    drag = {}
+
+    def press(event):
+        # Start from what is shown, which a saved width may exceed.
+        drag.update(x=event.x_root, width=side.winfo_width())
+
+    def motion(event):
+        if 'x' not in drag:
+            return
+        w.set_model_side_width(drag['width'] - (event.x_root - drag['x']))
+
+    def release(_event):
+        if drag.pop('x', None) is not None:
+            w.save_models_view_preferences()
+    for widget in (handle, grip):
+        widget.bind('<ButtonPress-1>', press)
+        widget.bind('<B1-Motion>', motion)
+        widget.bind('<ButtonRelease-1>', release)
     # The GPU inspector is independently scrollable on very short/high-DPI
     # windows. Its third bar and the extra-model button are never cut off.
     gpu_scroll=ScrollArea(side)
@@ -612,22 +686,66 @@ def _scroll_frame(parent, w):
     # cards; narrower, it steps aside until the user asks for it (the toggle,
     # or a card's GPU button). ``model_side_pref`` is None while automatic.
     w.model_side_pref = None
+    wrapped = [None]
+
+    def rewrap(force=False):
+        width = max(140, int(side.cget('width')) - SIDE_TEXT_INSET)
+        if force or wrapped[0] != width:
+            wrapped[0] = width
+            rewrap_labels(side, width)
+    # Rows added later (extra installed models) wrap to the panel too.
+    w.rewrap_model_side = lambda: rewrap(force=True)
+
     def place_side(width=None):
         width = outer.winfo_width() if width is None else int(width)
-        wanted = 205 if width < 700 else 240
+        wanted = side_width_for(w.model_side_width, width,
+                                user_sized=w.model_side_user_sized)
         if int(side.cget('width')) != wanted:
             side.configure(width=wanted)
-        roomy = width - wanted >= CATALOG_MIN_WIDTH
+        rewrap()
+        # Shown by itself whenever the narrowest panel still leaves the table
+        # its room; a width the user dragged to is then honoured as it is.
+        roomy = width - SIDE_MIN_WIDTH >= CATALOG_MIN_WIDTH
         show = roomy if w.model_side_pref is None else w.model_side_pref
         if show and not side.winfo_manager():
             side.grid()
+            handle.grid()
         elif not show and side.winfo_manager():
             side.grid_remove()
+            handle.grid_remove()
         if hasattr(w, 'model_side_toggle_text'):
             w.model_side_toggle_text.set('GPU 패널 숨기기 ▸' if show else '◂ GPU 패널 보기')
     w.place_model_side = place_side
+    w.model_side_outer = outer
     outer.bind('<Configure>', lambda event: place_side(event.width), add='+')
     return outer
+
+
+#: GPU · extra-models panel width: default, the narrowest that still reads,
+#: and the widest it may take of the model screen (a share, never all of it).
+SIDE_DEFAULT_WIDTH = 320
+SIDE_MIN_WIDTH = 220
+SIDE_MAX_SHARE = 0.5
+SIDE_HANDLE_WIDTH = 8
+#: Scrollbars and padding between the panel's edge and its wrapped text.
+SIDE_TEXT_INSET = 40
+
+
+def side_width_for(preferred, outer_width, *, user_sized=False):
+    """The panel width to use, between SIDE_MIN_WIDTH and half the screen.
+
+    The default width also gives way to the table: it shrinks (to no less
+    than the minimum) rather than squeeze the tier cards below their width.
+    A width the user dragged to is kept unless the cards would become too
+    narrow to read (CATALOG_DRAG_MIN_WIDTH).
+    """
+    outer_width = int(outer_width)
+    if outer_width <= 1:                       # not laid out yet
+        return int(max(SIDE_MIN_WIDTH, int(preferred)))
+    table = CATALOG_DRAG_MIN_WIDTH if user_sized else CATALOG_MIN_WIDTH
+    widest = min(int(outer_width * SIDE_MAX_SHARE), outer_width - table)
+    widest = max(SIDE_MIN_WIDTH, widest)
+    return int(max(SIDE_MIN_WIDTH, min(int(preferred), widest)))
 
 
 def build(parent, w):

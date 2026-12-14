@@ -274,18 +274,21 @@ class ModelService:
         from core.gpu_memory import detect_gpu_memory
         from integrations.llmfit.client import analyze
         from launcher.models import model_catalog as catalog
-        from services.models.advisor import fit_for
+        from services.models.advisor import fit_for, DEFAULT_CONTEXT
+        local = self.local_gpu_estimates()
         gpu = detect_gpu_memory()
         if gpu is None:
-            return {'gpu': None, 'estimates': {}, 'loaded_tags': [],
+            # Without a GPU reading the bars stay empty, but what a model on
+            # disk would need is still known from its own file.
+            return {'gpu': None, 'estimates': self._estimates(
+                        catalog, local, lambda entry: fit_for(entry.tag, entry.memory_gb)),
+                    'local': local, 'loaded_tags': [],
                     'loaded_known': False, 'llmfit_available': False,
                     'reason': 'NVIDIA GPU 메모리 정보를 확인할 수 없습니다.'}
         capacity = max(0.0, gpu.total_gib - gpu.reserve_gib)
-        result = analyze(context=4096, gpu_capacity_gib=capacity, timeout=12)
-        estimates = {
-            entry.tag: fit_for(entry.tag, entry.memory_gb, result)
-            for entry in catalog.all_entries()
-        }
+        result = analyze(context=DEFAULT_CONTEXT, gpu_capacity_gib=capacity, timeout=12)
+        estimates = self._estimates(
+            catalog, local, lambda entry: fit_for(entry.tag, entry.memory_gb, result))
         loaded_tags = []
         loaded_known = False
         try:
@@ -300,10 +303,74 @@ class ModelService:
         return {
             'gpu': {'total_gib': gpu.total_gib, 'free_gib': gpu.free_gib,
                     'reserve_gib': gpu.reserve_gib, 'budget_gib': gpu.budget_gib},
-            'estimates': estimates, 'loaded_tags': loaded_tags,
+            'estimates': estimates, 'local': local, 'loaded_tags': loaded_tags,
             'loaded_known': loaded_known, 'llmfit_available': result['available'],
             'reason': result.get('reason', ''),
         }
+
+    @staticmethod
+    def _estimates(catalog, local, catalogue_fit):
+        """Catalogue rows (GGUF file > LLMfit > catalogue) plus installed
+        models outside the catalogue, which only their own file can describe."""
+        from services.models.advisor import with_local
+        estimates = {}
+        for entry in catalog.all_entries():
+            name = catalog.find_installed(entry.tag, local)
+            estimates[entry.tag] = with_local(catalogue_fit(entry),
+                                              local.get(name) if name else None)
+        for name, parts in local.items():
+            if catalog.find_installed(name, estimates) is None:
+                estimates[name] = with_local({}, parts)
+        return estimates
+
+    #: A params layer is a few hundred bytes of JSON; refuse anything larger.
+    _MAX_PARAMS_BYTES = 64 * 1024
+
+    def local_gpu_estimates(self):
+        """{installed name: GGUF parts} for every model whose weights are on disk.
+
+        Reads only manifests and the GGUF header of each weights blob (see
+        ``core.models.gguf``). A model whose file is missing, partial or not
+        GGUF is simply absent and keeps its catalogue/LLMfit estimate.
+        """
+        import json
+        from core.models import gguf
+        from launcher.models.model_index import model_layers
+        from services.models.advisor import DEFAULT_CONTEXT
+        root = Path(self.model_dir)
+        blobs = root / 'blobs'
+        result = {}
+        try:
+            layers_by_model = model_layers(root)
+        except OSError:
+            return result
+        for name, layers in layers_by_model.items():
+            weights = [item for item in layers if item['layer'] == 'weights']
+            if len(weights) != 1:
+                continue
+            extra = sum(item['size_bytes'] for item in layers
+                        if item['layer'] == 'projector')
+            context = DEFAULT_CONTEXT
+            for item in layers:
+                if item['layer'] != 'params' or item['size_bytes'] > self._MAX_PARAMS_BYTES:
+                    continue
+                try:
+                    params = json.loads((blobs / item['file_name']).read_text('utf-8'))
+                    if isinstance(params.get('num_ctx'), int) and params['num_ctx'] > 0:
+                        context = params['num_ctx']
+                except (OSError, ValueError, AttributeError):
+                    pass
+            path = blobs / weights[0]['file_name']
+            try:
+                if path.stat().st_size != weights[0]['size_bytes']:
+                    continue                       # still downloading or damaged
+                parts = gguf.estimate(weights[0]['size_bytes'], gguf.cached_metadata(path),
+                                      context=context, extra_bytes=extra)
+            except (OSError, gguf.GgufError):
+                continue
+            parts['model_context'] = context
+            result[name] = parts
+        return result
 
     def current_stack(self, *, free_gb=None, installed=None):
         """What each role would actually load right now, and whether it is here.

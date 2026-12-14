@@ -25,6 +25,7 @@ from .tools_view import ToolsController
 from .models_view import (ModelAccordion, CatalogColumns, CatalogMatrix, MatrixCell, OptionsRow,
                           model_display_name, catalog_view_key)
 from .model_groups import group_catalog, search_text, matches_filter
+from services.models.advisor import DEFAULT_CONTEXT as DEFAULT_GPU_CONTEXT
 from .widgets import ScrollArea
 
 
@@ -944,12 +945,13 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         self._gpu_advisor_snapshot = snapshot
         self.update_gpu_advisor_view()
 
-    def inspect_model(self, tag):
+    def inspect_model(self, tag, *, reveal=True):
         self._gpu_inspected_model = str(tag)
         self.update_gpu_advisor_view()
         # A card's GPU button must show its answer even where the panel had
-        # stepped aside for a narrow window.
-        if hasattr(self, 'place_model_side') and not self.model_side_visible():
+        # stepped aside for a narrow window. Ticking a checkbox only updates
+        # the panel; it does not push it open.
+        if reveal and hasattr(self, 'place_model_side') and not self.model_side_visible():
             self.model_side_pref = True
             self.place_model_side()
 
@@ -962,10 +964,58 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         self.model_side_pref = not self.model_side_visible()
         self.place_model_side()
 
+    def set_model_side_width(self, width, *, fit=True):
+        """Resize the GPU panel. ``fit`` (dragging) keeps the stored width to
+        what the window can show now; a saved width (``fit=False``) is kept
+        as it was and only fitted when placed, so a smaller window at start
+        does not shrink the user's choice for good."""
+        from .models_view import side_width_for, SIDE_MIN_WIDTH
+        outer = getattr(self, 'model_side_outer', None)
+        self.model_side_user_sized = True
+        self.model_side_width = (side_width_for(
+            width, outer.winfo_width() if outer is not None else 0, user_sized=True)
+            if fit else max(SIDE_MIN_WIDTH, int(width)))
+        self.place_model_side()
+
+    def gpu_context_tokens(self):
+        from .models_view import GPU_CONTEXTS
+        label = self.gpu_context.get() if hasattr(self, 'gpu_context') else ''
+        return dict(GPU_CONTEXTS).get(label, DEFAULT_GPU_CONTEXT)
+
+    def gpu_context_changed(self):
+        self.update_gpu_advisor_view()
+        self.save_models_view_preferences()
+
+    def load_models_view_preferences(self):
+        def apply(prefs):
+            from .models_view import context_label
+            if isinstance(prefs.get('side_width'), int):
+                self.set_model_side_width(prefs['side_width'], fit=False)
+            if isinstance(prefs.get('context'), int) and prefs['context'] > 0:
+                self.gpu_context.set(context_label(prefs['context']))
+                self.update_gpu_advisor_view()
+        self.run_task('models.prefs', self.services.settings.models_view_preferences,
+                      apply, mutate=False, announce=False)
+
+    def save_models_view_preferences(self):
+        """Remember panel width and context, once the user stops changing them."""
+        pending = getattr(self, '_models_prefs_job', None)
+        if pending:
+            try: self.root.after_cancel(pending)
+            except tk.TclError: pass
+        def save():
+            self._models_prefs_job = None
+            values = {'side_width': int(self.model_side_width),
+                      'context': int(self.gpu_context_tokens())}
+            self.run_task('models.prefs.save',
+                          lambda: self.services.settings.set_models_view_preferences(values),
+                          lambda _result: None, mutate=False, announce=False)
+        self._models_prefs_job = self.root.after(600, save)
+
     def update_gpu_advisor_view(self):
         if not hasattr(self, 'gpu_bars'):
             return
-        from services.models.advisor import fit_for, projection
+        from services.models.advisor import fit_for, projection, with_local
         snapshot = self._gpu_advisor_snapshot or {}
         tag = self._gpu_inspected_model
         self.gpu_selected_model.set(
@@ -974,6 +1024,11 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         estimate = snapshot.get('estimates', {}).get(tag)
         if estimate is None:
             estimate = fit_for(tag, self.services.models.catalog_memory_gb(tag))
+        context = self.gpu_context_tokens()
+        # A model on disk is re-estimated for the chosen context from its own
+        # GGUF numbers; nothing is read again.
+        estimate = with_local(estimate, estimate.get('local'), context)
+        self.gpu_breakdown.set(self.gpu_breakdown_text(tag, estimate, context))
         loaded = {str(name).casefold() for name in snapshot.get('loaded_tags', ())}
         same = bool(snapshot.get('loaded_known') and tag and tag.casefold() in loaded)
         values = projection(snapshot.get('gpu'), estimate, same_model_loaded=same)
@@ -982,13 +1037,17 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
             for bar, variable in self.gpu_bars.values():
                 bar.configure(value=0)
                 variable.set('알 수 없음')
+            # Without a GPU reading there is nothing to compare against, but the
+            # model's own need is still worth stating.
+            need = estimate.get('need_gib')
+            if need:
+                self.gpu_bars['model'][1].set(f'약 {need:.1f}GiB')
             self.gpu_fit_note.set('GPU 정보가 없어 기존 메모리 추정값을 유지합니다.')
             return
         total = values['total_gib']
         self.gpu_hardware_line.set(
             f"VRAM {total:.1f} GiB · 남음 {values['free_gib']:.1f} GiB"
-            + (' · LLMfit 사용' if snapshot.get('llmfit_available')
-               else ' · 카탈로그 근사'))
+            + (' · LLMfit 연결됨' if snapshot.get('llmfit_available') else ''))
         for key, amount, pct in (
             ('used', values['used_gib'], values['used_pct']),
             ('model', values['need_gib'], values['need_pct']),
@@ -1012,7 +1071,7 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         elif same:
             note = 'Ollama에 이미 적재된 모델: GPU 사용량을 중복 합산하지 않습니다.'
         else:
-            origin = 'LLMfit' if estimate['source'] == 'llmfit' else '카탈로그 근사'
+            origin = {'llmfit': 'LLMfit', 'gguf': 'GGUF 파일'}.get(estimate['source'], '카탈로그 근사')
             mode = estimate.get('mode')
             run = (' · GPU 실행' if mode == 'gpu' else
                    ' · CPU 오프로딩 가능' if mode in ('offload','cpu') else '')
@@ -1022,6 +1081,27 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
             if not snapshot.get('loaded_known'):
                 note += ' · Ollama 적재 상태 미확인'
         self.gpu_fit_note.set(note + '\n실제 점유량은 컨텍스트와 다른 앱 사용량에 따라 달라집니다.')
+
+    @staticmethod
+    def gpu_breakdown_text(tag, estimate, context):
+        """Where the selected model's figure comes from, in one or two lines."""
+        from .models_view import context_label
+        if not tag:
+            return ''
+        if estimate.get('source') == 'gguf':
+            used = estimate.get('context') or context
+            text = (f"가중치 {estimate['weights_gib']:.1f} + KV 캐시 {estimate['kv_gib']:.1f}"
+                    f" ({context_label(used)}) + 실행 버퍼 {estimate['runtime_gib']:.1f} GiB"
+                    ' · 설치된 GGUF 파일 기준')
+            if estimate.get('max_context') and used < context:
+                text += f" · 이 모델 최대 {context_label(estimate['max_context'])}"
+            return text
+        if estimate.get('source') == 'llmfit':
+            return (f"LLMfit 추정 ({context_label(DEFAULT_GPU_CONTEXT)} 기준)"
+                    ' · 받으면 파일 기준으로 컨텍스트별 계산')
+        if estimate.get('need_gib') is not None:
+            return '카탈로그 근사치 · 받으면 파일 기준으로 컨텍스트별 계산'
+        return ''
 
     # ── model screen: catalog selection ──────────────────────────────────
     def refresh_installed_summary(self):
@@ -1085,7 +1165,7 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         for model in rows:
             frame=ttk.Frame(body,padding=(3,5))
             frame.pack(fill='x',pady=2)
-            ttk.Label(frame,text=model_display_name(model['tag'],limit=23),
+            ttk.Label(frame,text=model_display_name(model['tag'],limit=32),
                       style='Manage.Card.TLabel',wraplength=165).pack(anchor='w')
             ttk.Label(frame,text=model['status'],style='Muted.TLabel',
                       wraplength=165).pack(anchor='w')
@@ -1093,6 +1173,7 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
             ttk.Label(frame,text='조회 전용 · 삭제 불가',style='Muted.TLabel',
                       wraplength=165).pack(anchor='w')
         self.uncatalogued_panel.bind_content()
+        if hasattr(self,'rewrap_model_side'):self.rewrap_model_side()
 
     def refresh_external_store_settings(self):
         if not hasattr(self,'external_store_summary'):
@@ -1142,6 +1223,7 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
             self.show_stack(stack)
         self.run_task('models.overview',self.services.models.overview,display,mutate=False)
         self.refresh_gpu_advisor()
+        self.load_models_view_preferences()
 
     def load_catalog(self):
         self.run_task('models.catalog',self.services.models.catalog,self.show_catalog,mutate=False)
@@ -1308,7 +1390,7 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         for tag in catalog['extra_installed']:
             row=ttk.Frame(self.uncatalogued_managed_body,padding=(3,5))
             row.pack(fill='x',pady=2)
-            ttk.Label(row,text=model_display_name(tag,limit=23),
+            ttk.Label(row,text=model_display_name(tag,limit=32),
                       style='Manage.Card.TLabel',wraplength=162).pack(anchor='w')
             ttk.Button(row,text='GPU에서 보기',command=lambda t=tag:self.inspect_model(t)).pack(anchor='w')
             var=tk.BooleanVar(master=self.root,
@@ -1333,6 +1415,7 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         self._catalog_pack_order=self._snapshot_card_order()
         self.choice_scroller.bind_content()
         self.uncatalogued_panel.bind_content()
+        if hasattr(self,'rewrap_model_side'):self.rewrap_model_side()
         # A refresh keeps whatever the user is searching for.
         self.apply_catalog_filter(scroll=False)
 
@@ -1496,8 +1579,10 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         label=ttk.Label(card,textvariable=state_text,style='Model.StateMissing.TLabel',
                         justify='center')
         label.pack(in_=choice_row,side='right',padx=(6,0))
+        # Choosing a model also shows what it would take on the GPU.
         box=ttk.Checkbutton(card,text=choice_label,variable=var,
-                            command=self.update_choice_summary,
+                            command=lambda t=tag:(self.update_choice_summary(),
+                                                  self.inspect_model(t,reveal=False)),
                             style='Card.TCheckbutton')
         box.pack(in_=choice_row,side='left')
         self.choice_status_labels.setdefault(tag,[]).append(label)
