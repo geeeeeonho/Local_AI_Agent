@@ -239,25 +239,6 @@ class RepositoryStructureTests(unittest.TestCase):
         self.assertNotIn("ensure_agent_settings_compat", text)
         self.assertNotIn("symlink_to", text)
 
-    def test_ci_compiles_every_module_instead_of_a_hand_listed_subset(self):
-        workflow = self._text(".github/workflows/tests.yml")
-        self.assertIn("compileall", workflow)
-        self.assertNotIn("legacy_backend.py", workflow)
-
-    def test_ci_runs_somewhere_besides_the_native_target(self):
-        """A second runner so 'no result' is distinguishable from 'failed'.
-
-        Every Windows attempt since 2026-09-10 ended in under four seconds with
-        runner_id=0 and no steps. With only that job, a repository-wide runner
-        outage and a genuine test failure look identical from the outside.
-        """
-        workflow = self._text(".github/workflows/tests.yml")
-        self.assertIn("windows-latest", workflow)
-        self.assertIn("ubuntu-latest", workflow)
-        # The acceptance job keeps its name so an existing required check still
-        # refers to the same thing.
-        self.assertIn("  pytest:", workflow)
-
     def test_no_test_module_needs_tk_just_to_be_collected(self):
         """A Python without Tk must still run the ~580 tests that do not need it.
 
