@@ -104,6 +104,9 @@ def test_cards_are_three_lines_and_the_note_moves_under_the_size_when_narrow(ui)
     w.root.wm_geometry('1500x1000')
     open_models(w)
     w.model_tabs.select(w.model_pages['choose'])
+    # 오른쪽 GPU 패널이 폭을 나눠 쓰면 카드가 좁아진다: 넓은 카드를 보려고 패널을 접는다.
+    w.model_side_pref = False
+    w.place_model_side()
     pump(w)
     tag = 'devstral-small-2:24b'
     note = next(m['note'] for m in w._catalog['models'] if m['tag'] == tag)
