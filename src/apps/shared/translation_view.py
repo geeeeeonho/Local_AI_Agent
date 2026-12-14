@@ -8,7 +8,8 @@ from tkinter import ttk
 from services.tools.languages import SOURCE_LABELS, TARGET_LABELS, LANGUAGES as _ALL
 
 CODES={item.label:item.code for item in _ALL if item.target}
-from .widgets import note, text_box, set_text, status_line, ScrollArea, wrap_to_parent
+from .widgets import FoldGroup, note, text_box, set_text, status_line, ScrollArea, wrap_to_parent
+from .glossary_editor import GlossaryEditor
 
 KINDS={'자동 감지':'auto','일반 문서':'general','소설':'novel','대본 / 대사':'script',
        '자막':'subtitle','코드 포함 문서':'code','구조화 데이터':'structured'}
@@ -29,6 +30,11 @@ def _variables(w):
     w.translation_keep_failed=tk.BooleanVar(master=w.root,value=True)
     w.translation_precise=tk.BooleanVar(master=w.root,value=False)
     w.translation_shared=tk.BooleanVar(master=w.root,value=True)
+    w.translation_auto_term_review=tk.BooleanVar(master=w.root,value=False)
+    w.translation_translate_name=tk.BooleanVar(master=w.root,value=False)
+    w.translation_translate_dirs=tk.BooleanVar(master=w.root,value=False)
+    # 파일을 고를 때마다 정한다: 자막·영상·음성·폴더는 켬, 일반 문서는 끔(저장하지 않는 파일별 선택)
+    w.translation_main_name=tk.BooleanVar(master=w.root,value=True)
     w.translation_progress=tk.DoubleVar(master=w.root,value=0)
     w.translation_status=tk.StringVar(master=w.root,value='번역할 파일이나 폴더를 선택하세요.')
 
@@ -77,7 +83,9 @@ def build(parent,w,toolbar=None):
         return frame
 
     # 기본: 고르기만 하면 된다. 결과는 원본 옆에 자동으로 만든다.
-    basic=ttk.LabelFrame(body,text='번역할 파일 또는 폴더',padding=12);basic.pack(fill='x',pady=(0,8))
+    # 구획마다 접을 수 있고, 접은 상태는 다음에도 기억한다(실행 단추·진행률은 위에 늘 보인다).
+    folds=w.translation_folds=FoldGroup(on_change=w.translation_folds_changed)
+    basic=folds.add(body,'source','번역할 파일 또는 폴더').body
     pick=ttk.Frame(basic);pick.pack(fill='x')
     ttk.Button(pick,text='파일 선택…',style='Accent.TButton',command=w.choose_translation_file).pack(side='left')
     ttk.Button(pick,text='폴더 선택…',command=w.choose_translation_folder).pack(side='left',padx=(6,8))
@@ -100,7 +108,7 @@ def build(parent,w,toolbar=None):
     w.translation_advanced_button=ttk.Button(body,text='고급 설정 ▸',command=w.toggle_translation_advanced)
     w.translation_advanced_button.pack(anchor='w',pady=(0,6))
     advanced=ttk.Frame(body);w.translation_advanced=advanced
-    options=ttk.LabelFrame(advanced,text='번역 방식',padding=12);options.pack(fill='x',pady=(0,8))
+    options=folds.add(advanced,'method','번역 방식').body
     for label,variable,values in (('원문 언어',w.translation_source_language,SOURCE_LABELS),
                                   ('콘텐츠 유형',w.translation_kind,tuple(KINDS)),
                                   ('번역 목적',w.translation_style,tuple(STYLES))):
@@ -114,29 +122,51 @@ def build(parent,w,toolbar=None):
     _check(options,'폴더 전체를 한 작품으로 번역',w.translation_shared,
            '폴더를 고른 경우: 용어·인물·문체를 모든 파일이 공유하고, 이름 순서(1장→2장→10장)로 앞 파일의 '
            '줄거리를 이어받습니다. 서로 관계없는 파일 묶음이면 끄세요.')
+    _check(options,'번역본을 원본 이름으로 저장',w.translation_main_name,
+           '번역본이 원본 파일 이름을 쓰고, 원본은 "이름.<원문 언어>.확장자"(모르면 .og)로 이름을 바꿔 보관합니다. '
+           '영상·음성은 번역 자막이 "영상.srt", 원어 자막이 "영상.<원어>.srt"가 됩니다. '
+           '자막·영상·음성 파일과 폴더를 고르면 켜지고 일반 문서는 꺼집니다.')
+    _check(options,'파일 이름도 번역',w.translation_translate_name,
+           '결과 파일 이름을 번역합니다(예: 霧の旧市街.json → 안개의 구시가지.json). 이름 속 번호·코드는 그대로 두고, '
+           '폴더는 파일 이름만 바꿉니다(하위 폴더 이름은 그대로). 켜면 "번역본을 원본 이름으로 저장"은 '
+           '일반 파일에 쓰지 않고 원본은 그대로 둡니다.')
+    _check(options,'폴더 이름도 번역',w.translation_translate_dirs,
+           '폴더를 고른 경우: 결과 폴더("폴더명.ko") 안의 하위 폴더 이름도 번역합니다. 원본 폴더는 그대로 둡니다. '
+           '영상·음성은 결과 폴더에 사본(이름 번역을 켜면 번역 이름)과 자막을 함께 둡니다.')
     _check(options,'중단한 번역 이어하기',w.translation_resume,'같은 파일·설정이면 완료한 부분부터 다시 시작합니다.')
     _check(options,'실패한 구간은 원문 유지',w.translation_keep_failed,
            '끝까지 검증을 통과하지 못한 줄만 원문으로 두고 계속합니다. 완료 후 줄 번호를 알려 줍니다.')
-    _check(options,'정밀 모드 (느림)',w.translation_precise,'추론(thinking)을 지원하는 모델에서 관용구·뉘앙스를 더 검토합니다.')
+    _check(options,'정밀 모드 (느림)',w.translation_precise,
+           '추론(thinking)을 지원하는 모델에서 모든 줄의 관용구·뉘앙스를 더 검토합니다. 끄더라도 최종 검수에 걸린 '
+           '줄은 추론으로 다시 번역합니다.')
     _check(options,'[지문]도 번역',w.translation_stage,'대본의 [괄호 지문] 줄도 번역합니다.')
-    glossary=ttk.LabelFrame(advanced,text='고정 용어집',padding=12);glossary.pack(fill='x',pady=(0,8))
+    _check(options,'번역 후 AI 용어 검토 자동 진행 (느림)',w.translation_auto_term_review,
+           '번역을 시작하기 전에 정한 용어(인명·지명 등)를 원문과 함께 추론(thinking) 모드로 검토해 고친 뒤 번역하고, '
+           '번역 중 새로 생긴 용어는 끝난 뒤 검토해 그 용어가 든 줄만 다시 번역합니다. 바꾼 용어는 [용어 사전 수정] 탭에 '
+           '"적용됨"으로 표시됩니다.')
+    glossary=folds.add(advanced,'glossary','고정 용어집').body
     note(glossary,'한 줄에 "원문 = 번역". 인명·핵심 용어는 반드시 이 번역을 씁니다. 예: 佐藤 = 사토')
-    w.translation_glossary_text=text_box(glossary,height=3,expand=False)
+    w.translation_glossary_text=text_box(glossary,height=6,expand=False,scroll=True)
     w.translation_glossary_text.configure(state='normal')   # 사용자가 입력하는 칸
 
-    notebook=ttk.Notebook(body);notebook.pack(fill='x',pady=(0,6))
+    preview=folds.add(body,'preview','미리보기 · 검토',padding=6,pady=(0,6))
+    notebook=ttk.Notebook(preview.body);notebook.pack(fill='x')
     original=ttk.Frame(notebook);translated=ttk.Frame(notebook);memory=ttk.Frame(notebook)
     notebook.add(original,text='원본');notebook.add(translated,text='번역본')
     notebook.add(memory,text='문서 메모리 · 검토')
-    w.translation_source_text=text_box(original,height=12)
-    w.translation_result_text=text_box(translated,height=12)
-    w.translation_memory_text=text_box(memory,height=12)
+    terms=ttk.Frame(notebook,padding=8);notebook.add(terms,text='용어 사전 수정')
+    w.translation_terms_editor=GlossaryEditor(terms,w.root,on_apply=w.apply_translation_terms,
+                                              on_review=w.review_translation_terms)
+    w.translation_source_text=text_box(original,height=12,scroll=True)
+    w.translation_result_text=text_box(translated,height=12,scroll=True)
+    w.translation_memory_text=text_box(memory,height=12,scroll=True)
     w.translation_tabs=notebook
-    w.translation_tabs_widget=notebook
+    w.translation_tabs_widget=preview.frame      # 고급 설정은 이 구획 앞에 펼친다
     set_text(w.translation_source_text,'선택한 파일의 앞부분(폴더는 파일 목록)이 표시됩니다.')
     set_text(w.translation_result_text,'번역 결과가 표시됩니다.')
     set_text(w.translation_memory_text,'번역을 완료하면 요약·문체·용어집과 검토가 필요한 줄을 보여 줍니다.')
-    for variable in (w.translation_path,w.translation_language,w.translation_output,w.translation_model):
+    for variable in (w.translation_path,w.translation_language,w.translation_output,w.translation_model,
+                     w.translation_main_name,w.translation_translate_name):
         variable.trace_add('write',lambda *_:w.update_translation_destination())
     w.update_translation_destination()
     scroller.bind_content()

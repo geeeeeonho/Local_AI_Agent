@@ -163,6 +163,13 @@ class ThemeController:
                 if tag in tags:
                     widget.tag_configure(tag, foreground=getattr(self.palette, tags[tag]))
 
+    def tag_colors(self, widget, **roles):
+        """Text 위젯의 글자 태그 색을 팔레트 역할로 정한다(테마를 바꾸면 함께 바뀐다).
+        예: tag_colors(log, alert='danger', success='success')"""
+        self._tags.setdefault(widget, {}).update(roles)
+        for tag, role in roles.items():
+            widget.tag_configure(tag, foreground=getattr(self.palette, role))
+
     def refresh(self, widget=None):
         """Restyle existing/new panels on Tk's thread without touching contents."""
         widget = self.root if widget is None else widget
@@ -203,9 +210,20 @@ class ThemeController:
                         padding=(12, 9), borderwidth=0, focuscolor=p.manage)
         style.map('Manage.Accordion.TButton',
                   background=[('active', p.hover), ('focus', p.hover)])
+        # 접는 구획의 제목(LabelFrame 테두리 위): 배경과 같은 색, 굵은 글자, 누르면 접힘/펼침.
+        style.configure('Fold.TButton', anchor='w', background=p.bg, foreground=p.fg,
+                        font=('Segoe UI', 10, 'bold'), padding=(4, 1), borderwidth=0, focuscolor=p.chat)
+        style.map('Fold.TButton', background=[('active', p.hover), ('focus', p.hover)])
         style.configure('Manage.AccordionSmall.TButton', anchor='w',
                         background=p.surface, foreground=p.fg,
                         padding=(10, 6), borderwidth=0, focuscolor=p.manage)
+        # A role's options toggle: a small inline control, not a section bar.
+        style.configure('Manage.Toggle.TButton', anchor='w',
+                        background=p.manage_soft, foreground=p.fg,
+                        font=('Segoe UI', 9), padding=(6, 2), borderwidth=0,
+                        focuscolor=p.manage)
+        style.map('Manage.Toggle.TButton',
+                  background=[('active', p.hover), ('focus', p.hover)])
         style.map('Manage.AccordionSmall.TButton',
                   background=[('active', p.hover), ('focus', p.hover)])
         style.configure('Nav.TButton', anchor='w', background=p.sidebar, padding=(12, 6),
@@ -247,6 +265,17 @@ class ThemeController:
         style.map('Accent.TButton', background=[('disabled', p.surface), ('active', p.chat_soft)],
                   foreground=[('disabled', p.muted), ('active', p.chat)])
         style.configure('Danger.TButton', foreground=p.danger)
+        # 진행 방식 고르기(대본 맞추기 ①·②): 고르기 전에는 테두리 단추, 고른 방식은 채운 단추.
+        style.configure('Mode.TButton', background=p.bg, foreground=p.fg, anchor='w', padding=(12, 8),
+                        borderwidth=1, relief='solid', bordercolor=p.border, lightcolor=p.bg, darkcolor=p.bg,
+                        font=('Segoe UI', 10, 'bold'))
+        style.map('Mode.TButton', background=[('active', p.hover), ('focus', p.hover)],
+                  bordercolor=[('active', p.chat), ('focus', p.chat)])
+        style.configure('Mode.Selected.TButton', background=p.chat, foreground=p.solid_ink, anchor='w',
+                        padding=(12, 8), borderwidth=1, relief='solid', bordercolor=p.chat, lightcolor=p.chat,
+                        darkcolor=p.chat, font=('Segoe UI', 10, 'bold'))
+        style.map('Mode.Selected.TButton', background=[('active', p.chat_soft)], foreground=[('active', p.chat)])
+        style.configure('Mode.TLabel', foreground=p.chat, font=('Segoe UI', 10, 'bold'))
         style.configure('TEntry', fieldbackground=p.input, foreground=p.fg,
                         insertcolor=p.fg, padding=7)
         style.configure('TCombobox', fieldbackground=p.input, background=p.surface, foreground=p.fg, padding=7)
@@ -270,11 +299,22 @@ class ThemeController:
         # Failures need to be legible as failures, not one more muted line.
         # Installation state is independent of the desired checkbox state.
         # The four labels retain their meaning in both light and dark themes.
+        # The state sits beside the checkbox as a filled badge, and a card whose
+        # model is on disk or about to change gets a border in the same colour:
+        # a faint line of coloured text above the name was easy to miss, and
+        # "installed and kept" looked the same as "installed, about to go".
         for state, ink in (('Installed', p.success), ('Missing', p.muted),
                            ('Install', p.info), ('Remove', p.danger)):
+            filled = state != 'Missing'
             style.configure('Model.State' + state + '.TLabel',
-                            background=p.manage_soft, foreground=ink,
-                            font=('Segoe UI', 9, 'bold'))
+                            background=ink if filled else p.manage_soft,
+                            foreground=p.solid_ink if filled else ink,
+                            font=('Segoe UI', 9, 'bold'), padding=(6, 1))
+            style.configure('Model.Card' + state + '.TFrame', background=p.manage_soft,
+                            bordercolor=ink if filled else p.border,
+                            lightcolor=ink if filled else p.border,
+                            darkcolor=ink if filled else p.border,
+                            borderwidth=2 if filled else 1, relief='solid')
         style.configure('Model.SummaryRemove.TLabel', background=p.bg,
                         foreground=p.danger, font=('Segoe UI', 12, 'bold'))
         style.configure('Manage.Details.TButton', anchor='w',
@@ -283,6 +323,7 @@ class ThemeController:
         style.map('Manage.Details.TButton',
                   background=[('active',p.hover)],foreground=[('active',p.fg)])
         style.configure('Alert.TLabel', foreground=p.danger)
+        style.configure('Success.TLabel', foreground=p.success, font=('Segoe UI', 9, 'bold'))
         # A readiness line has three states and they have to be told apart at a
         # glance; "the button is no longer greyed out" is not a signal anyone
         # notices while looking at a log.

@@ -8,7 +8,11 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-SUPPORTED = frozenset({'.txt', '.json', '.md', '.markdown', '.srt', '.vtt'})
+from . import bilingual, encodings, xlsx
+
+SUPPORTED = frozenset({'.txt', '.json', '.md', '.markdown', '.srt', '.vtt', '.csv', '.tsv', '.xlsx'})
+TABLES = frozenset({'.csv', '.tsv', '.xlsx'})
+WORKBOOK = 'xlsx'      # read_source가 돌려주는 '인코딩': 본문은 통합 문서의 보기 텍스트(core.tools.xlsx)
 TYPES = frozenset({'auto', 'general', 'novel', 'script', 'subtitle', 'code', 'structured'})
 MAX_SOURCE_BYTES = 32 * 1024 * 1024
 MAX_UNIT_CHARS = 1400
@@ -44,7 +48,8 @@ PROTECT = re.compile(
     r'(?<![A-Za-z0-9_-])[A-Z]{1,6}-\d+[A-Z0-9-]*(?![A-Za-z0-9_-])|'
     # 설정·시스템 값: archive_session=MK-04, status=PENDING_REVIEW, mode="fast"
     # 값은 ASCII 식별자 문자까지만(전각 쉼표·한중일 글자가 이어져도 삼키지 않는다)
-    r'(?<![A-Za-z0-9_.-])[A-Za-z_][A-Za-z0-9_.-]*=(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|[A-Za-z0-9_.:/@+%-]+)|'
+    # 문장 끝의 마침표·쌍점은 값에 넣지 않는다(번역문이 'LW-19。'를 'LW-19.'로 끝맺어도 같은 값).
+    r'(?<![A-Za-z0-9_.-])[A-Za-z_][A-Za-z0-9_.-]*=(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|[A-Za-z0-9_.:/@+%-]*[A-Za-z0-9_/@+%-])|'
     # 치환 토큰과 RPG Maker 인자: %%TOKEN%%  %1 %2  printf %0.3f %-5d
     r'%%[A-Za-z_]\w*%%|(?<![A-Za-z0-9%])%\d+(?![\d$.A-Za-z])|'
     r'`[^`\r\n]+`|'
@@ -56,14 +61,28 @@ PROTECT = re.compile(
     r'(?<![\w:/@.]):[A-Za-z_]\w*(?!:)|</?\d+\s*/?>|'
     # Markdown 링크/이미지 대상: [글자](대상 "제목") 과 참조형 [글자][id]
     r'(?<=\])\((?:[^()\s]|\([^()\s]*\))+(?:\s+"[^"\r\n]*")?\)|(?<=\])\[[^\[\]\r\n]{1,60}\]|'
-    r'https?://[^\s<>\])]+|'
+    # 끝의 문장부호와 바로 붙은 한글(번역문 조사: '…/help에')은 주소가 아니다.
+    r'https?://[^\s<>\])가-힣]*[^\s<>\]).,;:!?。、，；：！？가-힣]|'
     # 자막 서식 태그 {\an8} {\i1}
     r'\{\\[^{}\r\n]*\}|'
     r'\{\{[^{}\r\n]+\}\}|\$\{[^{}\r\n]+\}|(?<!\{)\{[\w.:-]+\}(?!\})|'
     r'%\([\w.:-]+\)[sdif]|(?<!%)%(?:\d+\$)?[-+ #0]*\d*(?:\.\d+)?[sdifeEgGxXu](?![A-Za-z])|'
     r'<\/?[A-Za-z][^<>\r\n]*>|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|'
     r'&(?:[A-Za-z][\w]+|#(?:\d+|x[\da-fA-F]+));|'
-    r'(?:[A-Za-z]:\\|\.\.?/)[\w.\\/\-]+', re.UNICODE)
+    r'(?:[A-Za-z]:\\|\.\.?/)(?:(?![가-힣])[\w.\\/\-])*(?:(?![가-힣])[\w\\/\-])|'
+    # 비밀번호·코드명·좌석/게이트 번호처럼 글자 뒤에 숫자가 붙은 낱말: X7-Delta R2-D2 hunter2 B12 PS5
+    # (음역하면 'X7-델타'처럼 값이 바뀐다). 서수 1st·단위 5km·Q3·A4처럼 숫자로 시작하거나 두 글자인
+    # 말은 번역될 수 있으므로 넣지 않는다. 경계는 ASCII로 판단해 'X7-Deltaを'도 잡는다.
+    r'(?<![A-Za-z0-9_@./\\-])(?=[A-Za-z0-9-]{3})[A-Za-z]+\d[A-Za-z0-9]*(?:-[A-Za-z0-9]+)*'
+    r'(?![A-Za-z0-9_@\\-]|\.[A-Za-z0-9])', re.UNICODE)
+# 자막의 시각 표기(6:45, 18:30, 1:02:03)는 원문 그대로 둔다: 자막 줄이 짧게 유지되고 '오후 6시'처럼
+# 원문에 없는 오전·오후를 지어내는 일이 없다. 큐 시간 줄(00:00:01,000 -->)은 애초에 번역 대상이 아니다.
+CLOCK_TIME = re.compile(r'(?<![\d:.,])\d{1,2}:\d{2}(?::\d{2})?(?![\d:]|[.,]\d)')
+
+
+def keeps_clock_times(doc) -> bool:
+    """자막 문서인가(시각 표기를 원문 그대로 보호할 대상)."""
+    return doc.suffix in ('.srt', '.vtt') or doc.selected == 'subtitle'
 # ICU MessageFormat({n, plural, one {...} other {...}}): 뼈대(머리·선택자·닫는 괄호·#)만 보호하고
 # 안쪽 문장은 번역한다. 선택자(one/other/male…)를 번역하면 메시지가 깨진다.
 ICU_HEADER = re.compile(r'\{\s*\w+\s*,\s*(?:plural|select|selectordinal)\s*,')
@@ -186,6 +205,12 @@ class Segment:
     # 모델에 함께 보낼 문맥(구조에서 얻은 것): JSON 대사의 화자, 아이템·퀘스트 등 소속 항목 이름
     speaker: str = ''
     section: str = ''
+    # 원문·번역 칸 짝: start~end(번역 칸)에 text(옆 원문 칸)의 번역을 쓴다. 값은 그 칸의 기존 내용.
+    # None이면 제자리 번역(start~end의 원문을 번역문으로 바꾼다).
+    replaces: str | None = None
+    # CSV/TSV 칸: 구분자(쓸 때 필요한 만큼 따옴표로 감싼다)와 원래 따옴표로 감싸져 있었는지
+    cell: str = ''
+    quoted: bool = False
 
 
 @dataclass(frozen=True)
@@ -208,7 +233,7 @@ class Piece:
 
 def detect(source: str, suffix: str) -> str:
     suffix = suffix.lower()
-    if suffix == '.json':
+    if suffix == '.json' or suffix in TABLES:
         return 'structured'
     lines = []
     for match in NONBLANK_LINE.finditer(source):
@@ -399,8 +424,16 @@ def _plain(source: str, suffix: str, stage: bool, kind: str, labels=None) -> lis
 
 def _json_skip(key: str, value: str) -> bool:
     """번역하면 프로그램 동작이 바뀔 수 있는 JSON 문자열 값인지 판단한다."""
-    if key.lower() in SAFE_JSON_KEYS or SAFE_JSON_KEY_SUFFIX.search(key):
-        return True
+    return _key_skip(key) or _value_skip(value)
+
+
+def _key_skip(key: str) -> bool:
+    """식별자·경로·설정 성격의 키(칸 이름)."""
+    return key.lower() in SAFE_JSON_KEYS or bool(SAFE_JSON_KEY_SUFFIX.search(key))
+
+
+def _value_skip(value: str) -> bool:
+    """글자가 없거나 식별자·코드처럼 생긴 값."""
     value = value.strip()
     if not any(x.isalpha() for x in value):
         return True
@@ -408,8 +441,9 @@ def _json_skip(key: str, value: str) -> bool:
 
 
 class _JSON:
-    def __init__(self, source):
+    def __init__(self, source, target=''):
         self.source, self.decoder, self.result = source, json.JSONDecoder(), []
+        self.target = target      # 번역 언어 코드: {"jp": …, "ko": ""} 에서 채울 칸을 고른다
         self.labels = []          # 객체마다 이름표(name/title/displayName) — 안쪽 문장의 소속 문맥
         self.speaker = ''         # RPG Maker: 직전 101(대화 시작)의 화자
 
@@ -426,6 +460,7 @@ class _JSON:
             pos = self.space(pos + 1)
             code, parameters = None, None
             self.labels.append('')
+            first, fields = len(self.result), []
             while source[pos] != '}':
                 name, pos = self.decoder.raw_decode(source, pos)
                 pos = self.space(pos)
@@ -438,7 +473,9 @@ class _JSON:
                         literal, _end = self.decoder.raw_decode(source, self.space(pos + 1))
                         code = literal if isinstance(literal, int) and not isinstance(literal, bool) else None
                     value_start = self.space(pos + 1)
+                    begin = len(self.result)
                     pos = self.value(pos + 1, str(name))
+                    fields.append((str(name), value_start, pos, begin, len(self.result)))
                     if name in LABEL_KEYS and source[value_start] == '"':
                         label = json.loads(source[value_start:pos])
                         if isinstance(label, str) and label.strip():
@@ -456,6 +493,8 @@ class _JSON:
                     self.speaker = names[0].strip()[:40] if names else ''
                 elif code == 0:                # 이벤트 명령 목록 끝: 화자 초기화
                     self.speaker = ""
+            if len(fields) >= 2:
+                self.pair(fields, first)
             return pos + 1
         if source[pos] == '[':
             pos = self.space(pos + 1)
@@ -475,6 +514,51 @@ class _JSON:
                 raise ValueError('Document contains too many JSON string values')
         return end
 
+
+    def pair(self, fields, first):
+        """한 객체 안의 원문 → 번역 칸 짝({"Original": "…", "Translate": ""}): 원문은 그대로 두고
+        번역 칸에 원문의 번역을 쓴다. 이미 번역이 들어 있는 칸은 원문·번역 모두 건드리지 않는다."""
+        source = self.source
+        # 문자열·null 값만 짝 후보(객체·배열·숫자 칸은 이름이 맞아도 번역 칸이 아니다)
+        names = [name if source[start] == '"' or source.startswith('null', start) else ''
+                 for name, start, _end, _b, _e in fields]
+        if not any(bilingual.classify(name).role for name in names):
+            return
+        values = {}
+
+        def literal(index):
+            if index not in values:
+                _name, start, end, _b, _e = fields[index]
+                values[index] = json.loads(source[start:end]) if names[index] else None
+            return values[index]
+
+        def blank(index, sources):
+            current = literal(index)
+            return 1.0 if not current or not current.strip() or current in [literal(i) for i in sources] else 0.0
+
+        pairs, _missing = bilingual.pair_fields(names, self.target, blank)
+        if not pairs:
+            return
+        speaker = next((text.strip()[:40] for pair in pairs if pair.speaker for i in pair.sources
+                        if isinstance(text := literal(i), str) and text.strip()), '') or self.speaker
+        section = next((label for label in reversed(self.labels) if label), '')
+        drop, added = set(), []
+        for pair in pairs:
+            original = next((text for i in pair.sources if isinstance(text := literal(i), str) and text.strip()), '')
+            if not original or _value_skip(original):
+                continue
+            # 원문 칸이 제자리 번역되지 않게, 번역 칸의 기존 구간도 함께 뺀다.
+            for index in pair.sources + (pair.target,):
+                drop.update(range(fields[index][3], fields[index][4]))
+            current = literal(pair.target)
+            if current and current.strip() and current not in [literal(i) for i in pair.sources]:
+                continue
+            _name, start, end, _b, _e = fields[pair.target]
+            added.append(Segment(start, end, original, True, '' if pair.speaker else speaker, section,
+                                 replaces=current or ''))
+        if drop or added:
+            kept = [item for number, item in enumerate(self.result[first:], first) if number not in drop]
+            self.result[first:] = sorted(kept + added, key=lambda item: item.start)
 
     def parameters(self, pos):
         """'parameters' 배열을 읽으며 각 위치에서 나온 번역 구간 범위를 기억한다."""
@@ -505,7 +589,8 @@ class _JSON:
             self.result[:] = [item for number, item in enumerate(self.result) if number not in drop]
 
 
-def prepare(source: str, suffix: str, *, kind='auto', stage=False) -> Document:
+def prepare(source: str, suffix: str, *, kind='auto', stage=False, target: str = '') -> Document:
+    """target: 번역 언어 코드('ko'). 언어별 칸('jp'·'ko')에서 채울 칸을 고를 때만 쓴다."""
     suffix = suffix.lower()
     if suffix not in SUPPORTED:
         raise ValueError('Unsupported file extension: ' + suffix)
@@ -516,11 +601,20 @@ def prepare(source: str, suffix: str, *, kind='auto', stage=False) -> Document:
     if suffix == '.json':
         try:
             json.loads(source)
-            parser = _JSON(source)
+            parser = _JSON(source, target)
             parser.value(0)
         except (RecursionError, IndexError) as exc:
             raise ValueError('Invalid or excessively nested JSON') from exc
         segments = parser.result
+    elif suffix in TABLES:
+        segments = []
+        for offset, text, sep in _tables(source, suffix):
+            sep, fills = bilingual.csv_fills(text, suffix, target=target, key_skip=_key_skip,
+                                             value_skip=_value_skip, sep=sep)
+            segments += [Segment(offset + fill.start, offset + fill.end, fill.text, speaker=fill.speaker,
+                                 replaces=fill.replaces, cell=sep, quoted=fill.quoted) for fill in fills]
+            if len(segments) > MAX_SEGMENTS:
+                raise ValueError('Document contains too many table cells to translate')
     else:
         labels = []
         segments = _plain(source, suffix, stage, selected, labels)
@@ -528,7 +622,24 @@ def prepare(source: str, suffix: str, *, kind='auto', stage=False) -> Document:
     return Document(source, suffix, detected, selected, tuple(segments))
 
 
-def protect(text: str, allow=(), cjk=False):
+def _tables(source: str, suffix: str):
+    """표 문서의 블록: [(시작 위치, CSV 텍스트, 구분자)]. 통합 문서는 시트마다 한 블록(쉼표 구분)."""
+    if suffix == '.xlsx':
+        return [(offset, text, ',') for offset, text in xlsx.blocks(source)]
+    return [(0, source, bilingual.delimiter(source, suffix))]
+
+
+def _table_values(source: str, suffix: str):
+    """표 문서의 (블록별 줄마다 칸 수, 모든 칸 값)."""
+    shape, values = [], []
+    for _offset, text, sep in _tables(source, suffix):
+        rows = bilingual.parse(text, sep)
+        shape.append([len(row) for row in rows])
+        values += [cell.value for row in rows for cell in row]
+    return shape, values
+
+
+def protect(text: str, allow=(), cjk=False, times=False):
     """보호할 부분을 토큰으로 바꾼다. allow(사용자 고정 용어집의 원문)에 있는 말은 식별자 모양이어도
     번역하라는 뜻이므로 보호하지 않는다."""
     mapping = {}
@@ -544,9 +655,13 @@ def protect(text: str, allow=(), cjk=False):
         mapping[token] = match.group()
         return token
     pattern = ICU_PROTECT if ICU_HEADER.search(text) else PROTECT
-    if cjk:
-        pattern = re.compile(pattern.pattern + '|' + CJK_LATIN.pattern, re.UNICODE)
-    return pattern.sub(replace, text), mapping
+    return _pattern(pattern, cjk, times).sub(replace, text), mapping
+
+
+def _pattern(base, cjk=False, times=False):
+    """보호 규칙에 한중일 원문의 라틴 토큰·자막 시각 규칙을 더한다(protect와 code_changes가 같은 기준)."""
+    extra = ([CLOCK_TIME.pattern] if times else []) + ([CJK_LATIN.pattern] if cjk else [])
+    return re.compile('|'.join([base.pattern] + extra), re.UNICODE) if extra else base
 
 
 def restore(text: str, mapping: dict):
@@ -627,16 +742,26 @@ def render(doc: Document, outputs: list[str], names: dict | None = None) -> str:
     for segment, translated in pairs:
         if not isinstance(translated, str) or not translated.strip():
             raise ValueError('Empty translated segment')
-        if not segment.json_string and ('\r' in translated or '\n' in translated):
+        if not (segment.json_string or segment.cell) and ('\r' in translated or '\n' in translated):
             raise ValueError('Translation changed the original line boundaries')
         pieces.append(doc.source[cursor:segment.start])
-        pieces.append(json.dumps(translated, ensure_ascii=False) if segment.json_string else translated)
+        if segment.json_string:
+            pieces.append(json.dumps(translated, ensure_ascii=False))
+        elif segment.cell:
+            if doc.suffix == '.xlsx':
+                translated = xlsx.XML_ILLEGAL.sub('', translated)    # 셀에 쓸 수 없는 제어 문자
+            pieces.append(bilingual.encode_cell(translated, segment.cell, segment.quoted))
+        else:
+            pieces.append(translated)
         cursor = segment.end
     pieces.append(doc.source[cursor:])
     result = ''.join(pieces)
     if doc.suffix == '.json':
         old, new = json.loads(doc.source), json.loads(result)
+        fills = any(segment.replaces is not None for segment in doc.segments)
         def same(a, b):
+            if fills and a is None and isinstance(b, str):
+                return True       # 번역 칸이 null이던 짝: 번역문 문자열이 들어간다
             if type(a) is not type(b):
                 return False
             if isinstance(a, dict):
@@ -646,6 +771,9 @@ def render(doc: Document, outputs: list[str], names: dict | None = None) -> str:
             return isinstance(a, str) or a == b
         if not same(old, new):
             raise ValueError('Translation modified the JSON structure')
+    elif doc.suffix in TABLES:
+        if _table_values(doc.source, doc.suffix)[0] != _table_values(result, doc.suffix)[0]:
+            raise ValueError('Translation modified the table structure')
     return result
 
 
@@ -657,35 +785,18 @@ def read_source(path: Path, limit=MAX_SOURCE_BYTES):
         raw = input_file.read(limit + 1)
     if len(raw) > limit:
         raise ValueError('Source file is too large (32 MiB maximum)')
-    if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
-        try:
-            return raw.decode('utf-16'), 'utf-16'
-        except UnicodeDecodeError as exc:
-            raise ValueError('Invalid UTF-16 text') from exc
-    if b'\x00' in raw:
-        raise ValueError('Binary file or unsupported UTF-16 without BOM')
-    try:
-        value = raw.decode('utf-8-sig')
-        return value, ('utf-8-sig' if raw.startswith(b'\xef\xbb\xbf') else 'utf-8')
-    except UnicodeDecodeError:
-        pass
-    try:
-        value = raw.decode('cp949')
-    except UnicodeDecodeError as exc:
-        raise ValueError('Cannot decode file as UTF-8 or CP949') from exc
-    # Shift-JIS 등도 CP949로 "해독"되지만 대부분 잘 쓰지 않는 확장 음절이 된다.
-    # 실제 한국어 문서는 한글 비율이 높고, 음절 대부분이 KS X 1001(EUC-KR) 상용 음절이다.
-    wide = [x for x in value if ord(x) > 127]
-    hangul = [x for x in wide if '\uac00' <= x <= '\ud7a3' or '\u3131' <= x <= '\u318e']
-    def common(char):
-        # CPython euc_kr은 비상용 음절을 8바이트 조합형으로 인코딩하므로 2바이트만 상용 음절이다.
-        try:
-            return len(char.encode('euc_kr')) == 2
-        except UnicodeEncodeError:
-            return False
-    if wide and (len(hangul) / len(wide) < .6 or sum(map(common, hangul)) / max(1, len(hangul)) < .9):
-        raise ValueError('Cannot determine the text encoding; save the file as UTF-8 and retry')
-    return value, 'cp949'
+    if path.suffix.lower() == '.xlsx':
+        return xlsx.read(raw), WORKBOOK
+    # UTF-8/UTF-16(BOM 유무)과 레거시(CP949·Shift-JIS·EUC-JP·GBK·Big5·CP1252)를 내용으로 판별한다.
+    return encodings.decode(raw)
+
+
+def output_bytes(doc: Document, text: str, encoding: str, source_path: Path) -> bytes:
+    """번역 결과를 파일에 쓸 바이트. 통합 문서는 원본에 바뀐 셀만 써 넣고, 레거시 인코딩 원본은
+    번역 언어 글자를 담을 수 있게 UTF-8로 쓴다."""
+    if encoding == WORKBOOK:
+        return xlsx.write(Path(source_path).read_bytes(), doc.source, text)
+    return text.encode(encodings.output_encoding(encoding, doc.suffix))
 
 
 def _strings(value):
@@ -699,24 +810,38 @@ def _strings(value):
             yield from _strings(item)
 
 
-def verify_codes(doc: Document, output: str, allow=(), cjk=False):
-    """저장 직전 문서 전체 검사: 원문과 번역문의 제어 코드·태그·변수·식별자 목록이 같아야 한다.
-    (구간 검증을 통과했더라도 조립·인코딩 과정의 실수까지 막는 마지막 안전장치)"""
+def code_changes(before: str, after: str, allow=(), cjk=False, times=False):
+    """원문과 번역문의 제어 코드·태그·변수·식별자 목록 차이: (빠진 것, 늘어난 것) Counter.
+    저장 직전 문서 전체 검사와 줄 단위 검사가 같은 기준을 쓰도록 한곳에 둔다."""
     from collections import Counter
-    if doc.suffix == '.json':
-        before = '\n'.join(_strings(json.loads(doc.source)))
-        after = '\n'.join(_strings(json.loads(output)))
-    else:
-        before, after = doc.source, output
     def codes(text):
         found = Counter(match.group() for match in PROTECT.finditer(text) if match.group() not in allow)
         found.update(match.group() for match in re.finditer(r'\\[A-Za-z]{1,8}(?:\[[^\]\r\n]*\])?', text))
+        if times:
+            found.update(match.group() for match in CLOCK_TIME.finditer(text))
         if cjk:
             found.update(match.group() for match in CJK_LATIN.finditer(text) if match.group() not in allow)
         return found
     old, new = codes(before), codes(after)
-    if old != new:
-        missing = list((old - new).elements())[:5]
-        extra = list((new - old).elements())[:5]
+    return old - new, new - old
+
+
+def verify_codes(doc: Document, output: str, allow=(), cjk=False):
+    """저장 직전 문서 전체 검사: 원문과 번역문의 제어 코드·태그·변수·식별자 목록이 같아야 한다.
+    (구간 검증을 통과했더라도 조립·인코딩 과정의 실수까지 막는 마지막 안전장치)"""
+    if doc.suffix == '.json':
+        before, after = list(_strings(json.loads(doc.source))), list(_strings(json.loads(output)))
+    elif doc.suffix in TABLES:
+        before, after = _table_values(doc.source, doc.suffix)[1], _table_values(output, doc.suffix)[1]
+    else:
+        before, after = [doc.source], [output]
+    # 번역 칸 짝: 원문은 그대로 남고 번역 칸의 기존 값이 번역문으로 바뀐다.
+    # 양쪽에 (원문 텍스트 ↔ 번역 칸의 기존 값)을 더하면 번역문과 원문 텍스트만 비교하게 된다.
+    fills = [segment for segment in doc.segments if segment.replaces is not None]
+    before = '\n'.join(before + [segment.text for segment in fills])
+    after = '\n'.join(after + [segment.replaces for segment in fills])
+    missing, extra = code_changes(before, after, allow, cjk, keeps_clock_times(doc))
+    if missing or extra:
+        missing, extra = list(missing.elements())[:5], list(extra.elements())[:5]
         raise ValueError('Control codes/tags changed during translation; not saved (missing %s, extra %s)'
                          % (missing, extra))

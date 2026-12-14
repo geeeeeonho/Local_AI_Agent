@@ -254,8 +254,171 @@ def _numbers(text):
     return [re.sub(r'\D', '', group) for group in groups]
 
 
+# ── 숫자 값 비교 ──
+# 모델은 같은 값을 번역 언어의 방식으로 쓴다(300,000 → 30만, 12,000 → 1.2万, 2 → 두, 1st → 처음).
+# 글자만 비교하면 정상 번역을 거절해 그 줄이 원문으로 남았다(실사용: 자막 첫 줄이 번역되지 않음).
+_SCALES = {'십': 10, '백': 100, '천': 1e3, '만': 1e4, '억': 1e8, '조': 1e12,
+           '十': 10, '拾': 10, '百': 100, '千': 1e3, '万': 1e4, '萬': 1e4, '亿': 1e8, '億': 1e8, '兆': 1e12,
+           'thousand': 1e3, 'million': 1e6, 'billion': 1e9, 'trillion': 1e12, 'k': 1e3, 'bn': 1e9}
+_SCALE_WORD = '|'.join(sorted((re.escape(key) for key in _SCALES), key=len, reverse=True))
+_QUANTITY = re.compile(r'(\d+(?:[.,  ]\d+)*)\s?((?:(?:%s)(?![a-z]))*)' % _SCALE_WORD, re.I)
+# 숫자를 쓰지 않고 말로 옮겨도 되는 관용구(24/7 → 연중무휴)
+_NUMBER_IDIOMS = re.compile(r'\b24\s*/\s*7\b|\b9\s*(?:-|to)\s*5\b|\b50\s*/\s*50\b', re.I)
+# 10 이하의 수를 말로 쓴 형태(한국어 고유어·한자 숫자·영어). 작은 수만 이렇게 인정한다.
+_SPELLED = {1: ('하나', '한 ', '한개', '첫', '처음', '一', 'one', 'first', 'once'),
+            2: ('둘', '두', '二', '两', '兩', 'two', 'second', 'twice', 'both'),
+            3: ('셋', '세', '三', 'three', 'third'), 4: ('넷', '네', '四', 'four', 'fourth'),
+            5: ('다섯', '五', 'five', 'fifth'), 6: ('여섯', '六', 'six', 'sixth'),
+            7: ('일곱', '七', 'seven', 'seventh'), 8: ('여덟', '八', 'eight', 'eighth'),
+            9: ('아홉', '九', 'nine', 'ninth'), 10: ('열', '十', 'ten', 'tenth')}
+
+
+def _plain_number(digits):
+    """'1,234.5' → 1234.5, '3,5'(유럽식 소수) → 3.5, '1 000' → 1000."""
+    text = re.sub(r'[  ]', '', digits)
+    parts = re.split(r'[.,]', text)
+    if len(parts) == 1:
+        return float(text)
+    if all(len(part) == 3 for part in parts[1:]):          # 천 단위 구분
+        return float(''.join(parts))
+    whole, fraction = ''.join(parts[:-1]), parts[-1]
+    return float(whole + '.' + fraction)
+
+
+def quantities(text):
+    """글 속 수량 [(숫자 글자, 값)]. 단위(만·億·million …)를 곱하고, '3억 5천만'·'1万2000'처럼
+    큰 단위 뒤에 바로 이어지는 작은 수는 합친 값도 함께 넣는다."""
+    text = unicodedata.normalize('NFKC', _TOKEN.sub(' ', text))
+    text = _ORDINAL.sub(r'\1', text)
+    found, previous = [], None
+    for match in _QUANTITY.finditer(text):
+        try:
+            value = _plain_number(match.group(1))
+        except ValueError:
+            continue
+        scale = 1.0
+        for unit in re.findall(_SCALE_WORD, match.group(2) or '', re.I):
+            scale *= _SCALES.get(unit, _SCALES.get(unit.lower(), 1))
+        value *= scale
+        found.append((re.sub(r'\D', '', match.group(1)), value))
+        if previous is not None and previous[2] > 1 and value < previous[2] and \
+                match.start() - previous[0] <= 2:
+            found.append(('', previous[1] + value))         # 큰 단위 + 이어지는 수
+            previous = (match.end(), previous[1] + value, scale if scale > 1 else 1)
+        else:
+            previous = (match.end(), value, scale)
+    return found
+
+
+def _same_value(a, b):
+    return abs(a - b) <= 1e-9 * max(1.0, abs(a), abs(b))
+
+
+def _number_kept(digits, value, answer, kept_digits, kept_values):
+    if digits and digits in kept_digits:                     # 예전 규칙: 숫자 글자가 그대로 있음
+        return True
+    if any(_same_value(value, other) for other in kept_values):
+        return True
+    if value == int(value) and 1 <= value <= 10:              # 작은 수는 말로 써도 된다
+        lowered = answer.lower()
+        return any(word in lowered for word in _SPELLED[int(value)])
+    return False
+
+
+# 24시간제 시각을 12시간제로 옮기는 것은 정상이다(18:30 → 오후 6시 30분). 오후·밤 같은 표시가 함께 있을 때만
+# 시(18)를 12를 뺀 값(6)으로 인정한다. 표시 없이 '6:30'만 쓰면 오전으로 읽히므로 값이 바뀐 것이다.
+_CLOCK = re.compile(r'(?<![\d:.,])(\d{1,2}):\d{2}(?::\d{2})?(?![\d:]|[.,]\d)')
+_AFTERNOON = re.compile(r'오후|저녁|밤|午後|夜|下午|晚上|傍晚|\bp\.?\s?m\b|\bin the (?:evening|afternoon)\b|'
+                        r'\bat night\b|de la (?:tarde|noche)|du soir|de l\'après-midi|abends|nachmittags', re.I)
+_MIDNIGHT = re.compile(r'오전|자정|새벽|午前|深夜|凌晨|半夜|\ba\.?\s?m\b|midnight|medianoche|minuit|mitternacht', re.I)
+# 앞자리 0이 있는 수(PIN 0451, 코드 007, 내선 0199)는 값이 같아도 글자가 달라지면 다른 번호다.
+# 시각·날짜·소수의 일부(6:05, 03/05, 0.5, 2026-03-05)는 '6시 5분'·'3월 5일'처럼 0을 빼고 써도 된다.
+_LEADING_ZERO = re.compile(r'(?<![\d:/.,\-])0\d+(?![\d:/\-]|[.,]\d)')
+
+
+def _clock_alternates(source_text, answer):
+    """원문 시각의 '시' 숫자 → 번역문에서 대신 써도 되는 12시간제 값."""
+    alternates = {}
+    for match in _CLOCK.finditer(source_text):
+        hour = int(match.group(1))
+        if 13 <= hour <= 23 and _AFTERNOON.search(answer):
+            alternates[match.group(1)] = hour - 12
+        elif hour == 0 and _MIDNIGHT.search(answer):
+            alternates[match.group(1)] = 12
+    return alternates
+
+
 def _letters(text):
     return re.sub(r'[\W\d_]+', '', unicodedata.normalize('NFKC', text).lower())
+
+
+def _code_words(source_plain):
+    """명령·파일명·도메인처럼 코드로 보이는 원문 토큰(config.yaml, example.com, max_tokens)과
+    기술 용어 바로 뒤에 이어지는 소문자 단어(docker compose up): 번역하지 않아도 정상이다."""
+    code_words = set()
+    follow = 0                      # 기술 용어 뒤 최대 두 낱말까지를 명령의 일부로 본다
+    for token in source_plain.split():
+        parts = _WORD.findall(token.lower())
+        tech = bool(parts) and parts[0] in TECH_WORDS
+        is_code = bool(re.search(r'[._/:=\\]\w|\d', token)) or tech or (follow > 0 and token.islower())
+        if is_code:
+            code_words.update(re.findall(r'[a-z]+', token.lower()))
+        follow = 2 if tech else (follow - 1 if follow > 0 and token.islower() else 0)
+    return code_words
+
+
+def leftover_fragments(source_text, answer, source_name, target_name, allowed=''):
+    """번역문에 남은 '옮기지 않은 조각' 목록 [(사유, 조각)]. 순서는 번역문에 나온 순서.
+
+    - 사유 'script': 번역 언어가 쓰지 않는 문자 체계(가나·한자·키릴…)가 남은 조각
+    - 사유 'foreign': 라틴 문자를 안 쓰는 번역 언어인데 원문에 없던 라틴 단어(다른 언어 환각)
+    - 사유 'source': 원문에 있던 소문자 일반어가 그대로 남은 조각(미번역)
+    check_output과 조각 단위 복구가 같은 기준을 쓰도록 한곳에 둔다."""
+    target = BY_NAME.get(target_name)
+    if target is None:
+        return []
+    source = BY_NAME.get(source_name)
+    plain = _TOKEN.sub(' ', answer)
+    allowed_lower = allowed.lower()
+    found = []
+    for script, pattern in _SCRIPT_RE.items():
+        if script == 'latin' or script in target.scripts:
+            continue
+        for match in pattern.finditer(plain):
+            run = match.group()
+            # 원문에 그대로 있는 그리스 문자는 수식·단위 기호(α, Δg, σ)라 잔류가 아니다.
+            if script == 'greek' and run in source_text:
+                continue
+            if run.lower() not in allowed_lower:
+                found.append((match.start(), 'script', script, run))
+    # 글자 종류가 섞인 한 조각('霧の街' = 한자+가나)은 붙어 있으면 하나로 묶는다.
+    found.sort()
+    merged = []
+    for item in found:
+        if merged and merged[-1][1] == 'script' and \
+                merged[-1][0] + len(merged[-1][3]) == item[0]:
+            start, kind, script, run = merged[-1]
+            merged[-1] = (start, kind, script, run + item[3])
+        else:
+            merged.append(item)
+    found = merged
+    if 'latin' not in target.scripts:
+        source_plain = _TOKEN.sub(' ', source_text)
+        source_lower = source_plain.lower()
+        code_words = _code_words(source_plain)
+        latin_source = bool(source and 'latin' in source.scripts) or (
+            source is None and len(_WORD.findall(source_lower)) >= 3)
+        for match in re.finditer(r'[A-Za-z\u00c0-\u024f\u1e00-\u1eff]{3,}', plain):
+            word = match.group()
+            low = word.lower()
+            if low in allowed_lower or low in TECH_WORDS or low in code_words:
+                continue
+            if low not in source_lower:
+                found.append((match.start(), 'foreign', '', word))
+            # 원문에 있던 단어: 이름·상표(대문자 시작)는 그대로 둘 수 있지만 소문자 일반어는 미번역
+            elif latin_source and word.islower() and len(word) >= 4:
+                found.append((match.start(), 'source', '', word))
+    return [(kind, fragment, script) for _start, kind, script, fragment in sorted(found)]
 
 
 def check_output(source_text, answer, source_name, target_name, allowed=''):
@@ -266,17 +429,12 @@ def check_output(source_text, answer, source_name, target_name, allowed=''):
     source = BY_NAME.get(source_name)
     plain = _TOKEN.sub(' ', answer)
     allowed_lower = allowed.lower()
+    leftovers = leftover_fragments(source_text, answer, source_name, target_name, allowed)
 
     # 1) 번역 언어가 쓰지 않는 문자 체계가 남았는가 (가나·한자·키릴·태국 문자 등)
-    for script, pattern in _SCRIPT_RE.items():
-        if script == 'latin' or script in target.scripts:
-            continue
-        for run in pattern.findall(plain):
-            # 원문에 그대로 있는 그리스 문자는 수식·단위 기호(α, Δg, σ)라 잔류가 아니다.
-            if script == 'greek' and run in source_text:
-                continue
-            if run.lower() not in allowed_lower:
-                raise ReviewError('%s text left in %s output: %s' % (script, target_name, run[:20]))
+    for kind, fragment, script in leftovers:
+        if kind == 'script':
+            raise ReviewError('%s text left in %s output: %s' % (script, target_name, fragment[:20]))
 
     # 2) 간체/번체 혼동
     if target_name in ('Simplified Chinese', 'Traditional Chinese'):
@@ -291,31 +449,16 @@ def check_output(source_text, answer, source_name, target_name, allowed=''):
     source_plain = _TOKEN.sub(' ', source_text)
     source_lower = source_plain.lower()
     source_words = set(_WORD.findall(source_lower))
-    # 명령·파일명·도메인처럼 코드로 보이는 원문 토큰(config.yaml, example.com, max_tokens)과
-    # 기술 용어 바로 뒤에 이어지는 소문자 단어(docker compose up)는 번역하지 않아도 정상이다.
-    code_words = set()
-    follow = 0                      # 기술 용어 뒤 최대 두 낱말까지를 명령의 일부로 본다
-    for token in source_plain.split():
-        parts = _WORD.findall(token.lower())
-        tech = bool(parts) and parts[0] in TECH_WORDS
-        is_code = bool(re.search(r'[._/:=\\]\w|\d', token)) or tech or (follow > 0 and token.islower())
-        if is_code:
-            code_words.update(re.findall(r'[a-z]+', token.lower()))
-        follow = 2 if tech else (follow - 1 if follow > 0 and token.islower() else 0)
+    code_words = _code_words(source_plain)
     latin_source = bool(source and 'latin' in source.scripts) or (
         source is None and len(_WORD.findall(source_lower)) >= 3)
 
     # 3) 라틴 문자를 안 쓰는 언어(한·중·일·러·태)로 번역했는데 라틴 단어가 남은 경우
-    if 'latin' not in target.scripts:
-        for word in re.findall(r'[A-Za-z\u00c0-\u024f\u1e00-\u1eff]{3,}', plain):
-            low = word.lower()
-            if low in allowed_lower or low in TECH_WORDS or low in code_words:
-                continue
-            if low not in source_lower:
-                raise ReviewError('Word from another language in %s output: %s' % (target_name, word))
-            # 원문에 있던 단어: 이름·상표(대문자 시작)는 그대로 둘 수 있지만 소문자 일반어는 미번역
-            if latin_source and word.islower() and len(word) >= 4:
-                raise ReviewError('Source word left untranslated: ' + word)
+    for kind, fragment, _script in leftovers:
+        if kind == 'foreign':
+            raise ReviewError('Word from another language in %s output: %s' % (target_name, fragment))
+        if kind == 'source':
+            raise ReviewError('Source word left untranslated: ' + fragment)
 
     # 4) 라틴 문자끼리(영→스페인어 등): 원문 언어 기능어·원문 단어가 그대로 남았는지 점수로 판단
     if latin_source and 'latin' in target.scripts:
@@ -351,8 +494,18 @@ def check_output(source_text, answer, source_name, target_name, allowed=''):
                 and not _SCRIPT_RE['kana'].search(plain):
             raise ReviewError('Japanese output without any kana (looks like Chinese)')
 
-    # 6) 원문의 아라비아 숫자는 번역문에도 있어야 한다(형식만 바뀔 수 있음)
-    found = ''.join(_numbers(answer))
-    for number in _numbers(source_text):
-        if number not in found:
-            raise ReviewError('Number changed or dropped: ' + number)
+    # 6) 원문의 수는 번역문에도 같은 값으로 있어야 한다. 쓰는 방식은 바뀔 수 있다
+    #    (1,000 ↔ 1000 ↔ 1천, 300,000 ↔ 30만 ↔ 30万, 2 ↔ 두, 1st ↔ 처음). 단위 환산·값 변경·누락은 거절.
+    kept = quantities(answer)
+    answer_groups = _numbers(answer)
+    kept_digits = ''.join(answer_groups)
+    kept_values = [value for _digits, value in kept]
+    for code in _LEADING_ZERO.findall(unicodedata.normalize('NFKC', source_plain)):
+        if code not in answer_groups:
+            raise ReviewError('Number changed or dropped (leading zero): ' + code)
+    alternates = _clock_alternates(unicodedata.normalize('NFKC', source_plain), answer)
+    for digits, value in quantities(_NUMBER_IDIOMS.sub(' ', source_text)):
+        if digits in alternates and any(_same_value(alternates[digits], other) for other in kept_values):
+            continue
+        if digits and not _number_kept(digits, value, answer, kept_digits, kept_values):
+            raise ReviewError('Number changed or dropped: ' + digits)

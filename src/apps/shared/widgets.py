@@ -10,9 +10,37 @@ from core.window_size import (MINIMUM_SIZE, PREFERRED_SIZE,
 def theme(root, name='light'):
     controller = getattr(root, '_localai_theme', None)
     if controller is None:
+        calm_combobox_wheel(root)
         return ThemeController(root, name)
     controller.apply(name)
     return controller
+
+
+WHEEL_SEQUENCES = ('<MouseWheel>', '<Button-4>', '<Button-5>')
+
+
+def calm_combobox_wheel(root):
+    """콤보박스는 클릭해서 고를 때만 값이 바뀌게 한다.
+
+    Tk 기본값은 포인터 아래 콤보박스가 휠을 받아 값을 차례로 넘긴다. 페이지를 휠로 내리다 포인터가
+    모델 선택 칸을 지나가면 고른 모델이 몰래 바뀌었다. 클래스 바인딩을 '아무것도 하지 않음'으로 바꾸고,
+    페이지 스크롤은 ScrollArea가 콤보박스에 직접 단 바인딩(클래스보다 먼저 실행)이 맡는다.
+    펼친 목록(팝다운 Listbox)의 휠 스크롤은 다른 클래스라 그대로 된다.
+    """
+    for sequence in WHEEL_SEQUENCES:
+        root.bind_class('TCombobox', sequence, lambda _event: 'break')
+
+
+def wheel_units(event):
+    """휠 한 칸을 스크롤 단위로(음수는 위로). Windows/macOS는 delta, X11은 Button-4/5."""
+    if getattr(event, 'num', None) == 4:
+        return -3
+    if getattr(event, 'num', None) == 5:
+        return 3
+    delta = int(getattr(event, 'delta', 0) or 0)
+    if not delta:
+        return 0
+    return -max(1, abs(delta) // 120) * (1 if delta > 0 else -1)
 
 
 def opening_geometry(root, preferred=PREFERRED_SIZE):
@@ -70,6 +98,12 @@ def status_line(parent, variable, *, side='top'):
     return label
 
 
+def finished_level(state, level='info'):
+    """상태 줄을 'Ready'로 바꾸며 기록에도 남기는 말은 사용자가 시작한 작업이 끝났다는 뜻이다.
+    오류·경고로 지정한 줄은 그대로 두고, 나머지는 기록에서 성공색('success')으로 보이게 한다."""
+    return 'success' if state == 'Ready' and level == 'info' else level
+
+
 def set_status(label, state, text, action=None):
     """Recolour the line, set its words, and offer the way out it names.
 
@@ -92,20 +126,32 @@ def set_status(label, state, text, action=None):
         button.pack(side='right', padx=(12, 0))
 
 
-def text_box(parent, *, height=8, expand=True, side='top', place=True):
+def text_box(parent, *, height=8, expand=True, side='top', place=True, scroll=False):
     """A read-only box.
 
     ``expand=False`` keeps its requested height instead of competing with the
     other expanding widget on the page - two boxes both asking left the model
     detail box 26 pixels tall, under two lines, at any window size.
     ``place=False`` returns it unplaced, for a parent laid out with grid.
+    ``scroll=True`` puts a vertical scroll bar beside it (the box is still what
+    is returned); long reviews and glossaries otherwise gave no hint that more
+    text was below.
     """
-    box=themed(tk.Text(parent,height=height,
+    holder=parent
+    if scroll and place:
+        holder=ttk.Frame(parent)
+        holder.pack(fill='both' if expand else 'x',expand=expand,pady=(8,0),side=side)
+    box=themed(tk.Text(holder,height=height,
                 relief='flat',font=('Consolas',10),padx=12,pady=10,wrap='word'),
                background='surface', foreground='fg', insertbackground='fg',
                highlightbackground='border', highlightcolor='chat',
                selectbackground='selected', selectforeground='fg')
-    if place:
+    if holder is not parent:
+        bar=ttk.Scrollbar(holder,orient='vertical',command=box.yview)
+        box.configure(yscrollcommand=bar.set)
+        bar.pack(side='right',fill='y')
+        box.pack(side='left',fill='both',expand=True)
+    elif place:
         box.pack(fill='both' if expand else 'x',expand=expand,pady=(8,0),side=side)
     box.configure(state='disabled')
     return box
@@ -200,6 +246,131 @@ class Disclosure:
         self.set_expanded(not self.expanded)
 
 
+class FoldSection:
+    """접을 수 있는 구획. 모양은 기존 LabelFrame 그대로이고, 제목 자리에 ▼/▶ 단추를 둔다.
+
+    내용은 body에 넣는다. 접으면 body만 pack_forget으로 숨기므로 입력값·변수·바인딩은 그대로다.
+    단추는 키보드로도 누를 수 있다(Tab → Space).
+    """
+    def __init__(self, parent, title, *, key='', expanded=True, padding=12, on_change=None, pady=(0, 8),
+                 place=True):
+        self.title, self.key = title, key
+        self._on_change = on_change
+        self._pad = padding
+        self.button = ttk.Button(parent, style='Fold.TButton', command=self.toggle, takefocus=True)
+        self.frame = ttk.LabelFrame(parent, labelwidget=self.button, padding=self._padding(True))
+        if place:                   # place=False: 부르는 쪽이 배치한다(SideBySide 등)
+            self.frame.pack(fill='x', pady=pady)
+        self.body = ttk.Frame(self.frame)
+        # 내용을 모두 빼면 Tk는 틀의 크기를 다시 계산하지 않는다(펼쳤을 때 크기로 남거나, 처음부터
+        # 접힌 틀은 제목까지 잘린다). 접힌 동안에는 1픽셀짜리 자리 표시를 넣어 크기를 다시 맞추게 한다.
+        self._stub = ttk.Frame(self.frame, height=1)
+        self.expanded = not expanded
+        self.set_expanded(expanded, notify=False)
+
+    def set_expanded(self, expanded, *, notify=True):
+        expanded = bool(expanded)
+        changed = expanded != self.expanded
+        if changed:
+            if expanded:
+                self._stub.pack_forget()
+                self.body.pack(fill='both', expand=True)
+            else:
+                self.body.pack_forget()
+                self._stub.pack(fill='x')
+            self.frame.configure(padding=self._padding(expanded))
+        self.expanded = expanded
+        self.button.configure(text=('▼ ' if expanded else '▶ ') + self.title)
+        if changed and notify and self._on_change:
+            self._on_change(self)
+
+    def _padding(self, expanded):
+        # 접힌 구획은 제목 한 줄 높이만 차지한다.
+        pad = self._pad
+        return (pad, 4, pad, pad) if expanded else (pad, 0, pad, 2)
+
+    def toggle(self):
+        self.set_expanded(not self.expanded)
+
+    def set_title(self, title):
+        self.title = title
+        self.button.configure(text=('▼ ' if self.expanded else '▶ ') + title)
+
+
+class FoldGroup:
+    """한 화면의 접는 구획들. 접힌 구획 이름을 'a,b' 글로 저장하고 다시 적용한다."""
+    def __init__(self, on_change=None):
+        self.sections = {}
+        self._on_change = on_change
+
+    def add(self, parent, key, title, **options):
+        section = FoldSection(parent, title, key=key, on_change=self._changed, **options)
+        self.sections[key] = section
+        return section
+
+    def _changed(self, _section):
+        if self._on_change:
+            self._on_change()
+
+    def folded_text(self):
+        return ','.join(key for key, section in self.sections.items() if not section.expanded)
+
+    def apply(self, text):
+        folded = {part.strip() for part in str(text or '').split(',') if part.strip()}
+        for key, section in self.sections.items():
+            section.set_expanded(key not in folded, notify=False)
+
+    def set_all(self, expanded):
+        for section in self.sections.values():
+            section.set_expanded(expanded, notify=False)
+        self._changed(None)
+
+
+class SideBySide:
+    """구획 두 개를 좌우로 반씩 나란히. 폭이 min_width보다 좁아지면 위아래로 쌓는다(위젯은 다시 만들지 않는다).
+
+    grid로 나란히 두면, 줄바꿈 글(wrap_to_parent)이 받은 폭에 맞춰 원하는 폭이 커지고 그 폭이 다시
+    칸을 넓혀 서로 겹쳤다. 넓을 때는 폭을 정확히 반으로 정해 두고(place) 높이만 더 큰 쪽에 맞춘다.
+    """
+    def __init__(self, parent, *, min_width=900, gap=12, pady=(0, 8)):
+        self.frame = ttk.Frame(parent, height=1)
+        self.frame.pack(fill='x', pady=pady)
+        self.frame.columnconfigure(0, weight=1)
+        self.min_width, self.gap = min_width, gap
+        self.items, self.wide = [], None
+        self.frame.bind('<Configure>', lambda event: self.layout(event.width), add='+')
+
+    def add(self, widget):
+        self.items.append(widget)
+        widget.bind('<Configure>', lambda _event: self._fit_height(), add='+')
+        self.layout(self.frame.winfo_width(), force=True)
+        return widget
+
+    def _fit_height(self):
+        if self.wide:
+            height = max((widget.winfo_reqheight() for widget in self.items), default=1)
+            if int(self.frame.cget('height') or 0) != height:
+                self.frame.configure(height=height)
+
+    def layout(self, width, force=False):
+        wide = width >= self.min_width
+        if wide == self.wide and not force:
+            return
+        self.wide = wide
+        half = self.gap // 2
+        for index, widget in enumerate(self.items):
+            if wide:
+                widget.grid_forget()
+                widget.place(in_=self.frame, relx=0.5 * index, x=half if index else 0, y=0,
+                             relwidth=1.0 / len(self.items), width=-half)
+            else:
+                widget.place_forget()
+                widget.grid(row=index, column=0, sticky='new',
+                            pady=(0, self.gap) if index + 1 < len(self.items) else 0)
+        if wide:
+            self._fit_height()
+
+
 class ScrollArea:
     """Keep static forms/actions reachable on small screens and high-DPI text.
 
@@ -233,17 +404,26 @@ class ScrollArea:
         self.canvas.itemconfigure(self._item, width=event.width)
 
     def _wheel(self, event):
-        if self.canvas.yview() == (0.0, 1.0):
+        units = wheel_units(event)
+        if not units or self.canvas.yview() == (0.0, 1.0):
             return
-        delta = getattr(event, 'delta', 0)
-        if getattr(event, 'num', None) == 4:
-            units = -3
-        elif getattr(event, 'num', None) == 5:
-            units = 3
-        else:
-            units = -max(1, abs(int(delta)) // 120) * (1 if delta > 0 else -1)
         self.canvas.yview_scroll(units, 'units')
         return 'break'
+
+    def _chain(self, event):
+        """스스로 스크롤하는 칸(표·글 상자) 위의 휠: 칸이 더 갈 수 있으면 칸이, 끝에 닿았으면 페이지가 움직인다.
+
+        예전에는 칸 위에서는 페이지가 전혀 움직이지 않아, 작은 용어 표 위에 포인터가 있으면
+        아래 단추로 내려갈 수 없었다.
+        """
+        units = wheel_units(event)
+        try:
+            first, last = (float(value) for value in event.widget.yview())
+        except (AttributeError, tk.TclError, TypeError, ValueError):
+            return None
+        if (units < 0 and first > 0.0) or (units > 0 and last < 1.0):
+            return None                    # 칸 자신의 클래스 바인딩이 스크롤한다
+        return self._wheel(event)
 
     def _focus(self, event):
         control = event.widget
@@ -255,8 +435,10 @@ class ScrollArea:
             total = max(1, self.body.winfo_height())
             self.canvas.yview_moveto((self.canvas.canvasy(0) + offset) / total)
 
-    #: Widgets that scroll themselves. The page must not steal their wheel.
-    SELF_SCROLLING = (ttk.Combobox, ttk.Treeview, tk.Text, tk.Listbox)
+    #: Widgets that scroll themselves. The page takes the wheel only once they
+    #: reach their end (see ``_chain``). Comboboxes are not among them: their
+    #: wheel never changes the value (``calm_combobox_wheel``) and scrolls the page.
+    SELF_SCROLLING = (ttk.Treeview, tk.Text, tk.Listbox)
 
     #: Only controls that need keyboard focus assistance may auto-scroll.
     #: Buttons/checkbuttons are intentionally excluded: a mouse click giving a
@@ -283,9 +465,9 @@ class ScrollArea:
             key = str(widget)
             if key not in bound:
                 bound.add(key)
-                if not isinstance(widget, self.SELF_SCROLLING):
-                    for sequence in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
-                        widget.bind(sequence, self._wheel, add='+')
+                handler = self._chain if isinstance(widget, self.SELF_SCROLLING) else self._wheel
+                for sequence in WHEEL_SEQUENCES:
+                    widget.bind(sequence, handler, add='+')
                 if isinstance(widget, self.FOCUS_SCROLLING):
                     widget.bind('<FocusIn>', self._focus, add='+')
             for child in widget.winfo_children():

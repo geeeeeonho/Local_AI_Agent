@@ -5,7 +5,7 @@ import queue
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk, messagebox, scrolledtext
+from tkinter import ttk, messagebox, scrolledtext, font as tkfont
 from types import SimpleNamespace
 import webbrowser
 from core.projects.model import Project
@@ -16,15 +16,19 @@ from core.window_size import ACTIVITY_LINES, activity_lines
 from .widgets import (opening_geometry, set_text, set_status, theme,
                       wrap_to_parent)
 from .themes import themed
+from .attention import request_attention
 from . import views
 from .translation_controller import TranslationController
+from .subtitle_controller import SubtitleController
+from .speech_models_controller import SpeechModelsController
 from .tools_view import ToolsController
-from .models_view import ModelAccordion, CatalogColumns, model_display_name
+from .models_view import (ModelAccordion, CatalogColumns, CatalogMatrix, MatrixCell, OptionsRow,
+                          model_display_name)
 from .model_groups import group_catalog
 from .widgets import ScrollArea
 
 
-class DesktopWindow(TranslationController, ToolsController):
+class DesktopWindow(TranslationController, SubtitleController, SpeechModelsController, ToolsController):
     def __init__(self, app, services, *, root=None, start_polling=True):
         self.app, self.spec, self.services = app, SPECS[app], services
         self.root = root if root is not None else tk.Tk()
@@ -176,7 +180,9 @@ class DesktopWindow(TranslationController, ToolsController):
                               font=('Consolas',9),padx=14,pady=8,state='disabled',wrap='word'),
                               background='surface',foreground='muted',highlightbackground='border',highlightcolor='chat',
                               selectbackground='selected',selectforeground='fg')
-        self.activity.tag_configure('alert',foreground=self.theme.palette.danger)
+        # 끝난 작업은 진행 줄들 사이에서 바로 찾을 수 있게 굵은 성공색으로 남긴다.
+        self.activity.tag_configure('success',font=('Consolas',9,'bold'))
+        self.theme.tag_colors(self.activity,alert='danger',success='success')
         try:self._activity_visible=self.services.settings.activity_visible()
         except (OSError,ValueError):self._activity_visible=False
         self._apply_activity_visibility()
@@ -293,17 +299,24 @@ class DesktopWindow(TranslationController, ToolsController):
             except queue.Full:pass
 
     def log(self,text,*,level='info'):
-        # A failure used to look exactly like progress on the same muted line.
+        # A failure used to look exactly like progress on the same muted line,
+        # and so did a finished job: level='success' marks the end of something
+        # the user started, in the log, on the status line, and - when the
+        # window is behind another one - on the taskbar.
         text=str(text)
+        if level=='success':text='✔ '+text
         self.message.set(text[:90] + ('…' if len(text)>90 else ''))
-        self.message_label.configure(style='Alert.TLabel' if level=='error' else 'Muted.TLabel')
+        self.message_label.configure(style={'error':'Alert.TLabel','success':'Success.TLabel'}
+                                     .get(level,'Muted.TLabel'))
         self.activity.configure(state='normal')
         start=self.activity.index('end-1c')
         self.activity.insert('end',text+'\n')
         if level=='error':self.activity.tag_add('alert',start,'end-1c')
+        elif level=='success':self.activity.tag_add('success',start,'end-1c')
         if int(self.activity.index('end-1c').split('.')[0])>400:
             self.activity.delete('1.0','101.0')
         self.activity.see('end');self.activity.configure(state='disabled')
+        if level=='success':request_attention(self.root)
 
     def _handle_event(self,event):
         data=event.payload
@@ -313,6 +326,18 @@ class DesktopWindow(TranslationController, ToolsController):
                 self.translation_say('Working',str(data.get('message') or '번역 중...'))
                 if isinstance(data.get('total'),int):
                     self.set_translation_progress(data.get('done') or 0,data['total'],data.get('eta') or '')
+                elif data.get('phase'):         # 마무리 단계: 막대는 그대로 두고 옆에 단계 이름
+                    self.translation_progress_label.configure(text=str(data['phase']))
+            return
+        if event.topic=='runtime.progress' and data.get('service')=='subtitles':
+            if hasattr(self,'subtitle_status'):
+                self.subtitle_progress_event(data)
+            return
+        if event.topic=='runtime.progress' and data.get('service')=='glossary-review':
+            self.glossary_review_progress(data)
+            return
+        if event.topic=='runtime.progress' and data.get('service')=='speech-models':
+            self.speech_progress_event(data)
             return
         if event.topic.startswith('agent.') and self.agent_session is not None:
             if data.get('session')!=self.agent_session.id:return
@@ -401,7 +426,9 @@ class DesktopWindow(TranslationController, ToolsController):
         if self.closing:return False
         def finish(value):
             if done and not self.closing:done(value)
-            if announce:self.log(key+' completed')
+            # Changes the user asked for end in the success colour; background
+            # reads (mutate=False) keep the quiet line.
+            if announce:self.log(key+' completed',level='success' if mutate else 'info')
         def failed(exc):
             self.log(key+': '+str(exc),level='error')
             if error is not None and not self.closing:error(exc)
@@ -925,16 +952,14 @@ class DesktopWindow(TranslationController, ToolsController):
         if not hasattr(self, 'gpu_bars'):
             return
         from services.models.advisor import fit_for, projection
-        from launcher.models import model_catalog
         snapshot = self._gpu_advisor_snapshot or {}
         tag = self._gpu_inspected_model
         self.gpu_selected_model.set(
             '모델: ' + model_display_name(tag, limit=30) if tag
             else '모델 카드를 선택하세요')
-        entry = model_catalog.by_tag().get(tag) if tag else None
         estimate = snapshot.get('estimates', {}).get(tag)
         if estimate is None:
-            estimate = fit_for(tag, entry.memory_gb if entry else None)
+            estimate = fit_for(tag, self.services.models.catalog_memory_gb(tag))
         loaded = {str(name).casefold() for name in snapshot.get('loaded_tags', ())}
         same = bool(snapshot.get('loaded_known') and tag and tag.casefold() in loaded)
         values = projection(snapshot.get('gpu'), estimate, same_model_loaded=same)
@@ -1139,6 +1164,7 @@ class DesktopWindow(TranslationController, ToolsController):
         self.choice_checkbuttons={}
         self.choice_statuses={}
         self.choice_status_labels={}
+        self.choice_cards={}
         self.catalog_detail_widgets={}
         self.catalog_groups={}
         groups=group_catalog(catalog)
@@ -1152,91 +1178,84 @@ class DesktopWindow(TranslationController, ToolsController):
             self.catalog_install_count=tk.StringVar(master=self.root,value='')
         ttk.Label(tools,textvariable=self.catalog_install_count,
                   style='Muted.TLabel').pack(side='left',padx=(12,0))
-        self._roles_all_expanded=True
+        self._roles_all_expanded=False
         def toggle_all_roles():
             self._roles_all_expanded=not self._roles_all_expanded
             self.fold_catalog_roles(self._roles_all_expanded)
-            all_roles.configure(text='전체 접기' if self._roles_all_expanded
-                                else '전체 펼치기')
-        all_roles=ttk.Button(tools,text='전체 접기',command=toggle_all_roles)
+            all_roles.configure(text='옵션 모두 접기' if self._roles_all_expanded
+                                else '옵션 모두 펼치기')
+        all_roles=ttk.Button(tools,text='옵션 모두 펼치기',command=toggle_all_roles)
         all_roles.pack(side='right')
-        columns=CatalogColumns(self.choice_body)
-        self.catalog_columns=columns
+        # Roles are rows and 상/중/하 are columns: one tier of every role lines
+        # up under one heading, and every tier card is visible without folding.
+        levels=[tier['level_label'] for tier in (groups['roles'][0]['tiers'] if groups['roles'] else ())]
+        matrix=CatalogMatrix(self.choice_body,[label+' 단계' for label in levels] or ['상 단계','중 단계','하 단계'])
+        self.catalog_matrix=matrix
+        states=self._catalog_states()
 
         for role in groups['roles']:
             key='role:'+role['key']
             installed_count=len({entry['tag'] for tier in role['tiers']
                                  for entry in ([tier['recommended']] + tier['options'])
                                  if entry is not None and entry['installed']})
-            # Full names remain in the explanatory body; short card headings
-            # are essential so four columns fit even on a laptop.
             short_title=role['title'].split(' (',1)[0]
-            section=self.add_catalog_group(
-                columns.add(),key,
-                f"{short_title} · 설치 {installed_count}개",
-                expanded=True)
-            if role['desc']:
-                desc=ttk.Label(section.body,text=role['desc'],
-                               style='Muted.TLabel',wraplength=175,justify='left')
-                desc.pack(anchor='w',fill='x',pady=(4,6))
-                wrap_to_parent(desc,inset=12,minimum=140)
+            label_cell,cells,options_body=matrix.add_role(
+                short_title,f'설치 {installed_count}개',role['desc'])
+            self.catalog_groups[key]=MatrixCell(label_cell)
             for tier in role['tiers']:
                 primary=tier['recommended']
                 label=tier['level_label']
+                cell=cells.get(tier['number'])
+                if cell is None:
+                    continue
+                self.catalog_groups[key+':tier:'+str(tier['number'])]=cell
                 if primary is None:
-                    ttk.Label(section.body,text=label+' 단계 · 권장 모델 정보 없음',
+                    ttk.Label(cell.body,text=label+' 단계 · 권장 모델 정보 없음',
                               style='Muted.TLabel').pack(anchor='w')
                     continue
-                primary_section=self.add_catalog_group(
-                    section.body,key+':tier:'+str(tier['number']),
-                    f"{label} 단계 (권장) · {'설치됨' if primary['installed'] else '미설치'}",
-                    expanded=bool(primary['installed'] or primary['recommended']
-                                  or (not catalog['recommended'] and tier['number']==3)),
-                    compact=True)
                 self.add_catalog_row(
-                    primary_section.body,primary,
-                    checked=primary['installed'] or primary['recommended'],
-                    status=f'{label} 단계 권장')
+                    cell.body,primary,
+                    checked=primary['installed'] or primary['recommended'])
                 featured=tier.get('featured',())
                 if featured:
-                    ttk.Separator(primary_section.body,orient='horizontal').pack(
-                        fill='x',pady=(8,5))
                     hint=ttk.Label(
-                        primary_section.body,
+                        cell.body,
                         text='이미지/OCR 특화 추천 · 기본 자동 설치에는 포함되지 않습니다',
-                        style='Manage.CardMuted.TLabel',
-                        wraplength=175,justify='left')
-                    hint.pack(anchor='w',fill='x',pady=(0,3))
+                        style='Muted.TLabel',wraplength=175,justify='left')
+                    hint.pack(anchor='w',fill='x',pady=(4,0))
                     wrap_to_parent(hint,inset=12,minimum=120)
                     for model in featured:
                         self.add_catalog_row(
-                            primary_section.body,model,
-                            checked=model['installed'] or model['recommended'],
-                            status=f"{label} 단계 · {model['note']}")
+                            cell.body,model,
+                            checked=model['installed'] or model['recommended'])
             if role['optional_count']:
-                options_section=self.add_catalog_group(
-                    section.body,key+':options',
-                    f"추가 옵션 ({role['optional_count']}개)",
-                    expanded=False,compact=True)
+                options_key=key+':options'
+                options=OptionsRow(
+                    label_cell,options_body,f"추가 옵션 {role['optional_count']}개",
+                    expanded=states.get(options_key,False),
+                    on_change=lambda opened,k=options_key: states.__setitem__(k,opened))
+                self.catalog_groups[options_key]=options
                 for tier in role['tiers']:
-                    # Featured choices have their own visible card beside the
-                    # tier primary. Do not render a duplicate checkbox in the
-                    # collapsed extra-options list.
+                    # Featured choices already have a card in the tier cell.
                     featured_tags={model['tag'] for model in tier.get('featured',())}
                     extra_models=[model for model in tier['options']
                                   if model['tag'] not in featured_tags]
                     if not extra_models:
                         continue
-                    ttk.Label(options_section.body,
-                              text=tier['level_label']+' 단계 선택 모델',
-                              style='Section.TLabel').pack(
-                                  anchor='w',pady=(12,2))
+                    cell=matrix.option_cell(options_body,tier['number'])
+                    ttk.Label(cell,text=tier['level_label']+' 단계 선택지',
+                              style='Muted.TLabel').pack(anchor='w',pady=(2,0))
                     for model in extra_models:
                         self.add_catalog_row(
-                            options_section.body,model,
-                            checked=model['installed'] or model['recommended'],
-                            status=tier['level_label']+' 단계 선택')
+                            cell,model,
+                            checked=model['installed'] or model['recommended'])
+            else:
+                options_body.grid_remove()
 
+        # Models outside the role table (RAG embedders, other picks) stay in
+        # folded sections below it, side by side when there is room.
+        columns=CatalogColumns(self.choice_body)
+        self.catalog_columns=columns
         extra=groups['extra']
         other=[model for model in extra if model.get('kind')!='embed']
         embeddings=[model for model in extra if model.get('kind')=='embed']
@@ -1287,11 +1306,15 @@ class DesktopWindow(TranslationController, ToolsController):
         self.choice_scroller.bind_content()
         self.uncatalogued_panel.bind_content()
 
-    def add_catalog_group(self,parent,key,title,*,expanded=False,compact=False):
+    def _catalog_states(self):
+        """Fold state the user chose, kept across catalogue refreshes."""
         states=getattr(self,'_catalog_group_state',None)
         if states is None:
-            states={}
-            self._catalog_group_state=states
+            states=self._catalog_group_state={}
+        return states
+
+    def add_catalog_group(self,parent,key,title,*,expanded=False,compact=False):
+        states=self._catalog_states()
         section=ModelAccordion(
             parent,title,expanded=states.get(key,expanded),compact=compact,
             on_change=lambda opened,k=key: states.__setitem__(k,opened))
@@ -1307,14 +1330,12 @@ class DesktopWindow(TranslationController, ToolsController):
                 value=getattr(self,'_previous_catalog_choices',{}).get(tag,checked))
             self.choice_vars[tag]=var
             self._catalog_choice_defaults[tag]=checked
-        card=ttk.Frame(parent,style='Manage.Card.TFrame',padding=7)
-        card.pack(fill='x',pady=3)
+        # Compact card, three lines: name · GPU / checkbox · badge / size · note · details.
+        card=ttk.Frame(parent,style='Model.CardMissing.TFrame',padding=(6,4))
+        card.pack(fill='x',pady=2)
+        self.choice_cards.setdefault(tag,[]).append(card)
         state_text=tk.StringVar(master=self.root)
         self.choice_statuses.setdefault(tag,[]).append(state_text)
-        label=ttk.Label(card,textvariable=state_text,style='Model.StateMissing.TLabel',
-                        anchor='w')
-        label.pack(anchor='w',fill='x',pady=(0,3))
-        self.choice_status_labels.setdefault(tag,[]).append(label)
         visible_name=model_display_name(tag) if model.get('desc') else tag
         # Put the inspector beside the title instead of adding a fourth row
         # of controls to every compact model card.
@@ -1324,39 +1345,60 @@ class DesktopWindow(TranslationController, ToolsController):
                              style='Manage.Card.TLabel',wraplength=140,
                              justify='left')
         name_label.pack(side='left',fill='x',expand=True)
-        wrap_to_parent(name_label,inset=94,minimum=110)
-        ttk.Button(heading,text='GPU 보기',style='Manage.Details.TButton',
+        wrap_to_parent(name_label,inset=60,minimum=110)
+        ttk.Button(heading,text='GPU',style='Manage.Details.TButton',
                    command=lambda t=tag:self.inspect_model(t)).pack(
                        side='right',padx=(3,0))
         # The checkbox's meaning depends on what is actually on disk.
         # "selected" is a future intent, never proof that the file exists.
-        choice_label='이 모델 유지 (해제=삭제)' if model['installed'] else '이 모델 설치'
+        choice_label='유지 (해제=삭제)' if model['installed'] else '이 모델 설치'
+        # The disk/plan badge sits on the checkbox line, where the decision is made.
+        choice_row=ttk.Frame(card,style='Manage.CardBody.TFrame')
+        choice_row.pack(fill='x',pady=(1,0))
+        # Both stay children of the card (callers find the card as box.master)
+        # and are only placed in the row.
+        label=ttk.Label(card,textvariable=state_text,style='Model.StateMissing.TLabel',
+                        justify='center')
+        label.pack(in_=choice_row,side='right',padx=(6,0))
         box=ttk.Checkbutton(card,text=choice_label,variable=var,
                             command=self.update_choice_summary,
                             style='Card.TCheckbutton')
-        box.pack(anchor='w',fill='x')
-        # A short status/size line is easier to scan in a four-column grid.
+        box.pack(in_=choice_row,side='left')
+        self.choice_status_labels.setdefault(tag,[]).append(label)
+        # In the narrow four-column grid the badge would be cut off beside the
+        # checkbox text; there it wraps onto two lines instead.
+        def fit_badge(_event=None,row=choice_row,badge=label,check=box,text=state_text):
+            # Compare with the text's own width, not the label's: the label
+            # shrinks once it wraps, which would undo the wrap and loop.
+            try:font=tkfont.nametofont(ttk.Style(badge).lookup(badge.cget('style'),'font') or 'TkDefaultFont')
+            except tk.TclError:font=tkfont.Font(root=badge,font=ttk.Style(badge).lookup(badge.cget('style'),'font'))
+            natural=font.measure(text.get())+16
+            room=row.winfo_width()-check.winfo_reqwidth()-12
+            # Two fixed states (one line / about half width): following the room
+            # pixel by pixel resized the row, which changed the room again.
+            wanted=0 if room<=0 or room>=natural else max(64,int(natural*.6))
+            if str(badge.cget('wraplength'))!=str(wanted):
+                badge.configure(wraplength=wanted)
+        state_text.trace_add('write',lambda *_:fit_badge())
+        choice_row.bind('<Configure>',fit_badge,add='+')
+        self.choice_checkbuttons.setdefault(tag,[]).append(box)
+        # Size, note and the details toggle share one line under the checkbox.
+        # The labels stay children of the card and are only placed in the row.
+        meta=ttk.Frame(card,style='Manage.CardBody.TFrame')
+        meta.pack(fill='x',padx=(20,0))
         details=[status] if status else []
         if model.get('size_gb'):
             details.append(f"~{model['size_gb']:.1f} GB")
         if show_role and model.get('role'):
             details.append(model['role'])
+        size_label=None
         if details:
-            details_label=ttk.Label(card,text=' · '.join(details),
-                                    style='Manage.CardMuted.TLabel',
-                                    wraplength=150,justify='left')
-            details_label.pack(anchor='w',fill='x',padx=(20,0))
-            wrap_to_parent(details_label,inset=38,minimum=110)
-        self.choice_checkbuttons.setdefault(tag,[]).append(box)
-        if model.get('note'):
-            note_label=ttk.Label(card,text=model['note'],style='Manage.CardMuted.TLabel',
-                                 wraplength=150,justify='left')
-            note_label.pack(anchor='w',fill='x',padx=(20,0),pady=(3,0))
-            wrap_to_parent(note_label,inset=38,minimum=110)
+            size_label=ttk.Label(card,text=' · '.join(details),style='Manage.CardMuted.TLabel')
+            size_label.pack(in_=meta,side='left')
         if model.get('desc'):
             # Full descriptions are valuable, but repeating them for every
-            # recommended tier made the four-column comparison impractically
-            # tall. Display details only when requested, per shared model tag.
+            # recommended tier made the comparison impractically tall.
+            # Display details only when requested, per shared model tag.
             desc=ttk.Label(card,text='전체 태그: '+tag+'\n'+model['desc'],
                            style='Manage.CardMuted.TLabel',
                            wraplength=150,justify='left')
@@ -1366,10 +1408,31 @@ class DesktopWindow(TranslationController, ToolsController):
                 card,text='설명 접기 ▲' if opened else '설명 보기 ▼',
                 style='Manage.Details.TButton',
                 command=lambda model_tag=tag:self.toggle_catalog_detail(model_tag))
-            detail_button.pack(anchor='w',padx=(16,0),pady=(2,0))
+            detail_button.pack(in_=meta,side='right')
             if opened:
                 desc.pack(anchor='w',fill='x',padx=(20,0),pady=(3,0))
             self.catalog_detail_widgets.setdefault(tag,[]).append((desc,detail_button))
+        if model.get('note'):
+            # Beside the size when it fits; on its own line under it when the
+            # card is narrow. Decided from the text's own width (two fixed
+            # states), so re-placing the label cannot feed back into the check.
+            note_label=ttk.Label(card,text=model['note'],style='Manage.CardMuted.TLabel',
+                                 justify='left')
+            def place_note(_event=None,label=note_label,row=meta,size=size_label):
+                font=tkfont.nametofont('TkDefaultFont')
+                try:font=tkfont.Font(root=label,font=ttk.Style(label).lookup(label.cget('style'),'font'))
+                except tk.TclError:pass
+                used=sum(widget.winfo_reqwidth()+8 for widget in row.pack_slaves() if widget is not label)
+                inline=row.winfo_width()-used>=font.measure(model['note'])+12
+                where=str(label.pack_info().get('in')) if label.winfo_manager() else ''
+                if inline and where!=str(row):
+                    label.pack_forget()
+                    label.pack(in_=row,side='left',padx=(8,0))
+                elif not inline and where!=str(card):
+                    label.pack_forget()
+                    label.pack(in_=card,after=row,anchor='w',padx=(20,0))
+            note_label.pack(in_=meta,side='left',padx=(8,0))
+            meta.bind('<Configure>',place_note,add='+')
 
     def toggle_catalog_detail(self,tag):
         if not hasattr(self,'_catalog_detail_state'):
@@ -1384,9 +1447,10 @@ class DesktopWindow(TranslationController, ToolsController):
             button.configure(text='설명 접기 ▲' if opened else '설명 보기 ▼')
 
     def fold_catalog_roles(self, expanded):
-        """Fold top-level role and extra groups, preserving nested tier states."""
+        """Open or close every foldable part: each role's options row and the
+        sections below the table. Tier cards are always visible."""
         for key, section in getattr(self, 'catalog_groups', {}).items():
-            if key.count(':') == 1 and key.startswith(('role:', 'extra:')):
+            if key.endswith(':options') or (key.startswith('extra:') and key.count(':') == 1):
                 section.set_expanded(expanded)
 
     def selected_tags(self):
@@ -1424,6 +1488,8 @@ class DesktopWindow(TranslationController, ToolsController):
                 variable.set(state)
             for label in self.choice_status_labels.get(tag,()):
                 label.configure(style=style)
+            for card in getattr(self,'choice_cards',{}).get(tag,()):
+                card.configure(style=style.replace('.State','.Card').replace('.TLabel','.TFrame'))
 
         try:plan=self.services.models.plan_changes(self.selected_tags(),installed=installed)
         except Exception as exc:
@@ -1587,7 +1653,7 @@ class DesktopWindow(TranslationController, ToolsController):
                 self.log(kind+' 실패 '+tag+': '+error,level='error')
             self.log(f"설치 {len(done['install'])}개 · 삭제 {len(done['remove'])}개 완료"
                      + (f" · 실패 {len(done['failed'])}개" if done['failed'] else ''),
-                     level='error' if done['failed'] else 'info')
+                     level='error' if done['failed'] else 'success')
             self.load_catalog();self.refresh_stack();self.refresh_installed_summary()
             if 'models' in self.pages:self.refresh_models()
 
@@ -1740,7 +1806,7 @@ class DesktopWindow(TranslationController, ToolsController):
             self._setup_cancel.clear()
             if hasattr(self,'setup_status'):
                 self.setup_status.set('완료 · 설치 / 복구가 끝났습니다. 상태를 다시 확인합니다.')
-            self.log('설치 / 복구 완료 · 상태를 다시 확인합니다.')
+            self.log('설치 / 복구 완료 · 상태를 다시 확인합니다.',level='success')
             self.refresh_health(fresh=True)
 
         def failed(exc):
@@ -1769,6 +1835,8 @@ class DesktopWindow(TranslationController, ToolsController):
         # 번역 중이면 모델 응답을 기다리지 않고 끊어 창이 '응답 없음'으로 멈추지 않게 한다.
         translator=getattr(self.services,'translator',None)
         if translator is not None and hasattr(translator,'abort'):translator.abort()
+        subtitles=getattr(self.services,'subtitles',None)
+        if subtitles is not None and hasattr(subtitles,'abort'):subtitles.abort()
         session=self.services.agent.session
         if session is not None:
             session.closing.set()

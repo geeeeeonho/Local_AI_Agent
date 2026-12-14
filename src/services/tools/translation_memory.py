@@ -12,7 +12,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-PLAN_VERSION = 2
+# 3: 비밀번호·코드형 낱말과 자막 시각을 보호하도록 바뀌어 예전 체크포인트의 구간 토큰과 맞지 않는다.
+PLAN_VERSION = 3
 MAX_GLOSSARY = 40         # 처음 계획에서 정하는 용어 수
 MAX_TERMS = 240           # 번역 중 배운 용어까지 포함한 저장 상한(프롬프트에는 해당 배치에 나오는 것만)
 MAX_SPEAKERS = 16
@@ -52,7 +53,7 @@ class TranslationMemory:
         }, ensure_ascii=False)
 
     def to_json(self) -> str:
-        data = {key:value for key,value in self.__dict__.items() if key not in ('guide','enforced','think','target','source_language','file_label')}
+        data = {key:value for key,value in self.__dict__.items() if key not in ('guide','enforced','think','think_tokens','target','source_language','file_label')}
         return json.dumps(data, ensure_ascii=False)
 
     @classmethod
@@ -283,6 +284,14 @@ class Checkpoint:
     def set(self,key,value):
         self.connection.execute('INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)',(key,value))
         self.connection.commit()
+
+    def get_secret(self,key):
+        """값을 넣을 때처럼 (Windows에서는 계정 전용으로) 암호화해 둔 문자열을 읽는다."""
+        value=self.get(key)
+        return None if value is None else self._open(value)
+
+    def set_secret(self,key,value):
+        self.set(key,self._seal(value))
 
     def memory(self):
         value=self.get('memory')

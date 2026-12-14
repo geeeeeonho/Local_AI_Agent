@@ -13,6 +13,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from .widgets import PanelHost, ScrollArea, Disclosure, note, set_text, text_box, wrap_to_parent
+from . import speech_models_view
 
 
 def model_display_name(tag, limit=35):
@@ -127,6 +128,125 @@ class CatalogColumns:
         for index, slot in enumerate(self.slots):
             slot.grid(row=index // columns, column=index % columns,
                       sticky='nsew', padx=2, pady=2)
+
+
+class MatrixCell:
+    """One role x tier cell of the catalogue table. Always shown."""
+
+    expanded = True
+
+    def __init__(self, frame):
+        self.frame = self.body = frame
+
+    def set_expanded(self, expanded, *, notify=True):
+        """Tier cells do not fold; kept so every catalogue group has the same interface."""
+
+
+class OptionsRow:
+    """A role's alternative models, in a row under it and in the same tier columns.
+
+    The toggle sits in the role's label cell, so opening it never shifts any
+    other role's cards sideways; it only adds a row below that role.
+    """
+
+    def __init__(self, toggle_parent, body, title, *, expanded=False, on_change=None):
+        self.title = title
+        self.body = self.frame = body
+        self._expanded = None
+        self._on_change = on_change
+        self.button = ttk.Button(toggle_parent, style='Manage.Toggle.TButton',
+                                 command=self.toggle)
+        self.button.pack(anchor='w', fill='x', pady=(3, 0))
+        self.set_expanded(expanded, notify=False)
+
+    @property
+    def expanded(self):
+        return bool(self._expanded)
+
+    def set_expanded(self, expanded, *, notify=True):
+        expanded = bool(expanded)
+        changed = expanded != self._expanded
+        if expanded:
+            self.body.grid()
+        else:
+            self.body.grid_remove()
+        self._expanded = expanded
+        self.button.configure(text=('▼  ' if expanded else '▶  ') + self.title)
+        if changed and notify and self._on_change:
+            self._on_change(expanded)
+
+    def toggle(self):
+        self.set_expanded(not self._expanded)
+
+
+class CatalogMatrix:
+    """Roles as rows and 상/중/하 tiers as columns.
+
+    The previous picker nested role > tier > options in accordions laid out as
+    uneven masonry columns, so the same tier of two roles never lined up and
+    about thirty fold buttons stood between the user and a comparison. Here
+    every tier card is always visible in its column; the only folds left are
+    each role's optional alternatives, which open as a row in the same columns.
+    """
+
+    TIERS = 3
+    ROLE_WIDTH = 170
+
+    def __init__(self, parent, headers):
+        self.frame = ttk.Frame(parent)
+        self.frame.pack(fill='x')
+        self.frame.columnconfigure(0, weight=0, minsize=self.ROLE_WIDTH)
+        for column in range(1, self.TIERS + 1):
+            self.frame.columnconfigure(column, weight=1, uniform='tier')
+        ttk.Label(self.frame, text='역할', style='Muted.TLabel').grid(
+            row=0, column=0, sticky='w', padx=(4, 6), pady=(0, 4))
+        for column, text in enumerate(headers[:self.TIERS], start=1):
+            ttk.Label(self.frame, text=text, style='Section.TLabel').grid(
+                row=0, column=column, sticky='w', padx=6, pady=(0, 4))
+        self._row = 1
+        self.roles = []
+
+    def add_role(self, title, detail='', description=''):
+        """Rows for one role: separator, its tier cells, and a hidden options row.
+        Returns (label cell, {tier number: MatrixCell}, options body)."""
+        ttk.Separator(self.frame, orient='horizontal').grid(
+            row=self._row, column=0, columnspan=self.TIERS + 1, sticky='ew', pady=(2, 2))
+        row = self._row + 1
+        label = ttk.Frame(self.frame, padding=(4, 1, 8, 1))
+        label.grid(row=row, column=0, sticky='nw')
+        heading = ttk.Frame(label)
+        heading.pack(anchor='w', fill='x')
+        ttk.Label(heading, text=title, style='Section.TLabel').pack(side='left')
+        if detail:
+            ttk.Label(heading, text=detail, style='Muted.TLabel').pack(side='left', padx=(6, 0))
+        if description:
+            text = ttk.Label(label, text=description, style='Muted.TLabel',
+                             wraplength=self.ROLE_WIDTH - 12, justify='left')
+            text.pack(anchor='w', pady=(3, 0))
+        cells = {}
+        for number in range(1, self.TIERS + 1):
+            frame = ttk.Frame(self.frame, padding=(3, 0))
+            frame.grid(row=row, column=number, sticky='nsew')
+            cells[number] = MatrixCell(frame)
+        options = ttk.Frame(self.frame)
+        options.grid(row=row + 1, column=1, columnspan=self.TIERS, sticky='ew', pady=(2, 0))
+        for column in range(self.TIERS):
+            options.columnconfigure(column, weight=1, uniform='option')
+        self._row += 3
+        self.roles.append(cells)
+        return label, cells, options
+
+    @staticmethod
+    def option_cell(options, number):
+        """The options-row cell under tier ``number`` (created on first use)."""
+        cells = getattr(options, '_cells', None)
+        if cells is None:
+            cells = options._cells = {}
+        if number not in cells:
+            cell = ttk.Frame(options, padding=(3, 0))
+            cell.grid(row=0, column=number - 1, sticky='nsew')
+            cells[number] = cell
+        return cells[number]
 
 
 class Stack:
@@ -462,7 +582,8 @@ def build(parent, w):
     w.model_tabs.pack(fill='both', expand=True)
     pages = (('stack', '현재 스택', _stack),
              ('choose', '설치 · 모델 관리', _choose),
-             ('disk', '디스크 사용량', _disk))
+             ('disk', '디스크 사용량', _disk),
+             ('speech', '음성 인식 (자막)', speech_models_view.build))
     w.model_pages = {}
     for key, title, builder in pages:
         page = ttk.Frame(w.model_tabs, padding=(5, 7))
@@ -472,6 +593,11 @@ def build(parent, w):
     # Most users open Models to browse or manage installations. The runtime
     # stack remains one click away, and the Ollama repair action selects it.
     w.model_tabs.select(w.model_pages['choose'])
+    # 음성 인식 탭은 열 때마다 엔진·모델 상태를 다시 확인한다(파일 확인만, 네트워크 없음).
+    def tab_changed(_event):
+        if w.model_tabs.select() == str(w.model_pages['speech']):
+            w.refresh_speech_status()
+    w.model_tabs.bind('<<NotebookTabChanged>>', tab_changed, add='+')
 
 
 def _stack(parent, w):
@@ -499,7 +625,7 @@ def _choose(parent, w):
     layout = Stack(parent)
     layout.fixed(lambda box: _selection_toolbar(box,w),pad=(0,3))
     layout.fixed(lambda box: _note(box,
-        '체크 = 설치 또는 유지 · GPU 보기는 모델 실행 예상량만 확인합니다.'),
+        '체크 = 설치 또는 유지 · GPU 버튼은 모델 실행 예상량만 확인합니다.'),
         pad=(0,3))
     # Two lines that each said one short thing, stacked above the list. On a
     # laptop that list had ninety-nine pixels to show twenty-five models in,

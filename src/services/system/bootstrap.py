@@ -9,6 +9,27 @@ def initialize_language(project_root, language=None):
     initialize(Path(project_root), override=language)
 
 
+def bootstrap_first_run(runtime_root, app_dir, project_root, env_dir):
+    """이 Windows 기기에 LocalAI 정책이 아직 없으면 첫 계정을 등록한다(설치 단계 위임).
+    앱 화면 층이 installer를 직접 불러오지 않도록 여기서 감싼다."""
+    from installer.steps.machine import bootstrap_first_run as bootstrap
+    return bootstrap(runtime_root, app_dir, project_root, env_dir)
+
+
+def connect_account_to_shared_ollama(model_dir=None):
+    """Point this account's default Ollama store at the shared one and keep
+    its own Ollama from taking 11434 at sign-in (installer.steps.ollama.
+    connect_account). Needs no administrator, so every account gets it on its
+    first launch. Never stops the application."""
+    try:
+        from installer.steps import ollama
+        if model_dir is None:
+            from project_paths import MODEL_STORAGE_DIR as model_dir
+        return ollama.connect_account(Path(model_dir))
+    except Exception:
+        return ''
+
+
 def install_exit_hooks(project_root):
     """Install the process-wide shutdown hooks used by managed runtimes.
 

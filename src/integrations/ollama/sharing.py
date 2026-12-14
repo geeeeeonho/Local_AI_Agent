@@ -7,6 +7,8 @@ Ollama CLI/Tray processes.
 """
 from __future__ import annotations
 
+import os
+import stat
 from pathlib import Path
 
 from core.models import sharing as policy
@@ -16,7 +18,8 @@ from integrations.windows import acl
 __all__ = ['read', 'repair', 'Sharing', 'VARIABLE', 'principal_sid',
            'ensure_readable', 'ensure_read_only', 'OWNER_RIGHTS_SID',
            'publish_machine_variable', 'publish_user_variable',
-           'publish_variable', 'describe']
+           'publish_variable', 'publish_machine_path', 'link_profile_store',
+           'describe']
 
 # The local Users group, by SID so it works on a non-English Windows.
 BUILTIN_USERS_SID = policy.USERS_SID
@@ -161,6 +164,177 @@ def publish_variable(model_dir: Path, *, windows=None) -> str:
     if publish_user_variable(model_dir, windows=windows):
         return 'user'
     return ''
+
+
+MACHINE_ENVIRONMENT_KEY = r'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+
+
+def _path_with_first(value: str, folder) -> str:
+    """``value`` (a PATH) with ``folder`` first and nowhere else.
+
+    Windows builds a process's PATH as the machine's entries, then the
+    account's own, so a folder first in the machine PATH wins over an Ollama
+    an account installed for itself (its installer adds itself to that
+    account's PATH only). Nothing else in the PATH moves or goes.
+    """
+    from core import ollama_paths
+    entries = [entry for entry in str(value or '').split(';') if entry.strip()]
+    kept = [entry for entry in entries
+            if not ollama_paths._same_windows_path(entry, folder)]
+    return ';'.join([str(folder)] + kept)
+
+
+def _read_machine_path():
+    """(value, registry type) of the machine PATH, or None when unreadable."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, MACHINE_ENVIRONMENT_KEY) as key:
+            value, kind = winreg.QueryValueEx(key, 'Path')
+    except (OSError, ImportError):
+        return None
+    return (value, kind) if isinstance(value, str) else None
+
+
+def _write_machine_path(value: str, kind) -> bool:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, MACHINE_ENVIRONMENT_KEY, 0,
+                            winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, 'Path', 0, kind, value)
+    except (OSError, ImportError):
+        return False
+    return True
+
+
+def _announce_environment_change() -> None:
+    """Tell running programs (Explorer first) the saved environment changed,
+    so a program started from them afterwards gets the new PATH without a
+    sign-out. Best effort: the value is saved either way."""
+    try:
+        import ctypes
+        HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG = 0xFFFF, 0x001A, 0x0002
+        result = ctypes.c_ulong()
+        ctypes.windll.user32.SendMessageTimeoutW(
+            HWND_BROADCAST, WM_SETTINGCHANGE, 0, 'Environment', SMTO_ABORTIFHUNG,
+            5000, ctypes.byref(result))
+    except Exception:
+        pass
+
+
+def publish_machine_path(folder: Path, *, windows=None) -> bool:
+    """Put the shared Ollama first in the machine PATH, for every account.
+
+    The broker's folder was on the PATH only of the account that installed it
+    (OllamaSetup is per user), so a program that starts ``ollama`` itself -
+    another app, a script, ``ollama serve`` typed by hand - found no Ollama on
+    any other account, or found that account's own copy serving its own
+    per-user store. Written with winreg, not ``setx``: setx cuts a value at
+    1024 characters, and a machine PATH is often longer. Needs administrator.
+    """
+    if not acl.on_windows(windows):
+        return True
+    current = _read_machine_path()
+    if current is None:
+        return False
+    value, kind = current
+    wanted = _path_with_first(value, folder)
+    if wanted == value:
+        return True
+    if not _write_machine_path(wanted, kind):
+        return False
+    _announce_environment_change()
+    return True
+
+
+# What link_profile_store found and did.
+LINKED = 'linked'
+ALREADY_LINKED = 'already'
+HOLDS_MODELS = 'holds-models'
+OTHER_LINK = 'other-link'
+NO_STORE = 'no-store'
+LINK_FAILED = 'failed'
+
+
+def _is_link(path: Path) -> bool:
+    """A symlink, or a directory junction (which ``islink`` does not see)."""
+    if os.path.islink(path):
+        return True
+    try:
+        tag = getattr(os.lstat(path), 'st_reparse_tag', 0)
+    except OSError:
+        return False
+    return tag == getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', -1)
+
+
+def _link_target(path: Path) -> str:
+    target = os.readlink(path)
+    # A junction reads back in NT form: \\?\C:\LocalAI\models.
+    return target[4:] if target.startswith('\\\\?\\') else target
+
+
+def _same_folder(left, right) -> bool:
+    return (os.path.normcase(os.path.abspath(str(left)))
+            == os.path.normcase(os.path.abspath(str(right))))
+
+
+def _holds_files(folder: Path) -> bool:
+    for _root, _dirs, files in os.walk(folder):
+        if files:
+            return True
+    return False
+
+
+def _remove_empty_tree(folder: Path) -> None:
+    for root, dirs, _files in os.walk(folder, topdown=False):
+        for name in dirs:
+            os.rmdir(os.path.join(root, name))
+    os.rmdir(folder)
+
+
+def _make_link(link: Path, target: Path, windows=None) -> None:
+    """A directory junction on Windows: unlike a symlink it needs neither
+    administrator nor Developer Mode, so each account can make its own."""
+    if acl.on_windows(windows):
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def link_profile_store(home: Path, store: Path, *, windows=None) -> str:
+    """Point an account's default Ollama store at the shared one.
+
+    Ollama's default is ``<home>/.ollama/models``. Programs that ask the
+    server, or start ``ollama`` with OLLAMA_MODELS, already reach the shared
+    store; a program that opens that folder itself - an importer reading the
+    manifests, a tool linking blobs into another runner - found it empty on
+    every account but the one that pulled. A junction there sends it to the
+    shared library too.
+
+    Only a store with nothing in it is turned: models an account pulled for
+    itself, or a link it made elsewhere, are its own and are left as they
+    are. ``.ollama`` itself (the account's key, history) is not touched.
+    """
+    store, models = Path(store), Path(home) / '.ollama' / 'models'
+    if not store.is_dir():
+        return NO_STORE
+    if _is_link(models):
+        try:
+            target = _link_target(models)
+        except OSError:
+            return OTHER_LINK
+        return ALREADY_LINKED if _same_folder(target, store) else OTHER_LINK
+    try:
+        if models.exists():
+            if _holds_files(models):
+                return HOLDS_MODELS
+            # Ollama makes blobs/ and manifests/ on its first start.
+            _remove_empty_tree(models)
+        models.parent.mkdir(parents=True, exist_ok=True)
+        _make_link(models, store, windows=windows)
+    except OSError:
+        return LINK_FAILED
+    return LINKED
 
 
 def repair(model_dir=None, *, windows=None) -> dict:

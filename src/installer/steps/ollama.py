@@ -187,6 +187,126 @@ def disable_login_autostart() -> bool:
     return not shortcut.exists()
 
 
+#: Where Windows keeps the accounts' profile folders, by SID.
+PROFILE_LIST_KEY = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
+#: Startup folder below a profile, and Ollama's login entry in it.
+STARTUP_ENTRY = Path("AppData", "Roaming", "Microsoft", "Windows", "Start Menu",
+                     "Programs", "Startup", "Ollama.lnk")
+
+
+def _profile_dirs():
+    """Every local account's profile folder (SIDs of real accounts only)."""
+    try:
+        import winreg
+    except ImportError:
+        return []
+    folders = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, PROFILE_LIST_KEY) as key:
+            index = 0
+            while True:
+                try:
+                    sid = winreg.EnumKey(key, index)
+                except OSError:
+                    break
+                index += 1
+                if not sid.startswith("S-1-5-21-"):
+                    continue  # SYSTEM, LocalService, NetworkService
+                try:
+                    with winreg.OpenKey(key, sid) as profile:
+                        value, _kind = winreg.QueryValueEx(profile, "ProfileImagePath")
+                except OSError:
+                    continue
+                if isinstance(value, str) and value.strip():
+                    folders.append(Path(os.path.expandvars(value.strip())))
+    except OSError:
+        return []
+    return folders
+
+
+def disable_login_autostart_everywhere(profiles=None) -> list:
+    """Remove Ollama's login entry from every account. Returns what was left.
+
+    disable_login_autostart covers the account running setup. An account that
+    installed Ollama for itself keeps its own entry, and that tray app takes
+    11434 at sign-in, serving that account's per-user store before LocalAI's
+    broker is started - so every program on the machine, LocalAI's included,
+    talked to a server without the shared models. That account's Ollama stays
+    installed and starts when opened; only its start at sign-in goes. Another
+    account's profile is writable only by an administrator, so entries that
+    could not be removed are returned for the log rather than raising.
+    """
+    if not _is_windows():
+        return []
+    left = []
+    for profile in (_profile_dirs() if profiles is None else profiles):
+        entry = Path(profile) / STARTUP_ENTRY
+        try:
+            present = entry.exists()
+        except OSError:
+            continue  # a profile this account may not look into says nothing
+        if not present:
+            continue
+        try:
+            entry.unlink()
+        except OSError:
+            left.append(entry)
+    return left
+
+
+def link_profile_stores(model_dir: Path, profiles=None) -> dict:
+    """Point every account's default Ollama store at the shared one.
+
+    Returns {profile: what link_profile_store found}. Setup runs it for every
+    profile, so an account that has not opened LocalAI yet is covered too;
+    each launch of LocalAI does it again for its own account (connect_account),
+    which needs no administrator.
+    """
+    from integrations.ollama import sharing
+    if not _is_windows():
+        return {}
+    return {Path(profile): sharing.link_profile_store(Path(profile), Path(model_dir))
+            for profile in (_profile_dirs() if profiles is None else profiles)}
+
+
+def connect_account(model_dir: Path, home: Optional[Path] = None) -> str:
+    """What one account's launch does for it, without administrator: its
+    default store points at the shared one, and its own Ollama does not take
+    11434 at its next sign-in."""
+    from integrations.ollama import sharing
+    if not _is_windows():
+        return ""
+    home = Path(home) if home is not None else ollama_paths.home()
+    status = sharing.link_profile_store(home, Path(model_dir))
+    disable_login_autostart_everywhere([home])
+    return status
+
+
+def publish_executable_path(paths: Dict[str, Path]) -> bool:
+    """Make the shared broker the ``ollama`` every account finds first."""
+    from integrations.ollama import sharing
+    folder = Path(paths["ollama"])
+    if sharing.publish_machine_path(folder):
+        return True
+    utils.warn("시스템 PATH 맨 앞에 공용 Ollama 경로를 넣지 못했습니다(관리자 권한 필요): %s"
+               % folder)
+    return False
+
+
+def _report_profile_links(results: dict) -> None:
+    from integrations.ollama import sharing
+    for profile, status in results.items():
+        store = profile / ".ollama" / "models"
+        if status == sharing.LINKED:
+            utils.ok("공용 모델 폴더로 연결했습니다: %s" % store)
+        elif status == sharing.HOLDS_MODELS:
+            utils.warn("이 계정이 받은 모델이 있어 연결하지 않았습니다: %s" % store)
+        elif status == sharing.OTHER_LINK:
+            utils.info("다른 폴더로 연결돼 있어 그대로 둡니다: %s" % store)
+        elif status == sharing.LINK_FAILED:
+            utils.warn("공용 모델 폴더로 연결하지 못했습니다: %s" % store)
+
+
 def install(paths: Dict[str, Path]) -> Path:
     """Ensure the shared LocalAI-managed Ollama broker exists."""
     utils.section(t("install.ollama_section"))
@@ -254,6 +374,10 @@ def persist_store(paths: Dict[str, Path]) -> str:
 def start_service(paths: Dict[str, Path]):
     utils.section(t("install.ollama_service_section"))
     persist_store(paths)
+    publish_executable_path(paths)
+    for entry in disable_login_autostart_everywhere():
+        utils.warn("다른 계정의 Ollama 로그인 자동시작을 끄지 못했습니다: %s" % entry)
+    _report_profile_links(link_profile_stores(paths["models"]))
     svc = _service(paths["env"], paths["models"])
     if svc.ensure_running(boot_timeout=30):
         disable_login_autostart()

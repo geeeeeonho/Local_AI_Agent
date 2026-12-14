@@ -563,6 +563,14 @@ class OllamaService:
         # Shorter idle retention gives VRAM back sooner on workstations.
         # Respect an explicit OLLAMA_KEEP_ALIVE in the user's environment.
         e.setdefault("OLLAMA_KEEP_ALIVE", "2m")
+        # Long-context jobs (translation asks for 8K-20K tokens) keep a KV cache
+        # that grows with the window. Flash attention plus an 8-bit cache roughly
+        # halves it, so a window that used to spill layers onto the CPU stays on
+        # the GPU. Ollama turns flash attention off by itself for models that do
+        # not support it; the 8-bit cache changes output quality only marginally.
+        # A value the user set in their environment wins.
+        e.setdefault("OLLAMA_FLASH_ATTENTION", "1")
+        e.setdefault("OLLAMA_KV_CACHE_TYPE", "q8_0")
         return e
 
     # ── 설치 전 정리 ──
