@@ -721,7 +721,7 @@ $env:PYTHONPATH = "$PWD\src"
 python -m tools.verify_block_egress
 ```
 
-`verify_block_egress`는 raw-IP 외부 접근, DNS 외부 접근, `host.docker.internal`을 통한 로컬 Ollama 접근을 분리해 확인합니다. GitHub Actions는 명령 생성과 판정 로직을 검증하지만, 호스티드 러너에서 실제 사용자의 Docker Desktop 방화벽 경로까지 검증했다고 간주하지 않습니다.
+`verify_block_egress`는 raw-IP 외부 접근, DNS 외부 접근, `host.docker.internal`을 통한 로컬 Ollama 접근을 분리해 확인합니다. 단위 테스트는 명령 생성과 판정 로직을 검증하지만, 테스트 환경에서 실제 사용자의 Docker Desktop 방화벽 경로까지 검증했다고 간주하지 않습니다.
 
 **증거 부재는 통과가 아닙니다.** 이 판정은 전부 Block 네트워크 안 컨테이너가 보내는
 답에 달려 있는데, 그 답을 `result.get()` 으로 읽으면 `bool(None)` 이 `False` 라
@@ -1083,7 +1083,7 @@ $env:PYTHONPATH = "$PWD\src"
 python -m pytest -q src\tests
 ```
 
-GitHub Actions는 현재 자동 `push`/`pull_request` 실행을 끄고 수동 실행만 허용합니다. private repo의 hosted runner가 배정되기 전에 실패하는 상태라 불필요한 failure 누적을 막기 위한 조치이며, 실행할 때는 저장소의 `src`를 `PYTHONPATH`로 사용합니다.
+CI(GitHub Actions)는 두지 않습니다. 2026-09 이후 호스티드 러너가 배정되지 않아 한 번도 실행되지 않았기 때문에 워크플로를 제거했고, 테스트는 위 명령으로 로컬에서 실행합니다.
 
 ## Agent 동작 보증
 
