@@ -62,11 +62,14 @@ MAX_MODEL_GB = MEMORY_BUDGET_GB * _SAFETY
 #    상 — 다른 걸 거의 안 띄웠을 때. 이 등급이 실질적인 최고 품질이다.
 #    중 — 브라우저·Docker 를 같이 쓰는 평소 상태.
 #    하 — 메모리가 빠듯할 때의 최후 단계.
-#  (min_gb, max_gb] 로 모델을 등급에 배정한다.
+#  (min_gb, max_gb] 로 모델을 등급에 배정한다. 경계는 GPU 급에 맞춘다:
+#  하 ≤7GB 는 8GB 카드, 중 ≤13GB 는 12~16GB 카드에 KV 캐시 여유를 남기고 올라간다.
+#  (하 상한은 6GB 였다. 4비트 12B(6.7GB)가 8GB 카드에 뜨는데도 중으로 분류돼
+#   7GB 로 올렸다.)
 LEVELS: Tuple[Tuple[str, str, float, float], ...] = (
     ("high", "상", 13.0, MAX_MODEL_GB),
-    ("mid", "중", 6.0, 13.0),
-    ("low", "하", 0.0, 6.0),
+    ("mid", "중", 7.0, 13.0),
+    ("low", "하", 0.0, 7.0),
 )
 LEVEL_KEYS = tuple(key for key, _label, _lo, _hi in LEVELS)
 
@@ -132,28 +135,29 @@ _ALL: List[CatalogEntry] = [
     #  사다리를 메우는 축이다. 예전에는 15GB 와 5GB 사이가 통째로 비어 있어서,
     #  여유 8~14GB 인 PC 는 무검열 작업을 8b 로밖에 못 했다.
     # Ollama supports explicit Hugging Face GGUF tags in hf.co/owner/repo:quant form.
-    # Middle tier: two Gemma 4 12B uncensored fine-tunes at Q8_0 (~12.7 GB).
-    # In a same-condition comparison (structured subtitles/scripts/game files,
-    # a bulk folder and FLEURS), abliterix kept no lines untranslated and wrote
-    # Chinese names in Hangul; TrevorJS kept 9 lines in the source language and
-    # fell back to pinyin names, so abliterix is the recommendation and TrevorJS
-    # remains a selectable option.  No Q4 alternate of either is offered.
-    CatalogEntry("hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q8_0",
-                 "무검열 중간 추천 (abliterix Gemma 4 12B Q8_0)", 12.7,
-                 "Gemma 4 12B abliterix — Q8_0 GGUF (8비트). 구조화·대량 번역에서 "
-                 "원문 잔류 없이 이름·용어를 한글로 일관되게 옮겼다. "
-                 "다운로드 약 12.7GB, 상주 메모리는 실행 환경·컨텍스트에 따라 "
-                 "달라집니다. 12GB GPU에는 일부 CPU 오프로딩이 필요할 수 있습니다.",
-                 run_gb=12.7, ctx_k=256, tools=False,
-                 uncensored=True, note="중간 추천 · Q8_0"),
-    CatalogEntry("hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q8_0",
-                 "무검열 중간 옵션 (TrevorJS Gemma 4 12B Q8_0)", 12.7,
-                 "TrevorJS Gemma 4 12B Uncensored — Q8_0 GGUF (8비트). "
-                 "영어 일반 번역은 비슷하지만 구조화 번역에서 원문 유지 줄과 "
-                 "병음 이름이 더 많았다. 다운로드 약 12.7GB.",
-                 run_gb=12.7, ctx_k=256, tools=False,
-                 uncensored=True, note="중간 옵션 · Q8_0",
+    # Two Gemma 4 12B uncensored GGUFs chosen by the restoration evaluation
+    # (docs/MODEL_EVALUATION.md, main 400 items, 2026-12-14); their overall scores
+    # were within 0.05 points. abliterix Q6_K kept the most information in
+    # translation and is the middle-tier recommendation. SC117 Heretic QAT had no
+    # fabricated corrections and fits an 8GB card, so it heads the low tier.
+    # The earlier Q8_0 pair (abliterix, TrevorJS) left the catalogue; installed
+    # copies remain manageable in the off-catalogue panel.
+    CatalogEntry("hf.co/SC117/gemma-4-12B-it-heretic-QAT-GGUF:UD-Q4_K_XL",
+                 "무검열 하 단계 추천 (SC117 Heretic Gemma 4 12B QAT)", 6.7,
+                 "Gemma 4 12B Heretic QAT — Q4_0 GGUF(파일명은 UD-Q4_K_XL). 원문 복원 "
+                 "본평가에서 근거 없는 교정이 없었고 같은 12B 중 가장 작고 빠릅니다. "
+                 "8GB GPU에 올라갑니다. 외래어 오류 탐지는 약한 편입니다. 다운로드 약 6.7GB, "
+                 "상주 메모리는 실행 환경·컨텍스트에 따라 달라집니다.",
+                 run_gb=6.7, ctx_k=256, tools=False,
+                 uncensored=True, note="하 추천 · QAT",
                  group="advanced", recommended=False),
+    CatalogEntry("hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q6_K",
+                 "무검열 중간 추천 (abliterix Gemma 4 12B Q6_K)", 9.8,
+                 "Gemma 4 12B abliterix — Q6_K GGUF. 선별 평가에서 번역 정보 보존이 가장 "
+                 "높았습니다. 본평가에서 숫자·이름 오교정이 2건 있어 검수는 함께 하세요. "
+                 "다운로드 약 9.8GB.",
+                 run_gb=9.8, ctx_k=256, tools=False,
+                 uncensored=True, note="중간 추천 · Q6_K"),
     CatalogEntry("huihui_ai/qwen3-vl-abliterated:8b", "무검열 + 이미지", 6.1,
                  "무검열 Qwen3-VL 8B — 이미지 속 글자를 검열 없이 읽고 옮긴다. "
                  "스캔본·스크린샷 번역용. 256K.",
@@ -242,7 +246,7 @@ _CORE_TAGS = frozenset({
     "prutser/gemma-4-26B-A4B-it-ara-abliterated:Q4_K_S",
     "qwen2.5-coder:14b",
     "gemma4:12b",
-    "hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q8_0",
+    "hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q6_K",
 })
 
 

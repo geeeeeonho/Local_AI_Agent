@@ -179,7 +179,7 @@ LADDERS: dict = {}
 # Default downloads are controlled separately by model_catalog._CORE_TAGS.
 # Keeping a low-level ladder does not mean downloading it automatically.
 # A low-memory PC can manually install the low tier when it needs one.
-# Keep alternatives curated: at most 2 for high/mid, 1 for low. A level may
+# Keep alternatives curated: at most 2 per level. A level may
 # have no alternative when the catalog has nothing better for that band.
 # Within a tier the primary is always tried before its alternatives.
 # Existing off-catalog installs remain visible in the dedicated model panel.
@@ -206,13 +206,15 @@ TIERS = {
     "uncensored": [
         {"need": 15.0, "primary": "prutser/gemma-4-26B-A4B-it-ara-abliterated:Q4_K_S",
          "alts": []},
-        # Gemma stays primary for Korean translation quality: abliterix won the
-        # structured/bulk translation comparison, TrevorJS is the same-size
-        # option, and the Qwen3-VL abliteration covers the band below 12.7GB.
-        {"need": 12.7, "primary": "hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q8_0",
-         "alts": ["hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q8_0",
-                  "huihui_ai/qwen3-vl-abliterated:8b"]},
-        {"need": 5.0, "primary": "huihui_ai/qwen3-abliterated:8b", "alts": []},
+        # Gemma 4 12B stays primary for Korean translation quality at both
+        # levels (docs/MODEL_EVALUATION.md): abliterix Q6_K had the best
+        # translation preservation, SC117 Heretic QAT no fabricated corrections
+        # and fits an 8GB card. The Qwen3-VL abliteration is the image-input
+        # option and the Qwen3 8B abliteration the smallest fallback.
+        {"need": 9.8, "primary": "hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q6_K",
+         "alts": []},
+        {"need": 6.7, "primary": "hf.co/SC117/gemma-4-12B-it-heretic-QAT-GGUF:UD-Q4_K_XL",
+         "alts": ["huihui_ai/qwen3-vl-abliterated:8b", "huihui_ai/qwen3-abliterated:8b"]},
     ],
     "office": [
         {"need": 16.0, "primary": "gemma4:26b-a4b-it-qat", "alts": []},

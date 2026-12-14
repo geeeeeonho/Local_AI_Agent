@@ -469,26 +469,32 @@ def test_each_role_options_row_opens_independently_and_survives_refresh(ui):
     assert w.catalog_groups['role:uncensored:options'].expanded
     assert not w.catalog_groups['role:coding:options'].expanded
 
-def test_uncensored_mid_has_abliterix_recommended_and_trevor_previous_as_options(ui):
+def test_uncensored_tiers_show_abliterix_middle_and_sc117_low(ui):
     w, _, _ = ui
     open_models(w)
-    primary='hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q8_0'
-    trevor='hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q8_0'
-    trevor_q4='hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q4_K_M'
-    previous='huihui_ai/qwen3-vl-abliterated:8b'
+    middle_pick='hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q6_K'
+    low_pick='hf.co/SC117/gemma-4-12B-it-heretic-QAT-GGUF:UD-Q4_K_XL'
+    fallback='huihui_ai/qwen3-abliterated:8b'
+    image='huihui_ai/qwen3-vl-abliterated:8b'
     high='prutser/gemma-4-26B-A4B-it-ara-abliterated:Q4_K_S'
+    retired=('hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q8_0',
+             'hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q4_K_M',
+             'hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q8_0')
 
     def inside(widget, container):
         return str(widget).startswith(str(container)+'.')
 
-    mid=w.catalog_groups['role:uncensored:tier:2'].body
-    options=w.catalog_groups['role:uncensored:options'].body
     highest=w.catalog_groups['role:uncensored:tier:1'].body
-    assert any(inside(box,mid) for box in w.choice_checkbuttons[primary])
-    assert any(inside(box,options) for box in w.choice_checkbuttons[trevor])
-    assert any(inside(box,options) for box in w.choice_checkbuttons[previous])
-    assert trevor_q4 not in w.choice_checkbuttons
+    mid=w.catalog_groups['role:uncensored:tier:2'].body
+    low=w.catalog_groups['role:uncensored:tier:3'].body
+    options=w.catalog_groups['role:uncensored:options'].body
     assert any(inside(box,highest) for box in w.choice_checkbuttons[high])
+    assert any(inside(box,mid) for box in w.choice_checkbuttons[middle_pick])
+    assert any(inside(box,low) for box in w.choice_checkbuttons[low_pick])
+    assert any(inside(box,options) for box in w.choice_checkbuttons[fallback])
+    assert any(inside(box,options) for box in w.choice_checkbuttons[image])
+    for tag in retired:
+        assert tag not in w.choice_checkbuttons
 
 
 def test_office_mid_shows_qwen3_vl_instruct_ocr_spotlight_without_autocheck(ui):

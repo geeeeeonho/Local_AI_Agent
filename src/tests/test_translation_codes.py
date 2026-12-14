@@ -144,3 +144,60 @@ def test_a_speaker_name_learned_in_the_wrong_script_is_translated_again():
     assert names == {'林见微': '린젠웨이', '赫连澈': '혁련철'}
     assert model.asked == [['林见微']]                       # 쓸 수 있는 기억 용어는 다시 묻지 않는다
     assert memory.terms['林见微'] == '린젠웨이'
+
+
+class EnglishModel(CodeModel):
+    """같은 원문을 영어로 옮기는 모의 모델: 한자 덩어리를 영어 낱말로 바꾼다."""
+    def chat(self, name, messages, **kwargs):
+        answer = super().chat(name, messages, **kwargs)
+        answer = answer.replace('공상과학', 'science fiction').replace('번역', ' Translated words')
+        return re.sub(r'(?<=[(":/]) | (?=[ .])', '', answer)
+
+
+def test_cjk_source_translated_into_a_latin_script_language_is_saved(tmp_path):
+    """한중일 원문을 영어로 옮기면 번역문의 보통 낱말이 모두 라틴 토큰이다. 이를 '원문에 없던 식별자'로
+    세면 모든 줄이 반려되어 파일이 저장되지 않는다(실측: 한국어 대사 → 영어). 원문의 식별자는 계속 지킨다."""
+    from services.tools.translation import TranslationService
+    source = tmp_path / 'hearing.txt'
+    source.write_text(SOURCE, encoding='utf-8')
+    service = TranslationService(Inference(), lambda _: EnglishModel(), checkpoint_dir=tmp_path / 'cp',
+                                 protector=None)
+    result = service.translate_file(source, model='m:1', target='English', keep_failed=True,
+                                    source_language='简体中文')
+    text = result.output.read_text(encoding='utf-8')
+    assert result.kept_lines == () and 'science fiction' in text
+    assert 'witness_id=LW-19.' in text and 'access=GRANTED' in text
+
+
+def test_latin_target_still_reports_a_dropped_or_changed_identifier():
+    from core.tools.translation import LATIN_TARGET
+    before = '시스템: CG HX-07 해금'
+    assert code_changes(before, 'System: CG HX-07 unlocked', cjk=LATIN_TARGET) == ({}, {})
+    missing, _ = code_changes(before, 'System: CG unlocked', cjk=LATIN_TARGET)
+    assert 'HX-07' in missing
+    missing, _ = code_changes(before, 'System: CG HX-08 unlocked', cjk=LATIN_TARGET)
+    assert 'HX-07' in missing
+    # 한글과 영어가 섞인 원문: 번역으로 같은 낱말이 더 생겨도('부검 소견서' → 'Autopsy Report') 통과
+    mixed = 'Autopsy Report / 부검 소견서'
+    assert code_changes(mixed, 'Autopsy Report / Autopsy Report', cjk=LATIN_TARGET) == ({}, {})
+    assert code_changes(mixed, 'Autopsy findings', cjk=LATIN_TARGET)[0] == {'Report': 1}
+    # 한중일 언어로 옮길 때는 예전처럼 늘어난 라틴 토큰도 잡는다
+    assert code_changes(before, 'システム: CG HX-07 SF', cjk=True)[1] == {'SF': 1}
+
+
+def test_a_speaker_name_wrapped_in_control_codes_is_a_speaker_label():
+    """게임 대사 '\\C[3]하린\\C[0]: …'의 이름을 화자로 보지 않으면 모델이 제어 코드를 걷어 내고
+    'Harin: …'으로 옮겨 '원문에 없는 이름표'로 반려된다(실측: 소형 모델에서 파일 전체 실패).
+    이름만 화자로 떼어 내고 제어 코드는 번역 대상 밖에 그대로 둔다."""
+    from core.tools.translation import speaker_prefix
+    match = speaker_prefix('\\C[3]하린\\C[0]: 오늘 밤은 집에 가기 싫어.')
+    assert match.group(1) == '하린' and match.end() == len('\\C[3]하린\\C[0]: ')
+    assert speaker_prefix('Alice: hi').group(1) == 'Alice'
+    assert speaker_prefix('\\N[1]: hi') is None                       # 이름 글자가 없는 코드만은 화자가 아니다
+    assert speaker_prefix('\\C[2]「첫날밤」\\C[0]이 해금되었다.') is None
+    # 식별자 꼬리표 뒤의 화자(게임 채팅 기록): 꼬리표는 번역 밖에 두고 이름만 화자로
+    match = speaker_prefix('[CHAT_045.toxic] 준호: 진짜 꺼져라.')
+    assert match.group(1) == '준호' and match.end() == len('[CHAT_045.toxic] 준호: ')
+    assert speaker_prefix('[Party] Alice: hi') is None                 # 낱말 꼬리표는 예전처럼 함께 번역
+    assert speaker_prefix('[00:01:23] Alice: hi') is None              # 시간표시는 꼬리표가 아니다
+    assert speaker_prefix('[NPC_301.dealer] 골목 끝에서 웃었다.') is None

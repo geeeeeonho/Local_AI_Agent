@@ -23,7 +23,13 @@ TIMECODE_PREFIX = re.compile(r'^\s*(?:\[\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?
 NONBLANK_LINE = re.compile(r'[^\r\n]+')
 LINE = re.compile(r'[^\r\n]*(?:\r\n|\n|\r|$)')
 # 화자 이름: 숫자로 시작하지 않고, 반각 ': ' 또는 전각 '：' 뒤에 대사가 온다.
-SPEAKER = re.compile(r'^\s*(?:[-*]\s*)?([^\W\d_][\w .\'-]{0,30}?)\s*(?::[ \t]+|：\s*)', re.UNICODE)
+# 게임 대사처럼 이름이 제어 코드로 감싸여 있어도('\C[3]하린\C[0]: …') 이름만 화자로 잡는다.
+_NAME_CODES = r'(?:\\[A-Za-z]{1,8}(?:\[[^\]\r\n]*\])?)*'
+# 대사 앞 식별자 꼬리표('[CHAT_045.toxic] 준호: …')도 이름 앞에 둘 수 있다. 숫자·_·.가 든 꼬리표만:
+# '[Party] Alice:'의 '[Party]'처럼 낱말 꼬리표는 예전처럼 대사와 함께 번역한다.
+_ID_TAG = r'(?:\[(?=[^\]\r\n]*[\d_.])[A-Za-z0-9_.-]{1,40}\]\s*)?'
+SPEAKER = re.compile(r'^\s*(?:[-*]\s*)?' + _ID_TAG + _NAME_CODES + r'([^\W\d_][\w .\'-]{0,30}?)' + _NAME_CODES +
+                     r'\s*(?::[ \t]+|：\s*)', re.UNICODE)
 # 'Note:' 'Step 1:' 같은 문서 라벨은 화자가 아니다.
 NOT_SPEAKER = re.compile(
     r'(?:note|notes|warning|caution|tip|tips|important|example|examples|todo|fixme|info|'
@@ -810,19 +816,30 @@ def _strings(value):
             yield from _strings(item)
 
 
+LATIN_TARGET = 'latin-target'
+
+
 def code_changes(before: str, after: str, allow=(), cjk=False, times=False):
     """원문과 번역문의 제어 코드·태그·변수·식별자 목록 차이: (빠진 것, 늘어난 것) Counter.
-    저장 직전 문서 전체 검사와 줄 단위 검사가 같은 기준을 쓰도록 한곳에 둔다."""
+    저장 직전 문서 전체 검사와 줄 단위 검사가 같은 기준을 쓰도록 한곳에 둔다.
+    cjk=LATIN_TARGET: 한중일 원문을 라틴 문자 언어로 옮길 때. 원문의 라틴 토큰은 빠지면 안 되지만
+    번역문의 보통 낱말(I, home …)이나 번역으로 다시 생긴 원문 낱말('부검 소견서' → 'Autopsy Report')은
+    늘어난 식별자가 아니므로 라틴 토큰은 빠진 것만 센다."""
     from collections import Counter
     def codes(text):
         found = Counter(match.group() for match in PROTECT.finditer(text) if match.group() not in allow)
         found.update(match.group() for match in re.finditer(r'\\[A-Za-z]{1,8}(?:\[[^\]\r\n]*\])?', text))
         if times:
             found.update(match.group() for match in CLOCK_TIME.finditer(text))
-        if cjk:
-            found.update(match.group() for match in CJK_LATIN.finditer(text) if match.group() not in allow)
         return found
+    def latin(text):
+        return Counter(match.group() for match in CJK_LATIN.finditer(text) if match.group() not in allow)
     old, new = codes(before), codes(after)
+    if cjk:
+        old_latin, new_latin = latin(before), latin(after)
+        if cjk == LATIN_TARGET:
+            new_latin &= old_latin      # 원문 횟수까지만 센다: 빠진 것은 남고 늘어난 것은 없다
+        old, new = old + old_latin, new + new_latin
     return old - new, new - old
 
 

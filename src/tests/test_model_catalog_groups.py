@@ -43,23 +43,24 @@ class RoleCatalogGroupingTests(unittest.TestCase):
         self.assertGreaterEqual(len(gemma), 2)
         self.assertIs(gemma[0], gemma[1])
 
-    def test_uncensored_high_mid_low_and_previous_option(self):
+    def test_uncensored_high_mid_low_and_fallback_option(self):
         role = next(r for r in self.groups['roles'] if r['key'] == 'uncensored')
         self.assertEqual(
             role['tiers'][0]['recommended']['tag'],
             'prutser/gemma-4-26B-A4B-it-ara-abliterated:Q4_K_S')
         self.assertEqual(
             role['tiers'][1]['recommended']['tag'],
-            'hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q8_0')
-        self.assertIn('hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q8_0',
-                      [x['tag'] for x in role['tiers'][1]['options']])
-        self.assertNotIn('hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q4_K_M',
-                         [x['tag'] for x in role['tiers'][1]['options']])
-        self.assertIn('huihui_ai/qwen3-vl-abliterated:8b',
-                      [x['tag'] for x in role['tiers'][1]['options']])
+            'hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q6_K')
         self.assertEqual(
             role['tiers'][2]['recommended']['tag'],
-            'huihui_ai/qwen3-abliterated:8b')
+            'hf.co/SC117/gemma-4-12B-it-heretic-QAT-GGUF:UD-Q4_K_XL')
+        self.assertEqual(['huihui_ai/qwen3-vl-abliterated:8b', 'huihui_ai/qwen3-abliterated:8b'],
+                         [x['tag'] for x in role['tiers'][2]['options']])
+        listed = [x['tag'] for tier in role['tiers'] for x in tier['options']]
+        for retired in ('hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q8_0',
+                        'hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q4_K_M',
+                        'hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q8_0'):
+            self.assertNotIn(retired, listed)
 
     def test_qwen3_vl_instruct_is_visible_as_office_mid_ocr_spotlight(self):
         tag = 'qwen3-vl:8b-instruct'
@@ -97,13 +98,13 @@ class RoleCatalogGroupingTests(unittest.TestCase):
         removed = {'qwen3-vl:8b', 'qwen3.8:27b', 'gemma4:e4b',
                    'qwen3:8b', 'ministral-3:3b'} | PRUNED_V8
         self.assertFalse(removed & catalog.catalog_tags())
-        # 15 curated tags + the same-size TrevorJS option beside the abliterix
-        # middle-tier uncensored recommendation.
+        # 16 curated tags: the uncensored middle (abliterix Q6_K) and low
+        # (SC117) Gemma 4 12B replaced the abliterix and TrevorJS Q8_0 pair.
         self.assertEqual(len(catalog.catalog_tags()), 16)
         for role, tiers in model_roles.TIERS.items():
             self.assertEqual(len(tiers), 3, role)
             for i, tier in enumerate(tiers):
-                self.assertLessEqual(len(tier.get('alts', ())), 1 if i == 2 else 2,
+                self.assertLessEqual(len(tier.get('alts', ())), 2,
                                      (role, i))
                 self.assertIn(tier['primary'], catalog.catalog_tags())
                 self.assertTrue(set(tier.get('alts', ())) <= catalog.catalog_tags())

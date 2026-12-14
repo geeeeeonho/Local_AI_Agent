@@ -446,23 +446,32 @@ class ModernModelPolicyTests(unittest.TestCase):
         self.assertEqual(
             roles.resolve_ladder("coding", free_gb=20.0, installed={tag}), tag)
 
-    def test_qwen3_vl_abliterated_is_optional_in_uncensored_middle(self):
-        tag = "huihui_ai/qwen3-vl-abliterated:8b"
+    def test_uncensored_low_tier_is_a_gemma_12b_for_8gb_cards(self):
+        tag = "hf.co/SC117/gemma-4-12B-it-heretic-QAT-GGUF:UD-Q4_K_XL"
         self.assertTrue(catalog.by_tag()[tag].uncensored)
-        self.assertEqual(catalog.level_of(tag), "mid")
-        self.assertIn(tag, roles.TIERS["uncensored"][1]["alts"])
+        self.assertEqual(catalog.level_of(tag), "low")
+        self.assertEqual(roles.TIERS["uncensored"][2]["primary"], tag)
         self.assertNotIn(tag, catalog.recommended_for(20.0))
 
-    def test_uncensored_mid_band_is_covered(self):
-        # Q8_0(12.7GB) 가 안 뜨는 7~13GB 여유에서 8b 하 단계로 바로 떨어지지 않고
-        # 중 단계 대안이 맡는다. 메모리가 남는데 품질만 깎이는 낭비를 막는다.
-        tag = "huihui_ai/qwen3-vl-abliterated:8b"
+    def test_uncensored_band_below_the_middle_is_covered(self):
+        # 중 단계(9.8GB)가 안 뜨는 8~10GB 여유에서 8b 로 바로 떨어지지 않고
+        # 하 단계의 12B 가 맡는다. 메모리가 남는데 품질만 깎이는 낭비를 막는다.
+        low = roles.TIERS["uncensored"][2]
         installed = {m for m, _need in roles.LADDERS["uncensored"]}
-        for free in (7.0, 9.0, 11.0, 13.0):
+        for free in (8.0, 9.0, 10.0):
             self.assertEqual(
-                roles.resolve_ladder("uncensored", free_gb=free,
-                                     installed=installed),
-                tag, free)
+                roles.resolve_ladder("uncensored", free_gb=free, installed=installed),
+                low["primary"], free)
+        self.assertEqual(
+            roles.resolve_ladder("uncensored", free_gb=11.0, installed=installed),
+            roles.TIERS["uncensored"][1]["primary"])
+        # Below SC117 the image-input Qwen3-VL, then the smallest Qwen3 8B.
+        self.assertEqual(
+            roles.resolve_ladder("uncensored", free_gb=7.0, installed=installed),
+            low["alts"][0])
+        self.assertEqual(
+            roles.resolve_ladder("uncensored", free_gb=6.0, installed=installed),
+            low["alts"][1])
 
 
 class UncensoredGroupTests(unittest.TestCase):

@@ -786,9 +786,9 @@ MAX_MODEL_GB     = 18.4      # 예산 × 0.92 (나머지는 KV 캐시·버퍼 �
 
 | 등급 | 상주 | 언제 |
 | --- | --- | --- |
-| **상** | 12~18.4GB | 다른 걸 거의 안 띄웠을 때. 실질적인 최고 품질 |
-| **중** | 6~12GB | 브라우저·Docker 를 같이 쓰는 평소 상태 |
-| **하** | ~6GB | 메모리가 빠듯할 때의 최후 단계 |
+| **상** | 13~18.4GB | 다른 걸 거의 안 띄웠을 때. 실질적인 최고 품질 (16GB 이상 GPU) |
+| **중** | 7~13GB | 브라우저·Docker 를 같이 쓰는 평소 상태 (12~16GB GPU) |
+| **하** | ~7GB | 메모리가 빠듯할 때의 최후 단계 (8GB GPU) |
 
 3단계는 **실행 시 후보 사다리**입니다. **기본 다운로드는 상·중 5종만** 미리 체크하고,
 하 단계 모델은 사용자가 Models 화면에서 직접 선택했을 때만 설치합니다.
@@ -840,7 +840,7 @@ Open Interpreter 는 도구 호출로 동작합니다. `coding` · `agent` 사�
 | --- | --- | --- | --- | --- |
 | `coding` | 코드 작성·실행 | `devstral-small-2:24b` | `qwen2.5-coder:14b` | `qwen2.5-coder:7b` |
 | `agent` | 검색·도구·자율 실행 | `gemma4:26b-a4b-it-qat` | `gemma4:12b` | `qwen3.5:4b-q4_K_M` |
-| `uncensored` | 번역·창작 | `prutser/…ara-abliterated:Q4_K_S` | `hf.co/mradermacher/…abliterix-GGUF:Q8_0` | `huihui_ai/qwen3-abliterated:8b` |
+| `uncensored` | 번역·창작 | `prutser/…ara-abliterated:Q4_K_S` | `hf.co/mradermacher/…abliterix-GGUF:Q6_K` | `hf.co/SC117/…heretic-QAT-GGUF:UD-Q4_K_XL` |
 | `office` | 요약·보고서·스캔본 | `gemma4:26b-a4b-it-qat` | `gemma4:12b` | `qwen3.5:4b-q4_K_M` |
 | `balanced` | 일상 대화 | `gpt-oss:20b` | `gemma4:12b` | `qwen3.5:4b-q4_K_M` |
 
@@ -882,14 +882,18 @@ Gemma 4는 사무·범용·에이전트에 공통 활용합니다. QAT 모델은
 "한국어" …) — 후보가 여럿이면 왜 이걸 고르는지가 보여야 고를 수 있습니다.
 
 ```text
-무검열 · 중 (수동 선택 후보 포함)
-  ★ abliterix Gemma 4 12B Q8_0     12.7GB · 기본 권장
-  · TrevorJS Gemma 4 12B Q8_0      12.7GB · 같은 크기 옵션
-  · Huihui Qwen3-VL Abliterated 8B  6.1GB · 이미지 · 이전 추천 유지
+무검열 · 중
+  ★ abliterix Gemma 4 12B Q6_K      9.8GB · 기본 권장 · 번역 보존 우선
+무검열 · 하 (수동 선택)
+  ★ SC117 Heretic Gemma 4 12B QAT   6.7GB · 하 단계 추천 · 8GB GPU
+  · Huihui Qwen3-VL Abliterated 8B  6.1GB · 이미지 입력
+  · Huihui Qwen3 Abliterated 8B     5.0GB · 더 작은 대안
 ```
 
 이름·크기는 카탈로그 기준이며, 실제 선택은 현재 여유 메모리와 설치
-여부에 따라 달라집니다.
+여부에 따라 달라집니다. 등급은 다운로드 크기가 아니라 상주 메모리(`run_gb`, GPU 적재량 추정)로
+정합니다. 무검열 중 단계의 두 Gemma 4 12B는 원문 복원 본평가
+([docs/MODEL_EVALUATION.md](docs/MODEL_EVALUATION.md)) 결과로 골랐습니다.
 
 **후보에서 뺀 것**과 이유:
 
@@ -912,9 +916,9 @@ Gemma 4는 사무·범용·에이전트에 공통 활용합니다. QAT 모델은
 | 등급 | 모델 | 카탈로그 다운로드 크기 합계 |
 | --- | --- | ---: |
 | 상 | `devstral-small-2:24b`, `prutser/…ara-abliterated:Q4_K_S` | 약 30.0GB |
-| 중 | `qwen2.5-coder:14b`, `gemma4:12b`, `hf.co/mradermacher/…abliterix-GGUF:Q8_0` | 약 29.3GB |
+| 중 | `qwen2.5-coder:14b`, `gemma4:12b`, `hf.co/mradermacher/…abliterix-GGUF:Q6_K` | 약 26.4GB |
 | 하 | 기본 설치 없음 (수동 선택 가능) | 0GB |
-| **합계** | **5종 (기존 기본 10종에서 축소)** | **약 59.3GB** |
+| **합계** | **5종 (기존 기본 10종에서 축소)** | **약 56.4GB** |
 
 다운로드 양은 모델 카탈로그의 추정치이며, Ollama blob 공유와 실제
 업스트림 태그 변경에 따라 달라질 수 있습니다.
@@ -941,7 +945,7 @@ OCR 전용 모델로 분기하는 기능은 이번 변경에 포함되지 않습
 **간소화한 선택 후보:** 코딩 상 단계 대안은 `gpt-oss:20b`(16GB 카드의 GPU 예산 안)와
 실험 대안 `hf.co/unsloth/Qwen3.8-27B-GGUF:UD-IQ4_XS`(14.4GB, OpenAI 호환 엔드포인트의
 도구 호출 응답을 설치 후 직접 확인해야 하며 다른 상 단계 코더가 없을 때만 선택됨),
-무검열 중간급 대안은 `huihui_ai/qwen3-vl-abliterated:8b`를 유지합니다.
+무검열 하 단계 대안은 이미지 입력용 `huihui_ai/qwen3-vl-abliterated:8b`(6.1GB)와 더 작은 `huihui_ai/qwen3-abliterated:8b`(5GB)를 유지합니다.
 같은 구간에서 역할이 겹치던 18GB 급(`qwen3.6:27b`, `gemma4:26b`, `qwen3-coder:30b`,
 무검열 26~27B)과 9B 급·경량 후보는 카탈로그 v8 에서 뺐습니다.
 동일한 용도의 유사 모델이나 별도 검증이 필요한 모델은 추천 목록에서
@@ -980,7 +984,7 @@ python -m launcher.models --free 12  # 여유 12GB 를 가정
 ### 태그 대소문자
 
 카탈로그에는 대소문자가 섞인 벤더 태그가 있습니다
-(`prutser/...:Q4_K_S`, `hf.co/mradermacher/...:Q8_0`, `hf.co/TrevorJS/...:Q8_0`).
+(`prutser/...:Q4_K_S`, `hf.co/SC117/...:UD-Q4_K_XL`, `hf.co/mradermacher/...:Q6_K`).
 Ollama 가 돌려주는 이름과 대소문자만 달라도 그대로 비교하면 멀쩡히 깔린 15GB 짜리를
 "미설치"로 보고 다시 받습니다. 설치 목록은 읽는 즉시
 `model_catalog.canonicalize_installed()` 로 카탈로그 표기에 맞춥니다.
@@ -1321,6 +1325,7 @@ Studio 사이드바의 **Tools**는 부가 기능 목록입니다. 목록에서 
 - **중지해도 번역한 만큼 남김:** 번역 도중 [중지]하거나 실패하면 그때까지 번역한 구간은 번역문, 나머지는 원문으로 채운 `이름.ko (부분 번역).txt`를 결과 파일 옆(폴더 번역은 결과 폴더)에 남기고 경로를 상태 줄에 보여 줍니다([결과 폴더 열기]로 바로 열림). JSON·자막 등 구조는 완성본과 같습니다. 같은 설정으로 다시 시작하면 체크포인트에서 이어서 번역하고, 끝까지 마치면 부분 번역 파일은 지웁니다. 부분 번역 파일은 폴더 번역의 원문으로 잡히지 않습니다. 자막 도구는 자체 이어하기를 쓰므로 만들지 않습니다.
 - **Ollama 캐시 설정:** 앱이 띄우는 Ollama는 `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`으로 문맥 창 메모리를 약 절반으로 줄여 GPU에 머물게 합니다(환경변수에 직접 정한 값이 우선).
 - **실측:** `python -m tools.benchmark_translation --model <모델> --report 결과.json`으로 샘플 문서(일본어 TXT·JSON, 중국어 장문)의 파일별 시간·요청 수·검수 수정·남은 문제·원문 잔류율을 재고, `--compare 전.json 후.json`으로 비교합니다(`src` 폴더에서 실행, 켜져 있는 Ollama 사용).
+- **모델 선정 평가:** OCR·음성 인식·추출 오류를 문맥으로 복원하는 원문 검수와 번역 정보 보존을 골든셋(본평가 400 + 선별 40)으로 재고 모델 교체 여부를 판단합니다(`python -m tools.evaluate_restoration`): [원문 복원·검수·번역 모델 평가](docs/MODEL_EVALUATION.md).
 - 관용구·뉘앙스·고전 표현의 정확도는 결국 **모델 능력**에 크게 좌우됩니다. 소형 모델에서는 지침만으로 한계가 있으니 중요한 문서는 큰 모델·정밀 모드를 권장합니다.
 
 ### 긴 문서 및 메모리 관리
