@@ -465,9 +465,13 @@ class ModernModelPolicyTests(unittest.TestCase):
         self.assertEqual(
             roles.resolve_ladder("uncensored", free_gb=11.0, installed=installed),
             roles.TIERS["uncensored"][1]["primary"])
+        # Below SC117 the image-input Qwen3-VL, then the smallest Qwen3 8B.
         self.assertEqual(
-            roles.resolve_ladder("uncensored", free_gb=6.5, installed=installed),
+            roles.resolve_ladder("uncensored", free_gb=7.0, installed=installed),
             low["alts"][0])
+        self.assertEqual(
+            roles.resolve_ladder("uncensored", free_gb=6.0, installed=installed),
+            low["alts"][1])
 
 
 class UncensoredGroupTests(unittest.TestCase):

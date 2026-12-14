@@ -475,11 +475,11 @@ def test_uncensored_tiers_show_abliterix_middle_and_sc117_low(ui):
     middle_pick='hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q6_K'
     low_pick='hf.co/SC117/gemma-4-12B-it-heretic-QAT-GGUF:UD-Q4_K_XL'
     fallback='huihui_ai/qwen3-abliterated:8b'
+    image='huihui_ai/qwen3-vl-abliterated:8b'
     high='prutser/gemma-4-26B-A4B-it-ara-abliterated:Q4_K_S'
     retired=('hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q8_0',
              'hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q4_K_M',
-             'hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q8_0',
-             'huihui_ai/qwen3-vl-abliterated:8b')
+             'hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q8_0')
 
     def inside(widget, container):
         return str(widget).startswith(str(container)+'.')
@@ -492,6 +492,7 @@ def test_uncensored_tiers_show_abliterix_middle_and_sc117_low(ui):
     assert any(inside(box,mid) for box in w.choice_checkbuttons[middle_pick])
     assert any(inside(box,low) for box in w.choice_checkbuttons[low_pick])
     assert any(inside(box,options) for box in w.choice_checkbuttons[fallback])
+    assert any(inside(box,options) for box in w.choice_checkbuttons[image])
     for tag in retired:
         assert tag not in w.choice_checkbuttons
 

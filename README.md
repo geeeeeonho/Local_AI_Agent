@@ -886,6 +886,7 @@ Gemma 4는 사무·범용·에이전트에 공통 활용합니다. QAT 모델은
   ★ abliterix Gemma 4 12B Q6_K      9.8GB · 기본 권장 · 번역 보존 우선
 무검열 · 하 (수동 선택)
   ★ SC117 Heretic Gemma 4 12B QAT   6.7GB · 하 단계 추천 · 8GB GPU
+  · Huihui Qwen3-VL Abliterated 8B  6.1GB · 이미지 입력
   · Huihui Qwen3 Abliterated 8B     5.0GB · 더 작은 대안
 ```
 
@@ -944,7 +945,7 @@ OCR 전용 모델로 분기하는 기능은 이번 변경에 포함되지 않습
 **간소화한 선택 후보:** 코딩 상 단계 대안은 `gpt-oss:20b`(16GB 카드의 GPU 예산 안)와
 실험 대안 `hf.co/unsloth/Qwen3.8-27B-GGUF:UD-IQ4_XS`(14.4GB, OpenAI 호환 엔드포인트의
 도구 호출 응답을 설치 후 직접 확인해야 하며 다른 상 단계 코더가 없을 때만 선택됨),
-무검열 하 단계 대안은 `huihui_ai/qwen3-abliterated:8b`(5GB)를 유지합니다.
+무검열 하 단계 대안은 이미지 입력용 `huihui_ai/qwen3-vl-abliterated:8b`(6.1GB)와 더 작은 `huihui_ai/qwen3-abliterated:8b`(5GB)를 유지합니다.
 같은 구간에서 역할이 겹치던 18GB 급(`qwen3.6:27b`, `gemma4:26b`, `qwen3-coder:30b`,
 무검열 26~27B)과 9B 급·경량 후보는 카탈로그 v8 에서 뺐습니다.
 동일한 용도의 유사 모델이나 별도 검증이 필요한 모델은 추천 목록에서

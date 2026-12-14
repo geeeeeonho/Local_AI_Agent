@@ -228,14 +228,14 @@ Ollama 라이브러리·커뮤니티 태그(ARA 26B, gemma4:12b·26b QAT, qwen3.
 | 단계 | 이전 | 변경 |
 | --- | --- | --- |
 | 중 추천(기본 설치 5종) | abliterix Q8_0 (12.7GB) | **abliterix12-q6** (Q6_K, 9.8GB) — 번역 정보 보존 1위 |
-| 중 대안 | TrevorJS Q8_0, Qwen3-VL abliterated 8B | 없음 |
+| 중 대안 | TrevorJS Q8_0, Qwen3-VL abliterated 8B | 없음(Qwen3-VL은 경계 변경으로 하 단계 대안으로 이동) |
 | 하 추천(수동 설치) | Qwen3 abliterated 8B (5.0GB) | **sc117-12b-heretic-qat** (6.7GB) — 지어낸 교정 0건, 8GB GPU에 적재 |
-| 하 대안 | 없음 | Qwen3 abliterated 8B (5.0GB) |
+| 하 대안 | 없음 | Qwen3-VL abliterated 8B (6.1GB, 이미지 입력), Qwen3 abliterated 8B (5.0GB) |
 
-- 등급은 다운로드 크기가 아니라 상주 메모리(`run_gb`, GPU 적재량 추정)로 정합니다. 하/중 경계를 6GB에서 **7GB**로 올렸습니다. 하 ≤7GB는 8GB GPU, 중 7~13GB는 12~16GB GPU, 상은 16GB 이상 GPU에 KV 캐시 여유를 남기고 올라가는 구간입니다. 이 경계 변경으로 등급이 바뀐 다른 모델은 없습니다(빠진 Qwen3-VL abliterated 8B 제외).
-- 실행 시 무검열 사다리: 상 ARA 26B → 중 abliterix Q6_K → 하 sc117 → Qwen3 8B. 여유 메모리가 9.8GB에 못 미치면(안전 여유 8% 포함) sc117이 맡습니다.
-- abliterix Q8_0(미평가, 같은 모델의 Q6_K가 2.9GB 작음), TrevorJS Q8_0(이전 구조화 번역 비교에서 abliterix에 짐), Qwen3-VL abliterated 8B(선별 53.80점, sc117과 크기가 겹침)는 카탈로그에서 빠집니다. 이미 받은 사용자는 모델 화면의 "미등록 설치 모델" 패널에서 계속 쓰거나 지울 수 있습니다(자동 삭제 없음).
-- `eval_candidates.json`의 역할도 맞췄습니다: abliterix Q6_K·sc117은 `baseline`(현행 카탈로그), 빠진 세 모델은 `previous`(이전 기준)입니다.
+- 등급은 다운로드 크기가 아니라 상주 메모리(`run_gb`, GPU 적재량 추정)로 정합니다. 하/중 경계를 6GB에서 **7GB**로 올렸습니다. 하 ≤7GB는 8GB GPU, 중 7~13GB는 12~16GB GPU, 상은 16GB 이상 GPU에 KV 캐시 여유를 남기고 올라가는 구간입니다. 이 경계 변경으로 등급이 바뀐 다른 모델은 Qwen3-VL abliterated 8B(6.1GB, 중→하)뿐입니다. 단계별 대안 상한은 2개로 통일했습니다.
+- 실행 시 무검열 사다리: 상 ARA 26B → 중 abliterix Q6_K → 하 sc117 → Qwen3-VL 8B → Qwen3 8B. 여유 메모리가 9.8GB에 못 미치면(안전 여유 8% 포함) sc117이 맡습니다.
+- abliterix Q8_0(미평가, 같은 모델의 Q6_K가 2.9GB 작음)과 TrevorJS Q8_0(이전 구조화 번역 비교에서 abliterix에 짐)은 카탈로그에서 빠집니다. Qwen3-VL abliterated 8B는 무검열 이미지 입력이 되는 유일한 모델이라 남깁니다. 이미 받은 사용자는 모델 화면의 "미등록 설치 모델" 패널에서 계속 쓰거나 지울 수 있습니다(자동 삭제 없음).
+- `eval_candidates.json`의 역할도 맞췄습니다: abliterix Q6_K·sc117은 `baseline`(현행 카탈로그), 빠진 두 모델은 `previous`(이전 기준)입니다.
 
 출처 점검(2026-12-14, Hugging Face 모델 카드·파일 목록·GGUF 메타데이터):
 

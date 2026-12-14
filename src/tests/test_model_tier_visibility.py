@@ -14,7 +14,7 @@ RETIRED_Q4 = "hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q4_K_M"
 HIGH = "prutser/gemma-4-26B-A4B-it-ara-abliterated:Q4_K_S"
 QWEN_VL = "huihui_ai/qwen3-vl-abliterated:8b"
 FALLBACK = "huihui_ai/qwen3-abliterated:8b"
-RETIRED = (RETIRED_Q4, ABLITERIX_Q8, TREVOR, QWEN_VL)
+RETIRED = (RETIRED_Q4, ABLITERIX_Q8, TREVOR)
 
 
 class ModelTierVisibilityTests(unittest.TestCase):
@@ -24,7 +24,9 @@ class ModelTierVisibilityTests(unittest.TestCase):
         self.assertEqual(tiers[0]["primary"], HIGH)
         self.assertEqual(tiers[1]["primary"], ABLITERIX)
         self.assertEqual(tiers[2]["primary"], SC117)
-        self.assertEqual(tiers[2]["alts"], [FALLBACK])
+        self.assertEqual(tiers[2]["alts"], [QWEN_VL, FALLBACK])
+        self.assertTrue(catalog.by_tag()[QWEN_VL].vision)
+        self.assertEqual(catalog.level_of(QWEN_VL), "low")
         for tier in tiers:
             for retired in RETIRED:
                 self.assertNotIn(retired, [tier["primary"]] + tier["alts"])

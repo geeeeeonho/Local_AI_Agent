@@ -140,8 +140,8 @@ _ALL: List[CatalogEntry] = [
     # were within 0.05 points. abliterix Q6_K kept the most information in
     # translation and is the middle-tier recommendation. SC117 Heretic QAT had no
     # fabricated corrections and fits an 8GB card, so it heads the low tier.
-    # The earlier Q8_0 pair (abliterix, TrevorJS) and the Qwen3-VL abliteration left
-    # the catalogue; installed copies remain manageable in the off-catalogue panel.
+    # The earlier Q8_0 pair (abliterix, TrevorJS) left the catalogue; installed
+    # copies remain manageable in the off-catalogue panel.
     CatalogEntry("hf.co/SC117/gemma-4-12B-it-heretic-QAT-GGUF:UD-Q4_K_XL",
                  "무검열 하 단계 추천 (SC117 Heretic Gemma 4 12B QAT)", 6.7,
                  "Gemma 4 12B Heretic QAT — Q4_0 GGUF(파일명은 UD-Q4_K_XL). 원문 복원 "
@@ -158,6 +158,11 @@ _ALL: List[CatalogEntry] = [
                  "다운로드 약 9.8GB.",
                  run_gb=9.8, ctx_k=256, tools=False,
                  uncensored=True, note="중간 추천 · Q6_K"),
+    CatalogEntry("huihui_ai/qwen3-vl-abliterated:8b", "무검열 + 이미지", 6.1,
+                 "무검열 Qwen3-VL 8B — 이미지 속 글자를 검열 없이 읽고 옮긴다. "
+                 "스캔본·스크린샷 번역용. 256K.",
+                 run_gb=6.1, ctx_k=256, vision=True, uncensored=True, note="이미지",
+                 group="advanced", recommended=False),
     # ── 코딩 ──
     CatalogEntry("devstral-small-2:24b", "에이전트 코딩 특화 (16GB급)", 15.0,
                  "다중파일·디버깅 루프·툴콜링(Apache). 384K 컨텍스트. "
