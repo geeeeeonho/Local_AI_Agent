@@ -111,3 +111,36 @@ def test_sentence_count_ignores_closing_quotes():
     assert _sentences('「行くぞ！」') == 1
     assert _sentences('네, 알겠습니다. 그럼 내일 봐요.') == 2
     assert _sentences('はい') == 1
+
+
+class LearnsSourceTerm(LeakyModel):
+    """용어를 원어가 섞인 표기로 익히는 모델: 계획 단계는 로마자, 번역 중에는 '번역(원문)'으로 알려 준다.
+    그 표기가 문서 용어가 되면 검수가 남은 원어를 '허용 표기'로 보고 넘겨 버렸다."""
+
+    def chat(self, name, messages, **kwargs):
+        system = messages[0]['content']
+        if system.startswith('You prepare a compact'):
+            return json.dumps({'summary': 's', 'style': 'natural', 'terms': {'霧の街': 'Kiri no Machi'},
+                               'speakers': {}}, ensure_ascii=False)
+        reply = super().chat(name, messages, **kwargs)
+        data = json.loads(reply)
+        if 'translations' in data:
+            data['new_terms'] = {'霧の街': '안개 거리(霧の街)'}
+        return json.dumps(data, ensure_ascii=False)
+
+
+def test_a_learned_term_that_keeps_the_source_does_not_hide_the_leftover(tmp_path):
+    model = LearnsSourceTerm()
+    result, text = _translate(tmp_path, model)
+    assert '霧' not in text and '안개의 거리로 가자' in text
+    assert '霧の街' not in result.glossary            # 원어·로마자 표기는 문서 용어로 남지 않는다
+    assert result.review_lines == ()
+
+
+def test_a_user_glossary_entry_is_kept_even_if_it_keeps_the_source(tmp_path):
+    path = tmp_path / 'scene.txt'
+    path.write_text(SOURCE, encoding='utf-8')
+    service = TranslationService(Inference(), lambda _: LeakyModel(), checkpoint_dir=tmp_path / 'cp', protector=None)
+    result = service.translate_file(path, model='m:1', target='한국어', keep_failed=True,
+                                    source_language='日本語', glossary='霧の街 = 霧の街')
+    assert result.glossary.get('霧の街') == '霧の街'   # 사용자가 정한 표기는 그대로 따른다
