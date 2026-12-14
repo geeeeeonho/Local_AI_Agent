@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from test_desktop_services import make
+from test_desktop_services import make, roomy_disk
 
 
 def pump(window, predicate=lambda: True, timeout=6):
@@ -37,10 +37,11 @@ def store_model(services, name='demo', digest='a' * 64, payload=b'weights'):
 
 
 @pytest.fixture
-def ui(tmp_path):
+def ui(tmp_path, monkeypatch):
     gc.collect()
     tk = pytest.importorskip("tkinter")
     from apps.shared.window import DesktopWindow
+    roomy_disk(monkeypatch)
     services, backend = make(tmp_path)
     try:
         root = tk.Tk()

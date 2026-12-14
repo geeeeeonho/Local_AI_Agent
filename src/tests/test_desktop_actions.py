@@ -14,7 +14,7 @@ import pytest
 pytest.importorskip('tkinter')
 
 import tkinter as tk  # noqa: E402
-from test_desktop_services import make  # noqa: E402
+from test_desktop_services import make, roomy_disk  # noqa: E402
 from test_desktop_ui import pump  # noqa: E402,F401
 
 
@@ -41,8 +41,9 @@ class _Panel(tk.Frame):
 
 
 @pytest.fixture
-def ui(tmp_path):
+def ui(tmp_path, monkeypatch):
     from apps.shared.window import DesktopWindow
+    roomy_disk(monkeypatch)
     svc, backend = make(tmp_path)
     backend.run_setup = lambda *a, **k: backend.calls.append(('setup',)) or 0
     backend.create_agent_panel = lambda parent, metadata, callbacks: _Panel(parent, callbacks)

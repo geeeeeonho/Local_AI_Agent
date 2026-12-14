@@ -23,7 +23,7 @@ class Backend:
             local_models=lambda: list(self.installed),
             ensure_running=lambda: 'http://127.0.0.1:11434')
         self.inference.model_dir.mkdir(exist_ok=True)
-    def pull(self, name, progress=None): self.calls.append(('pull', name))
+    def pull(self, name, progress=None, cancel=None): self.calls.append(('pull', name))
     def remove(self, name): self.calls.append(('remove', name))
     def health(self, max_age=None):
         # Kept out of `calls`, which records side effects; health has none.
@@ -80,6 +80,19 @@ class Backend:
         if cancel and cancel():
             raise RuntimeError('설치 / 복구가 취소되었습니다.')
         return 0
+
+
+def roomy_disk(monkeypatch, free_gb=1024):
+    """Give the model store a fixed, ample free space.
+
+    Apply asks for a second press when the selection does not fit the disk, so a
+    test that is not about disk space must not depend on the machine running it.
+    """
+    import shutil
+    from collections import namedtuple
+    usage = namedtuple('usage', 'total used free')
+    free = int(free_gb * 1024 ** 3)
+    monkeypatch.setattr(shutil, 'disk_usage', lambda path: usage(2 * free, free, free))
 
 
 def make(tmp_path):

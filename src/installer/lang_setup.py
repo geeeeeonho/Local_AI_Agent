@@ -20,13 +20,16 @@ def _settings_store():
     return settings_store
 
 
+#: ``here`` 는 호출자가 넘기는 체크아웃 경로다. 언어는 계정 설정이라 설정 화면이 읽고 쓰는
+#: users/<account>/user_data 정본 파일에 둔다. ``here`` 를 넘기면 <checkout>/user_data 라는
+#: 두 번째 설정 파일이 생겨, 설정 화면에서 바꾼 언어가 시작 시 읽히지 않았다.
 def _config_path(here: Path) -> Path:
-    return _settings_store().path(here)
+    return _settings_store().path()
 
 
 def _load_saved_language(here: Path) -> Optional[str]:
     try:
-        lang = _settings_store().load(here).language
+        lang = _settings_store().load().language
         if lang in SUPPORTED_LANGUAGES:
             return lang
     except Exception:
@@ -38,9 +41,9 @@ def _save_language(here: Path, lang: str):
     """통합 설정 파일의 language 필드만 갱신하고 다른 설정은 보존."""
     try:
         store = _settings_store()
-        cfg = store.load(here)
+        cfg = store.load()
         store.update_language(cfg, lang)
-        store.save(cfg, here)
+        store.save(cfg)
     except Exception:
         pass
 

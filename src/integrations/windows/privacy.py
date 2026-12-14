@@ -231,6 +231,15 @@ def ensure_private(path, *, windows=None, environ=None) -> Optional[bool]:
     one in-process API call and rewriting a large tree does not happen on every
     start.
     """
+    if not acl.on_windows(windows):
+        # No Windows ACL exists off Windows, so is_private() can only answer
+        # "unknown" and Setup failed closed on every non-Windows machine.
+        # Owner-only permissions are the equivalent there.
+        try:
+            Path(path).chmod(0o700)
+        except OSError:
+            return False
+        return True
     already = is_private(path, windows=windows)
     # "Nobody else can read it" is only half the contract. An account folder
     # left by an elevated/different installer can be private while the signed-in

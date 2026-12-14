@@ -16,6 +16,8 @@ stdlib 만 사용. Windows/Docker Desktop 가정.
 """
 from __future__ import annotations
 
+import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -171,8 +173,26 @@ def _cfg_dir(env) -> Path:
     return target
 
 
-def _harden_settings(cfg, log_path=None):
-    """SEARXNG_HARDEN_v2: 프라이버시 하드닝 (모든 start 마다 멱등 적용)."""
+def _current_mode() -> str:
+    """이 검색 컨테이너가 따르는 네트워크 모드(정식 표기: warp/tor/direct/block)."""
+    try:
+        from .network_policy import normalize_mode
+    except Exception:  # pragma: no cover - legacy entrypoints
+        from launcher.network_policy import normalize_mode  # type: ignore
+    return normalize_mode(os.environ.get("NET_MODE") or "warp").value
+
+
+# settings.yml 의 outgoing 프록시 지정(proxies: 다음 줄 "all://": <url>).
+_PROXY_ROUTE = re.compile(
+    r'^(?P<indent>[ \t]*)proxies:[ \t]*\r?\n[ \t]+"all://":[ \t]*\S+[ \t]*$', re.M)
+
+
+def _harden_settings(cfg, log_path=None, mode=None):
+    """SEARXNG_HARDEN_v2: 프라이버시 하드닝 (모든 start 마다 멱등 적용).
+
+    프록시 경로는 이 컨테이너를 띄우는 모드 하나만 따른다. Direct 는 프록시 없이 나간다.
+    """
+    mode = _current_mode() if mode is None else mode
     try:
         _lt = Path(cfg) / "limiter.toml"
         if _lt.exists():
@@ -189,17 +209,20 @@ def _harden_settings(cfg, log_path=None):
     txt = txt.replace("socks5://host.docker.internal:9050",
                       "socks5h://host.docker.internal:9050")
     txt = txt.replace("socks5h://host.docker.internal:9050", "socks5h://llm_tor:9050")
+    # config.NET_MODE 를 따로 읽으면 실제로 띄우는 모드와 어긋날 수 있어 mode 만 본다.
     try:
-        _ap = _c("active_socks_proxy", None)
-        _proxy = _ap() if callable(_ap) else None
+        _factory = _c("tor_socks_proxy" if mode == "tor" else "warp_socks_proxy", None)
+        _proxy = _factory() if callable(_factory) else None
     except Exception:
         _proxy = None
-    if _proxy:
-        for _old in ("socks5h://llm_tor:9050", "socks5h://llm_warp:1080"):
-            if _old != _proxy:
-                txt = txt.replace(_old, _proxy)
-    if __import__("os").environ.get("NET_MODE", "warp").strip().lower() != "tor":
-        txt = txt.replace("socks5h://llm_tor:9050", "socks5h://llm_warp:1080")
+    _proxy = _proxy or ("socks5h://llm_tor:9050" if mode == "tor"
+                        else "socks5h://llm_warp:1080")
+    for _old in ("socks5h://llm_tor:9050", "socks5h://llm_warp:1080"):
+        if _old != _proxy:
+            txt = txt.replace(_old, _proxy)
+    if mode == "direct":
+        # Direct 는 프록시 없음. WARP 로 돌리면 WARP 이미지가 없는 PC 에서 검색이 전부 실패했다.
+        txt = _PROXY_ROUTE.sub(lambda m: m.group("indent") + "proxies: {}", txt)
     if "method:" not in txt and "\nsearch:\n" in txt:
         txt = txt.replace("\nsearch:\n", "\nsearch:\n  method: \"POST\"\n", 1)
     if "enable_metrics:" not in txt and "\ngeneral:\n" in txt:
@@ -263,7 +286,11 @@ def _wait_ready(timeout=BOOT_TIMEOUT, log_path=None, log=None, cancel_check=None
 def start(env, log_path=None, with_tor=True, log=None, cancel_check=None) -> bool:
     """SearXNG 기동. 현재 네트워크 모드와 맞는 컨테이너만 재사용한다."""
     _register_exit_cleanup()
-    _net_mode = __import__("os").environ.get("NET_MODE", "warp").strip().lower()
+    _net_mode = _current_mode()
+    if _net_mode == "block":
+        # Block 은 검색을 포함해 외부로 나가지 않는다(Chat 경로도 Block 에서는 검색을 켜지 않는다).
+        _log(log_path, "WARN", "Block 모드에서는 웹 검색을 시작하지 않습니다.", log)
+        return False
     if is_running():
         active = running_mode()
         if active == _net_mode:
@@ -273,7 +300,7 @@ def start(env, log_path=None, with_tor=True, log=None, cancel_check=None) -> boo
              % (active or "unknown", _net_mode), log)
         remove()
     _ensure_net()
-    if _net_mode != "tor":
+    if _net_mode == "warp":
         try:
             from . import warp_runtime  # type: ignore
         except Exception:
@@ -312,7 +339,7 @@ def start(env, log_path=None, with_tor=True, log=None, cancel_check=None) -> boo
         _log(log_path, "WARN", "settings.yml 없음: %s (Setup / Repair 필요)" % str(cfg / "settings.yml"), log)
         return False
 
-    _harden_settings(cfg, log_path)
+    _harden_settings(cfg, log_path, mode=_net_mode)
 
     if container_exists():
         remove()
