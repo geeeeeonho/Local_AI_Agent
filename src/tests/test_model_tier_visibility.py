@@ -12,55 +12,61 @@ ABLITERIX_Q8 = "hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q8_0"
 TREVOR = "hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q8_0"
 RETIRED_Q4 = "hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:Q4_K_M"
 HIGH = "prutser/gemma-4-26B-A4B-it-ara-abliterated:Q4_K_S"
-PREVIOUS = "huihui_ai/qwen3-vl-abliterated:8b"
+QWEN_VL = "huihui_ai/qwen3-vl-abliterated:8b"
+FALLBACK = "huihui_ai/qwen3-abliterated:8b"
+RETIRED = (RETIRED_Q4, ABLITERIX_Q8, TREVOR, QWEN_VL)
 
 
 class ModelTierVisibilityTests(unittest.TestCase):
-    def test_uncensored_three_levels_preserve_high_and_low(self):
+    def test_uncensored_three_levels_preserve_high_and_fallback(self):
         tiers = roles.TIERS["uncensored"]
         self.assertEqual(len(tiers), 3)
         self.assertEqual(tiers[0]["primary"], HIGH)
-        self.assertEqual(tiers[1]["primary"], SC117)
-        self.assertEqual(tiers[1]["alts"][0], ABLITERIX)
-        self.assertIn(PREVIOUS, tiers[1]["alts"])
-        for retired in (RETIRED_Q4, ABLITERIX_Q8, TREVOR):
-            self.assertNotIn(retired, tiers[1]["alts"])
-        self.assertEqual(tiers[2]["primary"], "huihui_ai/qwen3-abliterated:8b")
+        self.assertEqual(tiers[1]["primary"], ABLITERIX)
+        self.assertEqual(tiers[2]["primary"], SC117)
+        self.assertEqual(tiers[2]["alts"], [FALLBACK])
+        for tier in tiers:
+            for retired in RETIRED:
+                self.assertNotIn(retired, [tier["primary"]] + tier["alts"])
+
+    def test_levels_follow_gpu_class_memory(self):
+        # 하 ≤7GB (8GB card), 중 ≤13GB (12-16GB card), by resident memory.
+        self.assertEqual(catalog.level_of(ABLITERIX), "mid")
+        self.assertEqual(catalog.level_of(SC117), "low")
+        self.assertEqual(catalog.level_of(7.0), "low")
+        self.assertEqual(catalog.level_of(7.1), "mid")
+        self.assertEqual(catalog.by_tag()[SC117].memory_gb, 6.7)
+        self.assertEqual(catalog.by_tag()[ABLITERIX].memory_gb, 9.8)
 
     def test_middle_primary_is_installable_and_recommended(self):
-        entry = catalog.by_tag()[SC117]
-        # Both middle models are placed by resident (GPU) memory, not file name.
-        self.assertEqual(catalog.level_of(SC117), "mid")
-        self.assertEqual(catalog.level_of(ABLITERIX), "mid")
-        self.assertEqual(entry.memory_gb, 6.7)
-        self.assertEqual(catalog.by_tag()[ABLITERIX].memory_gb, 9.8)
+        entry = catalog.by_tag()[ABLITERIX]
         self.assertTrue(entry.uncensored)
-        self.assertIn(SC117, catalog.core_tags())
-        self.assertIn(SC117, catalog.recommended_for(20.0))
-        self.assertIn(SC117, catalog.plan_by_level(20.0)["mid"])
-        for optional in (ABLITERIX, PREVIOUS):
-            self.assertIn(optional, catalog.catalog_tags())
-            self.assertNotIn(optional, catalog.recommended_for(20.0))
-        for retired in (RETIRED_Q4, ABLITERIX_Q8, TREVOR):
+        self.assertIn(ABLITERIX, catalog.core_tags())
+        self.assertIn(ABLITERIX, catalog.recommended_for(20.0))
+        self.assertIn(ABLITERIX, catalog.plan_by_level(20.0)["mid"])
+        # The low tier is installed only on request, like every low model.
+        self.assertIn(SC117, catalog.catalog_tags())
+        self.assertNotIn(SC117, catalog.recommended_for(20.0))
+        for retired in RETIRED:
             self.assertIsNone(catalog.level_of(retired))
             self.assertNotIn(retired, catalog.catalog_tags())
             self.assertNotIn(retired, catalog.recommended_for(20.0))
 
-    def test_runtime_chooses_sc117_before_abliterix_and_previous_mid(self):
+    def test_runtime_chooses_abliterix_when_it_fits(self):
         actual = roles.resolve_ladder(
-            "uncensored", free_gb=15.0, installed={SC117, ABLITERIX, PREVIOUS})
-        self.assertEqual(actual, SC117)
-
-    def test_abliterix_option_is_used_when_installed_without_sc117(self):
-        actual = roles.resolve_ladder(
-            "uncensored", free_gb=15.0, installed={ABLITERIX, PREVIOUS})
+            "uncensored", free_gb=15.0, installed={SC117, ABLITERIX, FALLBACK})
         self.assertEqual(actual, ABLITERIX)
 
-    def test_uses_previous_mid_option_when_neither_gemma_fits(self):
+    def test_sc117_takes_over_on_an_8gb_class_budget(self):
+        actual = roles.resolve_ladder(
+            "uncensored", free_gb=8.0, installed={SC117, ABLITERIX, FALLBACK})
+        self.assertEqual(actual, SC117)
+
+    def test_qwen_fallback_when_neither_gemma_fits(self):
         selected = roles.resolve_ladder(
-            "uncensored", free_gb=7.0,
-            installed={SC117, ABLITERIX, RETIRED_Q4, PREVIOUS})
-        self.assertEqual(selected, PREVIOUS)
+            "uncensored", free_gb=6.5,
+            installed={SC117, ABLITERIX, RETIRED_Q4, FALLBACK})
+        self.assertEqual(selected, FALLBACK)
 
     def test_catalog_reports_roles_and_their_three_tiers(self):
         service = object.__new__(ModelService)
@@ -72,37 +78,37 @@ class ModelTierVisibilityTests(unittest.TestCase):
             self.assertEqual(
                 [tier["level_label"] for tier in group["tiers"]],
                 ["상", "중", "하"], key)
-        self.assertEqual(groups["uncensored"]["tiers"][0]["primary"], HIGH)
-        self.assertEqual(groups["uncensored"]["tiers"][1]["primary"], SC117)
-        self.assertIn(ABLITERIX, groups["uncensored"]["tiers"][1]["alts"])
-        self.assertIn(PREVIOUS, groups["uncensored"]["tiers"][1]["alts"])
-        self.assertNotIn(RETIRED_Q4, groups["uncensored"]["tiers"][1]["alts"])
+        uncensored = groups["uncensored"]["tiers"]
+        self.assertEqual(uncensored[0]["primary"], HIGH)
+        self.assertEqual(uncensored[1]["primary"], ABLITERIX)
+        self.assertEqual(uncensored[2]["primary"], SC117)
+        self.assertIn(FALLBACK, uncensored[2]["alts"])
 
     def test_current_stack_marks_recommended_and_optional(self):
         service = object.__new__(ModelService)
         view = service.current_stack(
-            free_gb=15.0, installed={SC117, ABLITERIX, PREVIOUS})
+            free_gb=15.0, installed={SC117, ABLITERIX, FALLBACK})
         group = next(r for r in view["roles"] if r["name"] == "uncensored")
-        self.assertEqual(group["chosen"], SC117)
+        self.assertEqual(group["chosen"], ABLITERIX)
         self.assertTrue(group["on_disk"])
-        primary = next(r for r in group["ladder"] if r["tag"] == SC117)
-        option = next(r for r in group["ladder"] if r["tag"] == ABLITERIX)
-        previous = next(r for r in group["ladder"] if r["tag"] == PREVIOUS)
-        self.assertEqual(primary["level_label"], "중")
-        self.assertEqual(option["level_label"], "중")
-        self.assertTrue(primary["is_primary"])
-        self.assertFalse(option["is_primary"])
-        self.assertFalse(previous["is_primary"])
+        middle = next(r for r in group["ladder"] if r["tag"] == ABLITERIX)
+        low = next(r for r in group["ladder"] if r["tag"] == SC117)
+        fallback = next(r for r in group["ladder"] if r["tag"] == FALLBACK)
+        self.assertEqual(middle["level_label"], "중")
+        self.assertEqual(low["level_label"], "하")
+        self.assertTrue(middle["is_primary"])
+        self.assertTrue(low["is_primary"])
+        self.assertFalse(fallback["is_primary"])
 
     def test_retired_models_if_installed_remain_manageable_but_not_recommended(self):
         service = object.__new__(ModelService)
-        retired = {RETIRED_Q4, ABLITERIX_Q8, TREVOR}
+        retired = set(RETIRED)
         view = service.catalog(installed=retired, budget_gb=20.0)
         for tag in retired:
             self.assertIn(tag, view["extra_installed"])
             self.assertNotIn(tag, view["recommended"])
             self.assertNotIn(tag, [item["tag"] for item in view["models"]])
-        self.assertIn(SC117, view["recommended"])
+        self.assertIn(ABLITERIX, view["recommended"])
 
 
 class _FakeResponse:

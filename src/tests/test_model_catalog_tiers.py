@@ -299,11 +299,7 @@ class InstallPlanTests(unittest.TestCase):
         self.assertTrue(picked <= primaries)
 
     def test_an_8gb_budget_does_not_force_low_models_back_into_defaults(self):
-        # Only middle-level defaults small enough for 8GB (the SC117 uncensored
-        # recommendation) may be picked; low-level models never come back.
-        small = catalog.recommended_for(8.0)
-        self.assertTrue(all(catalog.level_of(tag) == "mid" for tag in small))
-        self.assertTrue(all(catalog.memory_gb(tag) <= 8.0 * catalog._SAFETY for tag in small))
+        self.assertEqual(catalog.recommended_for(8.0), set())
         mid = catalog.recommended_for(12.0)
         self.assertTrue(mid)
         self.assertTrue(all(catalog.level_of(tag) == "mid" for tag in mid))
@@ -450,26 +446,28 @@ class ModernModelPolicyTests(unittest.TestCase):
         self.assertEqual(
             roles.resolve_ladder("coding", free_gb=20.0, installed={tag}), tag)
 
-    def test_qwen3_vl_abliterated_is_optional_in_uncensored_middle(self):
-        tag = "huihui_ai/qwen3-vl-abliterated:8b"
+    def test_uncensored_low_tier_is_a_gemma_12b_for_8gb_cards(self):
+        tag = "hf.co/SC117/gemma-4-12B-it-heretic-QAT-GGUF:UD-Q4_K_XL"
         self.assertTrue(catalog.by_tag()[tag].uncensored)
-        self.assertEqual(catalog.level_of(tag), "mid")
-        self.assertIn(tag, roles.TIERS["uncensored"][1]["alts"])
+        self.assertEqual(catalog.level_of(tag), "low")
+        self.assertEqual(roles.TIERS["uncensored"][2]["primary"], tag)
         self.assertNotIn(tag, catalog.recommended_for(20.0))
 
-    def test_uncensored_mid_band_is_covered(self):
-        # 7~13GB 여유에서 8b 하 단계로 바로 떨어지지 않고 중 단계가 맡는다.
-        # 메모리가 남는데 품질만 깎이는 낭비를 막는다. 7GB 에서는 SC117(6.7GB)이
-        # 안전 여유를 넘으므로 더 작은 중 단계 대안이 맡는다.
-        low = roles.TIERS["uncensored"][2]["primary"]
+    def test_uncensored_band_below_the_middle_is_covered(self):
+        # 중 단계(9.8GB)가 안 뜨는 8~10GB 여유에서 8b 로 바로 떨어지지 않고
+        # 하 단계의 12B 가 맡는다. 메모리가 남는데 품질만 깎이는 낭비를 막는다.
+        low = roles.TIERS["uncensored"][2]
         installed = {m for m, _need in roles.LADDERS["uncensored"]}
-        for free in (7.0, 9.0, 11.0, 13.0):
-            chosen = roles.resolve_ladder("uncensored", free_gb=free, installed=installed)
-            self.assertNotEqual(chosen, low, free)
-            self.assertEqual(catalog.level_of(chosen), "mid", free)
+        for free in (8.0, 9.0, 10.0):
+            self.assertEqual(
+                roles.resolve_ladder("uncensored", free_gb=free, installed=installed),
+                low["primary"], free)
         self.assertEqual(
-            roles.resolve_ladder("uncensored", free_gb=9.0, installed=installed),
+            roles.resolve_ladder("uncensored", free_gb=11.0, installed=installed),
             roles.TIERS["uncensored"][1]["primary"])
+        self.assertEqual(
+            roles.resolve_ladder("uncensored", free_gb=6.5, installed=installed),
+            low["alts"][0])
 
 
 class UncensoredGroupTests(unittest.TestCase):

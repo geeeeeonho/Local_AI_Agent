@@ -223,17 +223,33 @@ Ollama 라이브러리·커뮤니티 태그(ARA 26B, gemma4:12b·26b QAT, qwen3.
 
 ### 카탈로그 반영(2026-12-14)
 
-무검열 역할의 중 단계(상주 메모리 6~13GB)를 본평가 결과로 바꿨습니다. 등급은 다운로드 크기가 아니라 상주 메모리(`run_gb`, GPU 적재량 추정)로 정하며, 두 모델 모두 중 단계입니다.
+무검열 역할의 중·하 단계를 본평가 결과로 바꿨습니다. 두 모델은 종합 점수 차이가 0.05점이라 품질로는 같은 수준으로 보고, GPU 적재량으로 단계를 나눴습니다.
 
-| 위치 | 이전 | 변경 |
+| 단계 | 이전 | 변경 |
 | --- | --- | --- |
-| 중 단계 추천(기본 설치 5종) | abliterix Q8_0 (12.7GB) | **sc117-12b-heretic-qat** (6.7GB) |
-| 같은 단계 옵션 | TrevorJS Q8_0 (12.7GB), Qwen3-VL abliterated 8B | **abliterix Q6_K** (9.8GB), Qwen3-VL abliterated 8B(이미지 입력) |
+| 중 추천(기본 설치 5종) | abliterix Q8_0 (12.7GB) | **abliterix12-q6** (Q6_K, 9.8GB) — 번역 정보 보존 1위 |
+| 중 대안 | TrevorJS Q8_0, Qwen3-VL abliterated 8B | 없음 |
+| 하 추천(수동 설치) | Qwen3 abliterated 8B (5.0GB) | **sc117-12b-heretic-qat** (6.7GB) — 지어낸 교정 0건, 8GB GPU에 적재 |
+| 하 대안 | 없음 | Qwen3 abliterated 8B (5.0GB) |
 
-- abliterix Q8_0은 이 환경에서 적재하지 못해 평가하지 않았고, 같은 모델의 Q6_K가 2.9GB 작습니다. TrevorJS Q8_0은 이전 구조화 번역 비교에서 abliterix에 졌습니다. 둘은 카탈로그에서 빠지지만 이미 받은 사용자는 모델 화면의 "미등록 설치 모델" 패널에서 계속 쓰거나 지울 수 있습니다(자동 삭제 없음).
-- 실행 시 사다리는 sc117 → abliterix Q6_K → Qwen3-VL 순으로 설치된 것 중 여유 메모리에 맞는 첫 모델을 고릅니다.
-- `eval_candidates.json`의 역할도 맞췄습니다: sc117·abliterix Q6_K는 `baseline`(현행 카탈로그), abliterix Q8_0·TrevorJS Q8_0은 `previous`(이전 기준)입니다.
-- GPU PC 재측정에서 순위가 바뀌면 같은 방식으로 다시 반영합니다.
+- 등급은 다운로드 크기가 아니라 상주 메모리(`run_gb`, GPU 적재량 추정)로 정합니다. 하/중 경계를 6GB에서 **7GB**로 올렸습니다. 하 ≤7GB는 8GB GPU, 중 7~13GB는 12~16GB GPU, 상은 16GB 이상 GPU에 KV 캐시 여유를 남기고 올라가는 구간입니다. 이 경계 변경으로 등급이 바뀐 다른 모델은 없습니다(빠진 Qwen3-VL abliterated 8B 제외).
+- 실행 시 무검열 사다리: 상 ARA 26B → 중 abliterix Q6_K → 하 sc117 → Qwen3 8B. 여유 메모리가 9.8GB에 못 미치면(안전 여유 8% 포함) sc117이 맡습니다.
+- abliterix Q8_0(미평가, 같은 모델의 Q6_K가 2.9GB 작음), TrevorJS Q8_0(이전 구조화 번역 비교에서 abliterix에 짐), Qwen3-VL abliterated 8B(선별 53.80점, sc117과 크기가 겹침)는 카탈로그에서 빠집니다. 이미 받은 사용자는 모델 화면의 "미등록 설치 모델" 패널에서 계속 쓰거나 지울 수 있습니다(자동 삭제 없음).
+- `eval_candidates.json`의 역할도 맞췄습니다: abliterix Q6_K·sc117은 `baseline`(현행 카탈로그), 빠진 세 모델은 `previous`(이전 기준)입니다.
+
+출처 점검(2026-12-14, Hugging Face 모델 카드·파일 목록·GGUF 메타데이터):
+
+| 항목 | abliterix12-q6 | sc117-12b-heretic-qat |
+| --- | --- | --- |
+| 계보 | `google/gemma-4-12B-it` → `wangzhang/gemma-4-12B-it-abliterix` → `mradermacher/…-GGUF` | `google/gemma-4-12B-it-qat-q4_0-unquantized` → `coder3101/…-heretic` → `SC117/…-GGUF` |
+| 방법 | abliterix(Heretic 방식 이식) 방향 절제. 새 데이터 학습 없음, `o_proj`·`down_proj`만 가중치 편집, 설정 파일·시드 공개(재현 가능) | Heretic v1.2.0 ARA 방향 절제. 새 데이터 학습 없음, 매개변수 공개 |
+| 원본과의 차이(제작자 수치) | 첫 토큰 KL 0.074, 거부 99→26/100 | KL 0.058, 거부 99→8/100 |
+| 라이선스 표기 | apache-2.0 | apache-2.0 |
+| 파일 | GGUF만(코드·pickle 없음). 양자화는 다작 배포자 mradermacher | GGUF 2개(본체 + 이미지용 `mmproj`, 앱은 본체만 사용). 코드·pickle 없음 |
+| 확인 | SHA256 일치(이전 세션) | SHA256 일치, 텐서 Q4_0 329개·F32 338개, 채팅 템플릿은 Gemma 4 표준 |
+| 주의 | 다운로드 수가 적음(GGUF 517, 원본 152) | 파일명은 UD-Q4_K_XL이지만 실제는 Q4_0(카드에 명시, 메타데이터로 확인) |
+
+두 모델 모두 출처 불명 데이터로 재학습하거나 다른 모델을 섞은 흔적은 없습니다. 둘 다 안전 장치를 없앤 모델이라 사용 책임은 사용자에게 있고, Gemma 이용 약관을 따라야 합니다.
 
 ## 다음 단계(실측 후)
 

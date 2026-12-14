@@ -786,9 +786,9 @@ MAX_MODEL_GB     = 18.4      # 예산 × 0.92 (나머지는 KV 캐시·버퍼 �
 
 | 등급 | 상주 | 언제 |
 | --- | --- | --- |
-| **상** | 12~18.4GB | 다른 걸 거의 안 띄웠을 때. 실질적인 최고 품질 |
-| **중** | 6~12GB | 브라우저·Docker 를 같이 쓰는 평소 상태 |
-| **하** | ~6GB | 메모리가 빠듯할 때의 최후 단계 |
+| **상** | 13~18.4GB | 다른 걸 거의 안 띄웠을 때. 실질적인 최고 품질 (16GB 이상 GPU) |
+| **중** | 7~13GB | 브라우저·Docker 를 같이 쓰는 평소 상태 (12~16GB GPU) |
+| **하** | ~7GB | 메모리가 빠듯할 때의 최후 단계 (8GB GPU) |
 
 3단계는 **실행 시 후보 사다리**입니다. **기본 다운로드는 상·중 5종만** 미리 체크하고,
 하 단계 모델은 사용자가 Models 화면에서 직접 선택했을 때만 설치합니다.
@@ -840,7 +840,7 @@ Open Interpreter 는 도구 호출로 동작합니다. `coding` · `agent` 사�
 | --- | --- | --- | --- | --- |
 | `coding` | 코드 작성·실행 | `devstral-small-2:24b` | `qwen2.5-coder:14b` | `qwen2.5-coder:7b` |
 | `agent` | 검색·도구·자율 실행 | `gemma4:26b-a4b-it-qat` | `gemma4:12b` | `qwen3.5:4b-q4_K_M` |
-| `uncensored` | 번역·창작 | `prutser/…ara-abliterated:Q4_K_S` | `hf.co/SC117/…heretic-QAT-GGUF:UD-Q4_K_XL` | `huihui_ai/qwen3-abliterated:8b` |
+| `uncensored` | 번역·창작 | `prutser/…ara-abliterated:Q4_K_S` | `hf.co/mradermacher/…abliterix-GGUF:Q6_K` | `hf.co/SC117/…heretic-QAT-GGUF:UD-Q4_K_XL` |
 | `office` | 요약·보고서·스캔본 | `gemma4:26b-a4b-it-qat` | `gemma4:12b` | `qwen3.5:4b-q4_K_M` |
 | `balanced` | 일상 대화 | `gpt-oss:20b` | `gemma4:12b` | `qwen3.5:4b-q4_K_M` |
 
@@ -882,10 +882,11 @@ Gemma 4는 사무·범용·에이전트에 공통 활용합니다. QAT 모델은
 "한국어" …) — 후보가 여럿이면 왜 이걸 고르는지가 보여야 고를 수 있습니다.
 
 ```text
-무검열 · 중 (수동 선택 후보 포함)
-  ★ SC117 Heretic Gemma 4 12B QAT   6.7GB · 기본 권장
-  · abliterix Gemma 4 12B Q6_K      9.8GB · 번역 보존 우선 옵션
-  · Huihui Qwen3-VL Abliterated 8B  6.1GB · 이미지 · 이전 추천 유지
+무검열 · 중
+  ★ abliterix Gemma 4 12B Q6_K      9.8GB · 기본 권장 · 번역 보존 우선
+무검열 · 하 (수동 선택)
+  ★ SC117 Heretic Gemma 4 12B QAT   6.7GB · 하 단계 추천 · 8GB GPU
+  · Huihui Qwen3 Abliterated 8B     5.0GB · 더 작은 대안
 ```
 
 이름·크기는 카탈로그 기준이며, 실제 선택은 현재 여유 메모리와 설치
@@ -914,9 +915,9 @@ Gemma 4는 사무·범용·에이전트에 공통 활용합니다. QAT 모델은
 | 등급 | 모델 | 카탈로그 다운로드 크기 합계 |
 | --- | --- | ---: |
 | 상 | `devstral-small-2:24b`, `prutser/…ara-abliterated:Q4_K_S` | 약 30.0GB |
-| 중 | `qwen2.5-coder:14b`, `gemma4:12b`, `hf.co/SC117/…heretic-QAT-GGUF:UD-Q4_K_XL` | 약 23.3GB |
+| 중 | `qwen2.5-coder:14b`, `gemma4:12b`, `hf.co/mradermacher/…abliterix-GGUF:Q6_K` | 약 26.4GB |
 | 하 | 기본 설치 없음 (수동 선택 가능) | 0GB |
-| **합계** | **5종 (기존 기본 10종에서 축소)** | **약 53.3GB** |
+| **합계** | **5종 (기존 기본 10종에서 축소)** | **약 56.4GB** |
 
 다운로드 양은 모델 카탈로그의 추정치이며, Ollama blob 공유와 실제
 업스트림 태그 변경에 따라 달라질 수 있습니다.
@@ -943,7 +944,7 @@ OCR 전용 모델로 분기하는 기능은 이번 변경에 포함되지 않습
 **간소화한 선택 후보:** 코딩 상 단계 대안은 `gpt-oss:20b`(16GB 카드의 GPU 예산 안)와
 실험 대안 `hf.co/unsloth/Qwen3.8-27B-GGUF:UD-IQ4_XS`(14.4GB, OpenAI 호환 엔드포인트의
 도구 호출 응답을 설치 후 직접 확인해야 하며 다른 상 단계 코더가 없을 때만 선택됨),
-무검열 중간급 대안은 `huihui_ai/qwen3-vl-abliterated:8b`를 유지합니다.
+무검열 하 단계 대안은 `huihui_ai/qwen3-abliterated:8b`(5GB)를 유지합니다.
 같은 구간에서 역할이 겹치던 18GB 급(`qwen3.6:27b`, `gemma4:26b`, `qwen3-coder:30b`,
 무검열 26~27B)과 9B 급·경량 후보는 카탈로그 v8 에서 뺐습니다.
 동일한 용도의 유사 모델이나 별도 검증이 필요한 모델은 추천 목록에서

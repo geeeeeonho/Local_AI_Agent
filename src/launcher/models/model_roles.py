@@ -206,14 +206,14 @@ TIERS = {
     "uncensored": [
         {"need": 15.0, "primary": "prutser/gemma-4-26B-A4B-it-ara-abliterated:Q4_K_S",
          "alts": []},
-        # Gemma 4 12B stays primary for Korean translation quality. SC117 Heretic
-        # QAT won the restoration evaluation (docs/MODEL_EVALUATION.md); abliterix
-        # Q6_K is the larger option with the best translation preservation, and the
-        # Qwen3-VL abliteration remains the image-input option.
+        # Gemma 4 12B stays primary for Korean translation quality at both
+        # levels (docs/MODEL_EVALUATION.md): abliterix Q6_K had the best
+        # translation preservation, SC117 Heretic QAT no fabricated corrections
+        # and fits an 8GB card. The Qwen3 8B abliteration is the smaller fallback.
+        {"need": 9.8, "primary": "hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q6_K",
+         "alts": []},
         {"need": 6.7, "primary": "hf.co/SC117/gemma-4-12B-it-heretic-QAT-GGUF:UD-Q4_K_XL",
-         "alts": ["hf.co/mradermacher/gemma-4-12B-it-abliterix-GGUF:Q6_K",
-                  "huihui_ai/qwen3-vl-abliterated:8b"]},
-        {"need": 5.0, "primary": "huihui_ai/qwen3-abliterated:8b", "alts": []},
+         "alts": ["huihui_ai/qwen3-abliterated:8b"]},
     ],
     "office": [
         {"need": 16.0, "primary": "gemma4:26b-a4b-it-qat", "alts": []},
