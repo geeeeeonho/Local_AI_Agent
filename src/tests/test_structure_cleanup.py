@@ -82,9 +82,12 @@ class RepositoryStructureTests(unittest.TestCase):
         return (REPO_ROOT / relative).read_text(encoding="utf-8")
 
     def test_src_layout_is_the_only_tracked_program_layout(self):
-        for name in ("launcher", "installer", "tools", "tests", "docs"):
+        for name in ("launcher", "installer", "tools", "tests"):
             self.assertTrue((REPO_ROOT / "src" / name).is_dir(), name)
             self.assertFalse((REPO_ROOT / name).exists(), name)
+        # Program docs ship with the code; the root docs/ folder holds the
+        # project's user-facing documents that README links to.
+        self.assertTrue((REPO_ROOT / "src" / "docs").is_dir())
         self.assertFalse((REPO_ROOT / "user_data").exists())
 
     def test_run_is_the_only_root_batch_entrypoint(self):

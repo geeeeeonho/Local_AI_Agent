@@ -79,10 +79,3 @@ def projection(gpu, estimate, *, same_model_loaded=False):
         "already_loaded": bool(same_model_loaded),
         "overflow_gib": max(0.0, projected - total),
     }
-
-
-def preference_key(entry, fit, gpu_budget):
-    """Order eligible models: GPU fit, then score; never bypass role eligibility."""
-    need = fit.get("need_gib")
-    full_gpu = need is not None and need <= gpu_budget and fit.get("mode") != "cpu"
-    return (not full_gpu, -(fit.get("tps") or 0), -(entry.get("recommended") or 0))

@@ -89,7 +89,7 @@ def test_the_shell_reaches_its_window_on_a_first_run_with_no_console(monkeypatch
     monkeypatch.setattr(bootstrap, 'run_exit_cleanups', lambda: True)
     monkeypatch.setattr('services.desktop.create_services',
                         lambda: types.SimpleNamespace(project_root=tmp_path,
-                                                      close=lambda: True))
+                                                      finalize=lambda: True))
     from installer import lang_setup
     monkeypatch.setattr(lang_setup, '_load_saved_language', lambda here: None)
     monkeypatch.setattr(lang_setup, '_save_language', lambda here, value: None)

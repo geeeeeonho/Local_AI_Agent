@@ -1075,7 +1075,6 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
                       style='Manage.Card.TLabel',wraplength=165).pack(anchor='w')
             ttk.Label(frame,text=model['status'],style='Muted.TLabel',
                       wraplength=165).pack(anchor='w')
-            tag=model['tag']
             # Router-only models are never part of the shared-store deletion plan.
             ttk.Label(frame,text='조회 전용 · 삭제 불가',style='Muted.TLabel',
                       wraplength=165).pack(anchor='w')
@@ -1595,15 +1594,22 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
             self.log('변경할 내용이 없습니다.');return
 
         signature=(tuple(plan['install']),tuple(plan['remove']))
-        if plan['remove'] and self._model_confirm_signature!=signature:
+        # Two things are worth a second press on the same screen: deleting
+        # models, and a download the store has no room for (it would fail
+        # tens of gigabytes in, after the user has walked away).
+        short=bool(plan['install']) and plan.get('fits') is False
+        if (plan['remove'] or short) and self._model_confirm_signature!=signature:
             self._model_confirm_signature=signature
-            self.apply_button.configure(text='삭제 포함 적용 확인')
-            self.choice_plan.set(
-                f"삭제 {len(plan['remove'])}개가 포함됩니다 · 같은 버튼을 한 번 더 누르면 "
-                "설치/삭제를 시작합니다.")
+            reasons=[]
+            if plan['remove']:
+                reasons.append(f"삭제 {len(plan['remove'])}개가 포함됩니다")
+            if short:
+                reasons.append(self.storage_line(plan)+' · 다운로드가 중간에 실패할 수 있습니다')
+            self.apply_button.configure(text='삭제 포함 적용 확인' if plan['remove'] else '공간 부족 · 그래도 적용')
+            self.choice_plan.set(' · '.join(reasons)+' · 같은 버튼을 한 번 더 누르면 설치/삭제를 시작합니다.')
             if hasattr(self,'model_progress_text'):
-                self.model_progress_text.set('삭제 포함 — 적용 버튼을 한 번 더 눌러 확인')
-            self.log('모델 삭제가 포함되어 있습니다. 같은 화면의 적용 버튼을 한 번 더 누르면 진행합니다.')
+                self.model_progress_text.set('확인 필요 — 적용 버튼을 한 번 더 눌러 진행')
+            self.log(' · '.join(reasons)+'. 같은 화면의 적용 버튼을 한 번 더 누르면 진행합니다.')
             return
 
         self._model_confirm_signature=None
@@ -1890,7 +1896,8 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
                 self.sync_theme()
             # 상태 검사는 Docker CLI / PowerShell subprocess를 발생시킵니다.
             # 유휴 중 60초마다 확인하고 버튼으로는 언제든 즉시 새로고침합니다.
-            if now >= self._next_health_at:
+            # 최소화된 창은 아무도 보지 않으므로 미뤘다가, 복원된 첫 틱에 한다.
+            if now >= self._next_health_at and not self._minimized():
                 self._next_health_at = now + 60.0
                 self.refresh_health()
             session = self.agent_session
@@ -1899,9 +1906,24 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
                 self.runner.submit('agent.poll',session.poll_once,lambda _:None,
                                    lambda exc:self.log(str(exc),level='error'),mutate=False)
         if not self.closed:
-            # GUI를 닫는 도중에는 지연 없이 작업 종료를 확인합니다.
-            interval = 50 if self.closing else (100 if self.agent_session is not None else 250)
-            self._timer = self.root.after(interval, self._tick)
+            self._timer = self.root.after(self._tick_interval(), self._tick)
+
+    #: 최소화된 창의 유휴 틱. 작업 진행 이벤트는 그대로 쌓였다가 1초 안에 반영된다.
+    MINIMIZED_TICK_MS = 1000
+
+    def _minimized(self):
+        try:
+            return self.root.state() == 'iconic'
+        except Exception:
+            return False
+
+    def _tick_interval(self):
+        # GUI를 닫는 도중에는 지연 없이 작업 종료를 확인합니다.
+        if self.closing:
+            return 50
+        if self.agent_session is not None:
+            return 100
+        return self.MINIMIZED_TICK_MS if self._minimized() else 250
 
     def run(self):
         self.root.mainloop()

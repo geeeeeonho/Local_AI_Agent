@@ -24,3 +24,23 @@ def test_ollama_poller_reports_only_managed_tracked_service(monkeypatch, tmp_pat
 
     assert poller() is False
     assert calls == [("init", tmp_path), ("managed", None)]
+
+
+def test_search_poller_does_not_ask_docker_about_a_container_while_the_daemon_is_down(
+        monkeypatch, tmp_path):
+    from launcher.services.docker import DockerService
+    asked = []
+    alive = {"value": False}
+    monkeypatch.setattr(DockerService, "daemon_alive", staticmethod(lambda: alive["value"]))
+    monkeypatch.setattr(DockerService, "container_running",
+                        staticmethod(lambda name: asked.append(name) or True))
+
+    pollers = Application(tmp_path, object())._build_pollers()
+    assert pollers["docker_check"]() is False
+    assert pollers["searxng_check"]() is False
+    assert asked == [], "a container cannot run without its daemon"
+
+    alive["value"] = True
+    assert pollers["docker_check"]() is True
+    assert pollers["searxng_check"]() is True
+    assert len(asked) == 1

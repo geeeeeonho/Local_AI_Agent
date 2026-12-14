@@ -44,7 +44,7 @@ class _Panel(tk.Frame):
 def ui(tmp_path):
     from apps.shared.window import DesktopWindow
     svc, backend = make(tmp_path)
-    backend.run_setup = lambda: backend.calls.append(('setup',)) or 0
+    backend.run_setup = lambda *a, **k: backend.calls.append(('setup',)) or 0
     backend.create_agent_panel = lambda parent, metadata, callbacks: _Panel(parent, callbacks)
     try:
         root = tk.Tk()
@@ -171,19 +171,21 @@ def test_model_install_and_removal_go_through_setup(ui, monkeypatch):
     w.apply_selection()
     settle(w, lambda: ('pull', 'demo:latest') in backend.calls)
 
-    # Unticking an installed model is the removal path.
+    # Unticking an installed model is the removal path; removal is confirmed
+    # by pressing the same apply button a second time on the same plan.
     _choose(w, [], installed=['demo:latest'])
+    w.apply_selection()
     w.apply_selection()
     settle(w, lambda: ('remove', 'demo:latest') in backend.calls)
 
 
-def test_a_declined_confirmation_never_touches_models(ui, monkeypatch):
+def test_a_removal_needs_a_second_press_on_the_same_plan(ui):
     w, _svc, backend = ui
-    confirmed(monkeypatch, answer=False)
-    _choose(w, ['demo:latest'])
+    _choose(w, [], installed=['demo:latest'])
     w.apply_selection()
     settle(w)
-    assert not any(call[0] == 'pull' for call in backend.calls)
+    assert not any(call[0] == 'remove' for call in backend.calls)
+    assert '한 번 더' in w.choice_plan.get()
 
 
 def test_repair_runs_the_installer_only_when_idle(ui, monkeypatch):
@@ -216,7 +218,14 @@ def test_a_burst_of_events_drops_history_instead_of_blocking(ui):
     for index in range(w.events.maxsize + 50):
         svc.events.emit('runtime.progress', {'message': str(index)})
     assert w.events.qsize() <= w.events.maxsize
-    settle(w, lambda: w.events.empty())
+
+    def drained():
+        # The window's own tick drains the queue; polling is off in this
+        # fixture, so drive one tick per check and drop the timer it re-arms.
+        w._tick()
+        w.root.after_cancel(w._timer)
+        return w.events.empty()
+    settle(w, drained)
 
 
 def test_the_real_presenter_works_through_the_window_proxy(ui):

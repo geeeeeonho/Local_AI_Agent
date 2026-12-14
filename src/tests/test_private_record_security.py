@@ -25,9 +25,19 @@ def test_non_windows_dev_mode_keeps_existing_plaintext_behavior(monkeypatch, tmp
     assert not vault.should_protect(tmp_path / 'dev.json')
 
 
-def test_shared_ollama_output_is_not_persisted():
-    from launcher.services.ollama import OllamaService
-    assert OllamaService._open_log(object()) is None
+def test_shared_ollama_output_is_not_persisted(tmp_path, monkeypatch):
+    from launcher.services import ollama as module
+    launched = {}
+
+    class Process:
+        pid = 1
+
+    monkeypatch.setattr(module.subprocess, 'Popen',
+                        lambda command, **kw: launched.update(kw) or Process())
+    svc = module.OllamaService(tmp_path / 'environment', model_dir=tmp_path / 'models')
+    svc._launch()
+    assert launched['stdout'] is module.subprocess.DEVNULL
+    assert launched['stderr'] is module.subprocess.DEVNULL
 
 
 def test_private_calendar_path_composition(tmp_path):

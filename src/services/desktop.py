@@ -224,11 +224,9 @@ class DesktopServices:
         with self._close_lock:
             if self._finalized:
                 return True
-            acquired_here = False
             if not self.owner.owned:
                 try:
                     self.owner.acquire()
-                    acquired_here = True
                 except RuntimeError:
                     # Another account now owns the shared runtime. Never run
                     # stale callbacks from this process against its containers.

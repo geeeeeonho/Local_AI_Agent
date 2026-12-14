@@ -1,5 +1,6 @@
 """Fresh installs keep shared assets and private account state under one root."""
 import ast
+import os
 from pathlib import Path
 
 from core import runtime_root
@@ -8,13 +9,16 @@ SRC = Path(__file__).resolve().parents[1]
 
 
 def test_layout_splits_shared_machine_assets_from_private_account_data():
-    env = {"USERNAME": "Tester", "LOCAL_AI_ROOT": r"C:\LocalAI"}
+    # An absolute root on whichever platform runs the test: off Windows,
+    # "C:\LocalAI" is a relative name and resolve() would prefix the cwd.
+    base = Path(r"C:\LocalAI") if os.name == "nt" else Path("/LocalAI")
+    env = {"USERNAME": "Tester", "LOCAL_AI_ROOT": str(base)}
     layout = runtime_root.layout(env, windows=True)
 
-    assert layout["env"] == Path(r"C:\LocalAI") / "environment"
-    assert layout["ollama"] == Path(r"C:\LocalAI") / "ollama"
-    assert layout["models"] == Path(r"C:\LocalAI") / "models"
-    assert layout["account"] == Path(r"C:\LocalAI") / "users" / "Tester"
+    assert layout["env"] == base / "environment"
+    assert layout["ollama"] == base / "ollama"
+    assert layout["models"] == base / "models"
+    assert layout["account"] == base / "users" / "Tester"
     assert layout["user_data"] == layout["account"] / "user_data"
     assert layout["logs"] == layout["account"] / "logs"
     assert layout["workspace"] == layout["account"] / "workspace"
@@ -65,7 +69,7 @@ def test_modules_that_write_use_canonical_path_helpers():
         "launcher/settings_store.py",
         "launcher/agent/interpreter_backend.py",
         "services/desktop.py",
-        "integrations/legacy/desktop.py",
+        "integrations/desktop.py",
     }
     offenders = []
     for path in sorted(SRC.rglob("*.py")):
@@ -156,7 +160,9 @@ def test_agent_searxng_uses_private_writable_copy(monkeypatch, tmp_path):
 
 def test_every_feature_reads_or_writes_inside_the_one_root():
     import project_paths
-    root = Path(project_paths.RUNTIME_ROOT).resolve()
+    # runtime_dir() is re-read each call; the module constant is frozen at the
+    # first import, which another test may have made under a temporary root.
+    root = Path(project_paths.runtime_dir()).resolve()
     outside = []
     for name, path in wired_paths():
         try:

@@ -350,11 +350,6 @@ def is_running() -> bool:
     return OllamaService.is_running()
 
 
-def env_for(paths: Dict[str, Path]) -> dict:
-    """Environment for model-management CLI calls against the shared store."""
-    return _service(paths["env"], paths["models"]).env_vars()
-
-
 def persist_store(paths: Dict[str, Path]) -> str:
     """Write the model path where Windows keeps it, not just into one child.
 

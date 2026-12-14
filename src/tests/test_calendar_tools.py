@@ -71,3 +71,51 @@ def test_read_does_not_create_files(tmp_path):
     service = CalendarService(path)
     assert service.list_items() == []
     assert not path.exists()
+
+# ── optional MCP adapter (docs/LOCAL_CALENDAR.md) ────────────────────────
+
+def _fake_fastmcp(monkeypatch):
+    import sys
+    import types
+
+    class FastMCP:
+        def __init__(self, name):
+            self.name, self.tools = name, {}
+
+        def tool(self):
+            def register(fn):
+                self.tools[fn.__name__] = fn
+                return fn
+            return register
+
+    server = types.ModuleType('mcp.server.fastmcp')
+    server.FastMCP = FastMCP
+    monkeypatch.setitem(sys.modules, 'mcp', types.ModuleType('mcp'))
+    monkeypatch.setitem(sys.modules, 'mcp.server', types.ModuleType('mcp.server'))
+    monkeypatch.setitem(sys.modules, 'mcp.server.fastmcp', server)
+
+
+def test_calendar_mcp_explains_the_missing_optional_package(monkeypatch, tmp_path):
+    import sys
+    from services.tools import calendar_mcp
+    monkeypatch.setitem(sys.modules, 'mcp', None)
+    with pytest.raises(RuntimeError, match='mcp'):
+        calendar_mcp.create_server(CalendarService(tmp_path / 'items.json'))
+
+
+def test_calendar_mcp_reads_freely_but_writes_only_when_allowed(monkeypatch, tmp_path):
+    from services.tools import calendar_mcp
+    _fake_fastmcp(monkeypatch)
+    service = CalendarService(tmp_path / 'items.json')
+    tools = calendar_mcp.create_server(service).tools
+
+    monkeypatch.delenv('LOCALAI_CALENDAR_MCP_WRITE', raising=False)
+    assert tools['list_calendar_items']() == []
+    with pytest.raises(PermissionError):
+        tools['add_calendar_item']('미팅', '2026-11-30 10:00')
+    assert service.list_items() == []
+
+    monkeypatch.setenv('LOCALAI_CALENDAR_MCP_WRITE', '1')
+    item = tools['add_calendar_item']('미팅', '2026-11-30 10:00')
+    assert tools['delete_calendar_item'](item['id']) == 'deleted'
+    assert service.list_items() == []

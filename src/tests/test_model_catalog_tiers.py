@@ -561,16 +561,16 @@ class InstalledMatchingTests(unittest.TestCase):
 
 
 class CandidatePoolTests(unittest.TestCase):
-    """등급마다 후보가 여럿이어야 한다.
+    """등급마다 고를 수 있는 후보가 있어야 하고, 후보끼리 겹치지 않아야 한다.
 
-    같은 메모리 등급 안에서도 무엇을 중시하느냐가 다르다(속도 / 품질 / 무검열 /
-    이미지). 후보가 하나뿐이면 그게 안 맞을 때 곧바로 한 등급 아래로 떨어진다 —
-    메모리는 남는데 품질만 깎이는 낭비다.
+    카탈로그 v8(TIERS v5)은 같은 대역에서 겹치는 후보를 일부러 정리했다. 그래서
+    대안이 없는 등급도 정상이다 — 다만 비어 있는 등급은 곧바로 한 등급 아래로
+    떨어뜨리므로 허용하지 않는다.
     """
 
-    MIN_CANDIDATES = 3
+    MIN_CANDIDATES = 1
 
-    def test_every_level_offers_several_candidates(self):
+    def test_every_level_offers_a_candidate(self):
         thin = []
         for name, tier_list in roles.TIERS.items():
             for tier in tier_list:

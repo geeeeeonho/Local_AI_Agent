@@ -157,8 +157,10 @@ def test_the_desktop_shell_installs_the_hooks_that_stop_containers(monkeypatch, 
                         lambda root: order.append(('install', root)))
     monkeypatch.setattr(bootstrap, 'run_exit_cleanups', lambda: order.append(('cleanup',)))
     monkeypatch.setattr(bootstrap, 'initialize_language', lambda root, lang: None)
+    # finalize() is the shell's teardown: it stops the sessions and runs the
+    # registered container callbacks while holding the machine-wide lease.
     services = types.SimpleNamespace(project_root=tmp_path,
-                                     close=lambda: order.append(('close',)))
+                                     finalize=lambda: order.append(('finalize',)))
     monkeypatch.setattr('services.desktop.create_services',
                         lambda: order.append(('services',)) or services)
     pytest.importorskip('tkinter')
@@ -168,12 +170,16 @@ def test_the_desktop_shell_installs_the_hooks_that_stop_containers(monkeypatch, 
     steps = [step[0] for step in order]
     assert steps.index('install') < steps.index('services'), \
         'hooks must exist before anything can start a container'
-    assert steps[-2:] == ['close', 'cleanup'], \
+    assert steps[-1] == 'finalize', \
         'teardown the services do not own still has to run'
 
 
 def test_containers_are_stopped_even_when_startup_fails(monkeypatch, tmp_path):
-    """A crash after WARP is up must not be the one path that leaks it."""
+    """A crash after WARP is up must not be the one path that leaks it.
+
+    With no services object there is no lease to finalize under; the exit
+    hooks installed first are what run the registered teardown at exit.
+    """
     from apps.shared import entry
     from services.system import bootstrap
     order = []
@@ -190,7 +196,8 @@ def test_containers_are_stopped_even_when_startup_fails(monkeypatch, tmp_path):
     import tkinter.messagebox
     monkeypatch.setattr(tkinter.messagebox, 'showerror', lambda *a, **k: None)
     assert entry.main('studio', []) == 3
-    assert order == ['install', 'cleanup']
+    assert order == ['install'], 'the exit hooks were in place before the failure'
+
 
 
 def test_hook_installation_never_takes_the_program_down_with_it(monkeypatch, tmp_path):

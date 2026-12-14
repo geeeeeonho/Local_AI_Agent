@@ -13,7 +13,6 @@ second opinion that reveals a router pointed at a different directory.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
 
 from core.models import registry
 from core.models.registry import Inventory, ROUTER, STORE, UNKNOWN  # re-exported
