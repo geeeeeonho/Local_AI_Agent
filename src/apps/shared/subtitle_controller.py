@@ -13,7 +13,7 @@ from core.tools import speech
 from services.tools.subtitles import Options, Translate, language_code, media_for_subtitle, scan_subtitles
 from .subtitle_view import FORMATS, LINES, MEDIA_PATTERN, MODEL_LABELS, QUALITIES
 from .translation_view import STYLES
-from .widgets import set_status, set_text, finished_level
+from .widgets import set_status, set_text, finished_level, watch_text_edits
 from .glossary_editor import AutoReview
 
 KEY_LABELS = {key: label for label, key in MODEL_LABELS.items()}
@@ -241,7 +241,8 @@ class SubtitleController:
                 'quality': self.subtitle_quality, 'vad': self.subtitle_vad,
                 'keep_sounds': self.subtitle_keep_sounds, 'gpu': self.subtitle_gpu,
                 'sensitive_vad': self.subtitle_sensitive, 'auto_review': self.subtitle_auto_review,
-                'mode': self.subtitle_mode, 'auto_term_review': self.subtitle_auto_term_review}
+                'mode': self.subtitle_mode, 'auto_term_review': self.subtitle_auto_term_review,
+                'remember_terms': self.subtitle_terms_editor.remember}
 
     def subtitles_opened(self):
         if getattr(self, '_subtitle_prefs_loaded', False):
@@ -274,7 +275,7 @@ class SubtitleController:
             self._subtitle_loading = False
             for variable in list(fields.values()) + [self.subtitle_lines, self.subtitle_chars]:
                 variable.trace_add('write', lambda *_: self.schedule_subtitle_save())
-            self.subtitle_prompt_text.bind('<KeyRelease>', lambda _e: self.schedule_subtitle_save(), add='+')
+            watch_text_edits(self.subtitle_prompt_text, self.schedule_subtitle_save)
             self.refresh_subtitle_status()
             if self.subtitle_translate.get():
                 self.refresh_subtitle_llms()
@@ -553,13 +554,9 @@ class SubtitleController:
     def schedule_subtitle_save(self):
         if getattr(self, '_subtitle_loading', False) or self.closing:
             return
-        pending = getattr(self, '_subtitle_save_job', None)
-        if pending is not None:
-            self.root.after_cancel(pending)
-        self._subtitle_save_job = self.root.after(800, self.save_subtitle_preferences)
+        self.defer_save('tools.subtitles', self.save_subtitle_preferences)
 
     def save_subtitle_preferences(self):
-        self._subtitle_save_job = None
         values = self.subtitle_preferences_now()
         self._subtitle_last.update(values)
         self.runner.submit('tools.subtitles.prefs.save',

@@ -6,16 +6,19 @@ from threading import Event
 from tkinter import filedialog
 from .translation_view import KINDS, STYLES, LANGUAGES as TARGETS
 from services.tools.languages import SOURCE_LABELS as SOURCES
-from .widgets import set_text, set_status, finished_level
+from .widgets import set_text, set_status, finished_level, watch_text_edits
 from .glossary_editor import AutoReview
 from core.tools.speech import MEDIA
 from services.tools.subtitles import Translate, scan as scan_media
 from services.tools.translation import AUTO_REVIEW_TERMS, ModelServerError, place_as_original
+from core.tools.translation import SUPPORTED
 from .subtitle_controller import (options_from, overall, report_text, friendly as subtitle_error, STAGES,
                                   TRANSLATE_PHASES)
 from .subtitle_view import MEDIA_PATTERN
 
 KIND_NAMES={value:label for label,value in KINDS.items()}
+# 번역할 수 있는 모든 문서 형식(core.tools.translation.SUPPORTED에서 만든다: 형식을 더하면 대화 상자도 따라온다)
+DOCUMENT_PATTERN=' '.join('*'+suffix for suffix in sorted(SUPPORTED))
 
 
 def translation_results(kind,result):
@@ -43,7 +46,8 @@ class TranslationController:
                 'resume':self.translation_resume,'keep_failed':self.translation_keep_failed,
                 'precise':self.translation_precise,'stage':self.translation_stage,
                 'translate_name':self.translation_translate_name,'translate_dirs':self.translation_translate_dirs,
-                'auto_term_review':self.translation_auto_term_review}
+                'auto_term_review':self.translation_auto_term_review,
+                'remember_terms':self.translation_terms_editor.remember}
 
     def translation_opened(self):
         """처음 열 때 지난번 선택(언어·모델·고급 설정)을 불러오고 모델 목록을 채운다."""
@@ -71,7 +75,7 @@ class TranslationController:
             # 이후 바꾸는 값은 바로(0.8초 모아서) 저장한다: 모델·언어·고급 설정·용어집
             for variable in self._translation_fields().values():
                 variable.trace_add('write',lambda *_:self.schedule_translation_save())
-            self.translation_glossary_text.bind('<KeyRelease>',lambda _e:self.schedule_translation_save(),add='+')
+            watch_text_edits(self.translation_glossary_text,self.schedule_translation_save)
             self.refresh_translation_models()
         self.run_task('tools.prefs',self.services.settings.translation_preferences,apply,
                       mutate=False,announce=False,error=lambda _e:self.refresh_translation_models())
@@ -79,13 +83,9 @@ class TranslationController:
     def schedule_translation_save(self):
         if getattr(self,'_translation_loading',False) or self.closing:
             return
-        pending=getattr(self,'_translation_save_job',None)
-        if pending is not None:
-            self.root.after_cancel(pending)
-        self._translation_save_job=self.root.after(800,self.save_translation_preferences)
+        self.defer_save('tools.translate',self.save_translation_preferences)
 
     def save_translation_preferences(self):
-        self._translation_save_job=None
         values={key:variable.get() for key,variable in self._translation_fields().items()}
         # 영상·음성 파일 때문에 자동으로 바꾼 유형·목적은 일반 번역의 기본값으로 남기지 않는다.
         saved=getattr(self,'_translation_media_saved',None)
@@ -175,7 +175,7 @@ class TranslationController:
     def choose_translation_file(self):
         value=filedialog.askopenfilename(parent=self.root,title='번역할 파일',
               initialdir=self._translation_start_dir(),
-              filetypes=[('텍스트/JSON/CSV/엑셀/자막','*.txt *.json *.csv *.tsv *.xlsx *.md *.markdown *.srt *.vtt'),
+              filetypes=[('문서·표·자막·웹·전자책',DOCUMENT_PATTERN),
                          ('영상·음성 (자막을 만든 뒤 번역)',MEDIA_PATTERN),
                          ('모든 파일','*.*')])
         if value:

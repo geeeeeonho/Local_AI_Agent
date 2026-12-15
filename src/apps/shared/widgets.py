@@ -223,6 +223,22 @@ def set_text(box, text):
     box.configure(state='normal');box.delete('1.0','end');box.insert('end',str(text));box.configure(state='disabled')
 
 
+def watch_text_edits(box, callback):
+    """Call ``callback`` after every edit of an input Text box.
+
+    ``<KeyRelease>`` missed text pasted or cut with the mouse/context menu, so
+    a glossary filled that way was never saved. Tk's ``<<Modified>>`` fires on
+    any change but only once until the flag is cleared, so it is cleared here
+    (which fires the event again with the flag off - ignored).
+    """
+    box.edit_modified(False)
+    def changed(_event):
+        if box.edit_modified():
+            box.edit_modified(False)
+            callback()
+    box.bind('<<Modified>>', changed, add='+')
+
+
 class PanelHost:
     """Compatibility host for existing Presenter panels, inside one persistent view.
 
