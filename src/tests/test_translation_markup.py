@@ -102,15 +102,47 @@ class HtmlSegmentTests(unittest.TestCase):
         for skipped in ('color', 'x = ', 'ねこ   ねこ', '<!--'):                # style·script·pre·주석
             self.assertNotIn(skipped, joined)
         self.assertEqual(texts.count('こんにちは'), 1)                        # translate="no"는 건너뜀
-        # 줄바꿈이 든 태그는 구간 경계(보호 규칙이 한 줄 태그만 알아본다). 닫는 태그는 보호 토큰이 된다.
-        self.assertIn('ねこ</a>です', texts)
-        self.assertIn('<ruby>猫<rt>ねこ</rt></ruby>です', texts)
+        # 여러 줄 태그도 문장 안에 남는다(속성 사이 공백만 한 칸으로)
+        self.assertIn('<a href="x.html">ねこ</a>です', texts)
+        # 루비는 바탕 글자만: 낱말이 토큰으로 쪼개지지 않는다
+        self.assertIn('猫です', texts)
 
     def test_inline_code_and_ruby_readings_are_protected_whole(self):
         masked, tokens = protect('<ruby>猫<rt>ねこ</rt></ruby>と<code>run()</code>')
         self.assertIn('<rt>ねこ</rt>', tokens.values())
         self.assertIn('<code>run()</code>', tokens.values())
         self.assertNotIn('ねこ', masked)
+
+    def test_pretty_printed_inline_tags_keep_the_sentence_together(self):
+        # 전자책 도구가 보기 좋게 줄을 나눈 태그(실제 EPUB에서 흔함): 예전에는 여기서 문장이 끊겼다.
+        source = ('<p>Online editions are available (<a class="ulink"\n\t\thref="http://x.com/?a=1"\n\t\t'
+                  'target="_top">x.com</a>). Wrap <code\n\tclass="literal">div</code> and it'
+                  '<span epub:type="pagebreak" title="228"\n\t/> is called a tide.</p>')
+        doc = prepare(source, '.xhtml')
+        self.assertEqual([segment.text for segment in doc.segments],
+                         ['Online editions are available (<a class="ulink" href="http://x.com/?a=1" target="_top">'
+                          'x.com</a>). Wrap <code class="literal">div</code> and it<span epub:type="pagebreak" '
+                          'title="228" /> is called a tide.'])
+        masked, _tokens = protect(doc.segments[0].text)
+        self.assertNotIn('<', masked)                                       # 태그는 모두 보호 토큰
+        out = translate_all(doc)
+        self.assertTrue(markup.same_structure(source, out))
+        verify_codes(doc, out)
+
+    def test_ruby_readings_are_dropped_from_the_translation(self):
+        source = '<p><ruby>二声<rp>(</rp><rt>ふたこえ</rt><rp>)</rp></ruby>で<ruby>鶏<rt>にわとり</rt></ruby>を追う。</p>'
+        doc = prepare(source, '.html')
+        self.assertEqual([segment.text for segment in doc.segments], ['二声で鶏を追う。'])
+        out = render(doc, ['두 번 소리쳐 닭을 쫓는다.'])
+        self.assertEqual(out, '<p>두 번 소리쳐 닭을 쫓는다.</p>')
+        verify_codes(doc, out)
+
+    def test_a_url_before_japanese_text_does_not_swallow_the_sentence(self):
+        masked, tokens = protect('青空文庫（http://www.aozora.gr.jp）で作られました。入力、校正')
+        self.assertEqual(list(tokens.values()), ['http://www.aozora.gr.jp'])
+        self.assertIn('で作られました', masked)
+        _masked, tokens = protect('자세한 내용은 https://example.com/help에 있다')
+        self.assertEqual(list(tokens.values()), ['https://example.com/help'])
 
     def test_render_keeps_markup_and_escapes_bare_ampersands(self):
         doc = prepare(PAGE, '.html')
@@ -123,6 +155,9 @@ class HtmlSegmentTests(unittest.TestCase):
         verify_codes(doc, out)
         outputs = [segment.text.replace('おはよう', 'R&D') for segment in doc.segments]
         self.assertIn('<li>R&amp;D</li>', render(doc, outputs))
+        # 원문의 '&amp;amp;'가 번역으로 갈라져도 저장 검사에 걸리지 않는다(실제 EPUB에서 발견)
+        doc = prepare('<p>an &amp;amp; entity</p>', '.html')
+        verify_codes(doc, render(doc, ['an &amp; amp; entity']))
 
     def test_a_changed_tag_is_refused(self):
         doc = prepare(PAGE, '.html')

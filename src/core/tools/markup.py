@@ -12,7 +12,10 @@
     요소는 통째로 건너뛴다. 주석·DOCTYPE·XML 선언·CDATA도 그대로 둔다.
   - 구간의 글은 HTML처럼 공백을 한 칸으로 모은다(줄바꿈 포함). 그래서 번역문은 한 줄이고, 결과 문서는
     원문과 태그 순서가 같아야 저장된다(same_tags).
-  - 줄바꿈이 든 태그(<a\\n href=…>)는 보호 규칙이 한 줄 태그만 알아보므로 구간 경계로 둔다.
+  - 루비(<ruby>漢字<rt>かんじ</rt></ruby>)는 바탕 글자(漢字)만 번역에 보내고 결과에서는 루비 표시를 뺀다.
+    번역문 위에 원어 읽기를 달 수는 없다.
+  - 구간 안의 여러 줄 태그(<a\\n href=…>, 보기 좋게 줄을 나눈 전자책에 흔하다)는 속성 사이 공백을 한 칸으로
+    모아 한 줄로 보낸다(tag_text). 따옴표 안 값은 그대로다.
 """
 from __future__ import annotations
 
@@ -41,10 +44,14 @@ _NO_TRANSLATE = re.compile(r'\btranslate\s*=\s*["\']?no\b|\bclass\s*=\s*["\'][^"
 # 문장 속에 머무는 인라인 요소(구간을 끊지 않는다)
 INLINE = frozenset({
     'a', 'abbr', 'b', 'bdi', 'bdo', 'big', 'br', 'cite', 'code', 'data', 'del', 'dfn', 'em', 'font', 'i',
-    'img', 'ins', 'kbd', 'label', 'mark', 'q', 'rb', 'rp', 'rt', 'rtc', 'ruby', 's', 'samp', 'small', 'span',
+    'img', 'ins', 'kbd', 'label', 'mark', 'q', 's', 'samp', 'small', 'span',
     'strike', 'strong', 'sub', 'sup', 'time', 'tt', 'u', 'var', 'wbr'})
 # 내용을 번역하지 않는 요소(목차 NCX의 저자 이름 포함). 이름은 소문자로 비교한다.
 SKIP = frozenset({'script', 'style', 'pre', 'svg', 'math', 'textarea', 'template', 'object', 'docauthor'})
+# 루비(후리가나): 번역문 위에 원어 읽기를 달 수 없으므로 바탕 글자만 번역하고 루비 표시는 뺀다.
+# 읽기(rt)·괄호(rp)는 내용까지, ruby·rb·rtc는 태그만 빠진다. 문장이 낱말마다 토큰으로 끊기지도 않는다.
+RUBY = frozenset({'ruby', 'rb', 'rtc'})
+RUBY_TEXT = frozenset({'rt', 'rp'})
 # 내용이 HTML이 아닌 글인 요소: 안의 '<'를 태그로 읽지 않는다
 RAW_TEXT = frozenset({'script', 'style', 'textarea'})
 _STRAY_AMP = re.compile(r'&(?!(?:[A-Za-z][\w]*|#\d+|#x[\da-fA-F]+);)')
@@ -95,26 +102,43 @@ def _walk(source: str):
             yield 'break', match.start(), end
             pos = end
             continue
-        inline = name in INLINE and '\n' not in text and '\r' not in text
-        yield ('inline' if inline else 'break'), match.start(), match.end()
+        if name in RUBY_TEXT and not text.startswith('</'):
+            end = _skip_end(source, match, name)       # 읽기·괄호 요소는 내용까지 한 덩어리
+            yield 'ruby', match.start(), end
+            pos = end
+            continue
+        kind = 'ruby' if name in RUBY else 'inline' if name in INLINE else 'break'
+        yield kind, match.start(), match.end()
         pos = match.end()
     if pos < len(source):
         yield 'text', pos, len(source)
 
 
 def tags(source: str) -> list[str]:
-    """문서의 태그·건너뛴 요소를 차례로(번역 전후 구조 비교용)."""
-    return [source[start:end] for kind, start, end in _walk(source) if kind != 'text']
+    """문서의 태그·건너뛴 요소를 차례로(번역 전후 구조 비교용). 구간 안 태그는 공백을 모아 번역에
+    보내므로(tag_text) 비교도 그 모양으로 한다."""
+    return [tag_text(source[start:end]) if kind == 'inline' else source[start:end]
+            for kind, start, end in _walk(source) if kind not in ('text', 'ruby')]
+
+
+_LINE_BREAK = re.compile(r'[\r\n\t]')
+_TAG_PART = re.compile(r'"[^"]*"|\'[^\']*\'|\s+')
+
+
+def tag_text(tag: str) -> str:
+    """여러 줄에 걸친 태그(<a\\n   href="…">)를 한 줄로: 속성 사이 공백만 한 칸으로 모으고 따옴표 안
+    값은 줄바꿈·탭만 공백으로 바꾼다(XML은 속성값의 줄바꿈을 원래 공백으로 읽는다). HTML·XML에서 뜻이
+    같고, 보호 규칙(PROTECT)은 한 줄 태그만 알아본다."""
+    return _TAG_PART.sub(lambda m: _LINE_BREAK.sub(' ', m.group()) if m.group()[0] in '"\'' else ' ', tag)
 
 
 def _normalize(source: str, start: int, end: int, protected) -> str:
-    """구간 원문 → 번역에 보낼 글: 태그는 그대로, 글 부분의 공백(줄바꿈 포함)은 한 칸으로."""
-    pieces, cursor = [], start
-    for match in TOKEN.finditer(source, start, end):
-        pieces.append(_SPACE.sub(' ', source[cursor:match.start()]))
-        pieces.append(match.group())
-        cursor = match.end()
-    pieces.append(_SPACE.sub(' ', source[cursor:end]))
+    """구간 원문 → 번역에 보낼 글: 태그는 그대로, 글 부분의 공백(줄바꿈 포함)은 한 칸으로, 루비(후리가나)는
+    바탕 글자만 남긴다."""
+    pieces = []
+    for kind, begin, finish in _walk(source[start:end]):
+        value = source[start + begin:start + finish]
+        pieces.append(_SPACE.sub(' ', value) if kind == 'text' else tag_text(value) if kind == 'inline' else '')
     text = ''.join(pieces)
     # 글자가 보호 대상(태그·코드·식별자) 밖에 하나도 없으면 번역할 것이 없다.
     words = protected.sub(' ', text)
@@ -141,7 +165,7 @@ def segments(source: str, protected, offset: int = 0):
         if kind == 'break':
             flush()
             run = None
-        elif kind == 'inline' or source[start:end].strip() or run is not None:
+        elif kind != 'text' or source[start:end].strip() or run is not None:
             run = (start if run is None else run[0], end)
     flush()
     return result

@@ -43,6 +43,8 @@ MARKDOWN_PREFIX = re.compile(r'^\s*(?:>\s*)*(?:#{1,6}\s+|[-*+]\s+(?:\[[ xX]\]\s+
 MARKDOWN_HEADING = re.compile(r'^\s{0,3}#{1,6}\s')
 LIST_ITEM = re.compile(r'^\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+\S')
 STAGE = re.compile(r'^\s*\[([^\]\r\n]+)\]\s*$')
+# 한중일 글자·전각 문장부호(한글 음절, 가나, 한자, 전각 기호)
+_WIDE = '\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff\uff00-\uffef'
 PROTECT = re.compile(
     # 게임·메시지 제어 코드: RPG Maker \N[2] \V[23] \C[4] \I[64] \FS[24] \.  \|  \!  \>  \<  \^  \{  \$ …
     # (문서 설명에 쓰인 '\\N[n]'처럼 역슬래시가 겹친 경우도 통째로)
@@ -69,8 +71,9 @@ PROTECT = re.compile(
     r'(?<![\w:/@.]):[A-Za-z_]\w*(?!:)|</?\d+\s*/?>|'
     # Markdown 링크/이미지 대상: [글자](대상 "제목") 과 참조형 [글자][id]
     r'(?<=\])\((?:[^()\s]|\([^()\s]*\))+(?:\s+"[^"\r\n]*")?\)|(?<=\])\[[^\[\]\r\n]{1,60}\]|'
-    # 끝의 문장부호와 바로 붙은 한글(번역문 조사: '…/help에')은 주소가 아니다.
-    r'https?://[^\s<>\])가-힣]*[^\s<>\]).,;:!?。、，；：！？가-힣]|'
+    # 끝의 문장부호와 바로 붙은 한중일 글자(번역문 조사 '…/help에', 일본어 '…jp）で作られました')는
+    # 주소가 아니다. 주소 속 한중일 글자는 보통 퍼센트 인코딩된다.
+    r'https?://[^\s<>\]）)' + _WIDE + r']*[^\s<>\]).,;:!?' + _WIDE + r']|'
     # 자막 서식 태그 {\an8} {\i1}
     r'\{\\[^{}\r\n]*\}|'
     r'\{\{[^{}\r\n]+\}\}|\$\{[^{}\r\n]+\}|(?<!\{)\{[\w.:-]+\}(?!\})|'
@@ -889,9 +892,10 @@ def verify_codes(doc: Document, output: str, allow=(), cjk=False):
         before, after = _table_values(doc.source, doc.suffix)[1], _table_values(output, doc.suffix)[1]
     elif doc.suffix in MARKUP:
         # 구간의 공백을 모은 원문(번역에 보낸 글)과 비교한다: 줄바꿈이 한 칸이 되며 생긴 차이는 무시.
-        # 번역문에 새로 쓴 '&'는 저장할 때 '&amp;'가 된다(markup.escape_text): 늘어난 코드로 세지 않는다.
-        before, after = [render(doc, [segment.text for segment in doc.segments]).replace('&amp;', '&')], \
-            [output.replace('&amp;', '&')]
+        # '&amp;'는 글자 '&' 하나일 뿐이고, 번역문에 새로 쓴 '&'도 저장할 때 '&amp;'가 된다(markup.escape_text).
+        # 그래서 세지 않는다('&amp;amp;'처럼 이어진 글이 번역으로 갈라져도 다른 코드가 생기지 않게 지운다).
+        before, after = [render(doc, [segment.text for segment in doc.segments]).replace('&amp;', '')], \
+            [output.replace('&amp;', '')]
     else:
         before, after = [doc.source], [output]
     # 번역 칸 짝: 원문은 그대로 남고 번역 칸의 기존 값이 번역문으로 바뀐다.
