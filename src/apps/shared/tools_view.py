@@ -25,7 +25,7 @@ class Tool:
 
 TOOLS = (
     Tool('translate', '파일 번역',
-         '로컬 모델로 TXT·JSON·Markdown·자막을 구조를 지키며 번역합니다. '
+         '로컬 모델로 TXT·JSON·Markdown·자막·HTML·EPUB을 구조를 지키며 번역합니다. '
          '고정 용어집, 이어하기, 진행률 표시를 지원합니다.',
          translation_view.build, 'translation_opened'),
     Tool('subtitles', '자막 만들기',

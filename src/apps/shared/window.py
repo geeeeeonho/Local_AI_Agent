@@ -50,6 +50,7 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         self.events = queue.Queue(maxsize=2048)
         self._unsubscribe = services.events.subscribe('*', self._enqueue)
         self.closing = False;self.closed = False;self._shutdown_started = False
+        self._deferred_saves = {}      # 이름 → (after id, 저장 함수): 모아서 늦게 저장할 설정
         self._polling = start_polling;self._ticks = 0
         # 타이머 횟수가 아니라 실제 경과 시간으로 예약합니다. 유휴 시 타이머를
         # 느리게 해도 상태 점검 간격이 의도치 않게 늘어나지 않습니다.
@@ -1987,8 +1988,31 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         except Exception as exc:self.log(str(exc),level='error');return
         self.run_task('setup.'+key,lambda:self.services.setup.maintenance(key,p))
 
+    def defer_save(self,name,save,delay=800):
+        """잦은 설정 변경(입력·선택)을 delay ms 동안 모아 한 번 저장한다. 같은 이름의 대기 중 저장은
+        새로 미룬다. 창을 닫을 때 대기 중인 저장은 flush_deferred_saves가 바로 실행한다."""
+        pending=self._deferred_saves.pop(name,None)
+        if pending is not None:
+            self.root.after_cancel(pending[0])
+        def run():
+            self._deferred_saves.pop(name,None)
+            save()
+        self._deferred_saves[name]=(self.root.after(delay,run),save)
+
+    def flush_deferred_saves(self):
+        """대기 중인 설정 저장을 지금 실행한다. 바꾸자마자 창을 닫으면 저장 전에 창이 닫혀
+        다음 실행 때 직전 설정이 사라졌다."""
+        for name,(job,save) in list(self._deferred_saves.items()):
+            self._deferred_saves.pop(name,None)
+            try:self.root.after_cancel(job)
+            except tk.TclError:pass
+            try:save()
+            except Exception as exc:self.log('설정 저장 실패('+name+'): '+str(exc),level='error')
+
     def request_close(self):
         if self.closing:return
+        # 닫기 전에 저장: 저장 작업도 아래 종료 대기(runner.busy)에 포함되어 끝난 뒤 창이 닫힌다.
+        self.flush_deferred_saves()
         self.closing=True
         self._setup_cancel.set()
         self.runner.cancel.set();self._polling=False

@@ -79,12 +79,13 @@ class SettingsStore:
     TRANSLATION_KEYS = {'target': str, 'model': str, 'source': str, 'kind': str, 'style': str,
                         'shared': bool, 'resume': bool, 'keep_failed': bool, 'precise': bool,
                         'stage': bool, 'translate_name': bool, 'advanced': bool, 'last_dir': str,
-                        'glossary': str, 'folded': str, 'translate_dirs': bool, 'auto_term_review': bool}
+                        'glossary': str, 'folded': str, 'translate_dirs': bool, 'auto_term_review': bool,
+                        'remember_terms': bool}
     # 문자열 길이 상한(기본 300자). 폴더 경로와 용어집은 더 길 수 있다.
     TRANSLATION_LIMITS = {'last_dir': 2000, 'glossary': 20000}
 
     # 자막 도구에서 지난번에 고른 값(인식 모델·언어·형식·품질·번역 연결).
-    SUBTITLE_KEYS = {'model': str, 'language': str, 'format': str, 'quality': str, 'vad': bool,
+    SUBTITLE_KEYS = {'model': str, 'language': str, 'format': str, 'quality': str, 'vad': bool, 'remember_terms': bool,
                      'keep_sounds': bool, 'gpu': bool, 'sensitive_vad': bool, 'max_chars': int, 'max_lines': int,
                      'prompt': str, 'translate': bool, 'target': str, 'llm': str, 'style': str, 'main_name': bool,
                      'advanced': bool, 'last_dir': str, 'folded': str, 'translate_name': bool,

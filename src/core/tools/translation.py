@@ -8,11 +8,13 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import bilingual, encodings, xlsx
+from . import bilingual, encodings, markup, xlsx
 
-SUPPORTED = frozenset({'.txt', '.json', '.md', '.markdown', '.srt', '.vtt', '.csv', '.tsv', '.xlsx'})
+SUPPORTED = frozenset({'.txt', '.json', '.md', '.markdown', '.srt', '.vtt', '.csv', '.tsv', '.xlsx'}) | markup.SUFFIXES
 TABLES = frozenset({'.csv', '.tsv', '.xlsx'})
+MARKUP = markup.SUFFIXES   # HTML 계열·전자책: 블록 요소 안의 글을 번역하고 태그는 그대로(core.tools.markup)
 WORKBOOK = 'xlsx'      # read_source가 돌려주는 '인코딩': 본문은 통합 문서의 보기 텍스트(core.tools.xlsx)
+EBOOK = markup.EPUB    # read_source가 돌려주는 '인코딩': 본문은 전자책의 보기 텍스트(core.tools.markup)
 TYPES = frozenset({'auto', 'general', 'novel', 'script', 'subtitle', 'code', 'structured'})
 MAX_SOURCE_BYTES = 32 * 1024 * 1024
 MAX_UNIT_CHARS = 1400
@@ -41,6 +43,8 @@ MARKDOWN_PREFIX = re.compile(r'^\s*(?:>\s*)*(?:#{1,6}\s+|[-*+]\s+(?:\[[ xX]\]\s+
 MARKDOWN_HEADING = re.compile(r'^\s{0,3}#{1,6}\s')
 LIST_ITEM = re.compile(r'^\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+\S')
 STAGE = re.compile(r'^\s*\[([^\]\r\n]+)\]\s*$')
+# 한중일 글자·전각 문장부호(한글 음절, 가나, 한자, 전각 기호)
+_WIDE = '\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff\uff00-\uffef'
 PROTECT = re.compile(
     # 게임·메시지 제어 코드: RPG Maker \N[2] \V[23] \C[4] \I[64] \FS[24] \.  \|  \!  \>  \<  \^  \{  \$ …
     # (문서 설명에 쓰인 '\\N[n]'처럼 역슬래시가 겹친 경우도 통째로)
@@ -67,12 +71,15 @@ PROTECT = re.compile(
     r'(?<![\w:/@.]):[A-Za-z_]\w*(?!:)|</?\d+\s*/?>|'
     # Markdown 링크/이미지 대상: [글자](대상 "제목") 과 참조형 [글자][id]
     r'(?<=\])\((?:[^()\s]|\([^()\s]*\))+(?:\s+"[^"\r\n]*")?\)|(?<=\])\[[^\[\]\r\n]{1,60}\]|'
-    # 끝의 문장부호와 바로 붙은 한글(번역문 조사: '…/help에')은 주소가 아니다.
-    r'https?://[^\s<>\])가-힣]*[^\s<>\]).,;:!?。、，；：！？가-힣]|'
+    # 끝의 문장부호와 바로 붙은 한중일 글자(번역문 조사 '…/help에', 일본어 '…jp）で作られました')는
+    # 주소가 아니다. 주소 속 한중일 글자는 보통 퍼센트 인코딩된다.
+    r'https?://[^\s<>\]）)' + _WIDE + r']*[^\s<>\]).,;:!?' + _WIDE + r']|'
     # 자막 서식 태그 {\an8} {\i1}
     r'\{\\[^{}\r\n]*\}|'
     r'\{\{[^{}\r\n]+\}\}|\$\{[^{}\r\n]+\}|(?<!\{)\{[\w.:-]+\}(?!\})|'
     r'%\([\w.:-]+\)[sdif]|(?<!%)%(?:\d+\$)?[-+ #0]*\d*(?:\.\d+)?[sdifeEgGxXu](?![A-Za-z])|'
+    # 인라인 코드·후리가나 요소는 내용까지 통째로(HTML·Markdown 속 <code>x()</code>, <rt>かんじ</rt>)
+    r'<(?P<raw>(?i:code|kbd|samp|var|rt|rp))\b[^<>\r\n]*>[^<\r\n]*</(?P=raw)>|'
     r'<\/?[A-Za-z][^<>\r\n]*>|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|'
     r'&(?:[A-Za-z][\w]+|#(?:\d+|x[\da-fA-F]+));|'
     r'(?:[A-Za-z]:\\|\.\.?/)(?:(?![가-힣])[\w.\\/\-])*(?:(?![가-힣])[\w\\/\-])|'
@@ -602,6 +609,15 @@ def prepare(source: str, suffix: str, *, kind='auto', stage=False, target: str =
         raise ValueError('Unsupported file extension: ' + suffix)
     if kind not in TYPES:
         raise ValueError('Unsupported content type: ' + kind)
+    if suffix in MARKUP:
+        segments = []
+        for offset, text in _markup_blocks(source, suffix):
+            segments += [Segment(start, end, value) for start, end, value in markup.segments(text, PROTECT, offset)]
+            if len(segments) > MAX_SEGMENTS:
+                raise ValueError('Document contains too many translation segments')
+        # 유형은 태그를 뺀 글로 판단한다(태그 줄이 코드로 보이지 않게).
+        detected = detect('\n'.join(segment.text for segment in segments[:400]), '.txt')
+        return Document(source, suffix, detected, detected if kind == 'auto' else kind, tuple(segments))
     detected = detect(source, suffix)
     selected = detected if kind == 'auto' else kind
     if suffix == '.json':
@@ -626,6 +642,11 @@ def prepare(source: str, suffix: str, *, kind='auto', stage=False, target: str =
         segments = _plain(source, suffix, stage, selected, labels)
         return Document(source, suffix, detected, selected, tuple(segments), tuple(labels))
     return Document(source, suffix, detected, selected, tuple(segments))
+
+
+def _markup_blocks(source: str, suffix: str):
+    """HTML 계열은 문서 하나, 전자책은 본문 파일마다 한 블록: [(시작 위치, 텍스트)]."""
+    return markup.blocks(source) if suffix == markup.EPUB_SUFFIX else [(0, source)]
 
 
 def _tables(source: str, suffix: str):
@@ -753,6 +774,8 @@ def render(doc: Document, outputs: list[str], names: dict | None = None) -> str:
         pieces.append(doc.source[cursor:segment.start])
         if segment.json_string:
             pieces.append(json.dumps(translated, ensure_ascii=False))
+        elif doc.suffix in MARKUP:
+            pieces.append(markup.escape_text(translated))
         elif segment.cell:
             if doc.suffix == '.xlsx':
                 translated = xlsx.XML_ILLEGAL.sub('', translated)    # 셀에 쓸 수 없는 제어 문자
@@ -780,6 +803,11 @@ def render(doc: Document, outputs: list[str], names: dict | None = None) -> str:
     elif doc.suffix in TABLES:
         if _table_values(doc.source, doc.suffix)[0] != _table_values(result, doc.suffix)[0]:
             raise ValueError('Translation modified the table structure')
+    elif doc.suffix in MARKUP:
+        before, after = _markup_blocks(doc.source, doc.suffix), _markup_blocks(result, doc.suffix)
+        if len(before) != len(after) or not all(markup.same_structure(old, new)
+                                                for (_a, old), (_b, new) in zip(before, after)):
+            raise ValueError('Translation modified the HTML/XHTML markup structure')
     return result
 
 
@@ -787,12 +815,19 @@ def read_source(path: Path, limit=MAX_SOURCE_BYTES):
     path = Path(path)
     if path.suffix.lower() not in SUPPORTED:
         raise ValueError('Unsupported file extension')
+    if path.suffix.lower() == markup.EPUB_SUFFIX:
+        limit = max(limit, markup.MAX_BOOK_BYTES)     # 전자책은 그림·글꼴이 대부분: 글 크기는 따로 본다
     with path.open('rb') as input_file:
         raw = input_file.read(limit + 1)
     if len(raw) > limit:
-        raise ValueError('Source file is too large (32 MiB maximum)')
+        raise ValueError('Source file is too large (%d MiB maximum)' % (limit // (1024 * 1024)))
     if path.suffix.lower() == '.xlsx':
         return xlsx.read(raw), WORKBOOK
+    if path.suffix.lower() == markup.EPUB_SUFFIX:
+        view = markup.read_epub(raw)
+        if len(view) > MAX_SOURCE_BYTES:
+            raise ValueError('E-book text is too large (32 MiB maximum)')
+        return view, EBOOK
     # UTF-8/UTF-16(BOM 유무)과 레거시(CP949·Shift-JIS·EUC-JP·GBK·Big5·CP1252)를 내용으로 판별한다.
     return encodings.decode(raw)
 
@@ -802,7 +837,12 @@ def output_bytes(doc: Document, text: str, encoding: str, source_path: Path) -> 
     번역 언어 글자를 담을 수 있게 UTF-8로 쓴다."""
     if encoding == WORKBOOK:
         return xlsx.write(Path(source_path).read_bytes(), doc.source, text)
-    return text.encode(encodings.output_encoding(encoding, doc.suffix))
+    if encoding == EBOOK:
+        return markup.write_epub(Path(source_path).read_bytes(), doc.source, text)
+    codec = encodings.output_encoding(encoding, doc.suffix)
+    if doc.suffix in MARKUP and codec != encoding:
+        text = markup.declare_encoding(text, codec)     # <meta charset="euc-kr"> → UTF-8
+    return text.encode(codec)
 
 
 def _strings(value):
@@ -850,6 +890,12 @@ def verify_codes(doc: Document, output: str, allow=(), cjk=False):
         before, after = list(_strings(json.loads(doc.source))), list(_strings(json.loads(output)))
     elif doc.suffix in TABLES:
         before, after = _table_values(doc.source, doc.suffix)[1], _table_values(output, doc.suffix)[1]
+    elif doc.suffix in MARKUP:
+        # 구간의 공백을 모은 원문(번역에 보낸 글)과 비교한다: 줄바꿈이 한 칸이 되며 생긴 차이는 무시.
+        # '&amp;'는 글자 '&' 하나일 뿐이고, 번역문에 새로 쓴 '&'도 저장할 때 '&amp;'가 된다(markup.escape_text).
+        # 그래서 세지 않는다('&amp;amp;'처럼 이어진 글이 번역으로 갈라져도 다른 코드가 생기지 않게 지운다).
+        before, after = [render(doc, [segment.text for segment in doc.segments]).replace('&amp;', '')], \
+            [output.replace('&amp;', '')]
     else:
         before, after = [doc.source], [output]
     # 번역 칸 짝: 원문은 그대로 남고 번역 칸의 기존 값이 번역문으로 바뀐다.
