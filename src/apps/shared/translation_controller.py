@@ -27,7 +27,13 @@ def translation_results(kind,result):
         return [result]
     if kind=='media':
         return [result.translated] if result.translated is not None else []
-    return [item for _rel,item in result.translated]
+    return [item for _rel,item in folder_items(result)]
+
+
+def folder_items(result):
+    """폴더 결과에서 용어 검토·수정 대상 ((상대 경로, Result), ...): 이번에 번역한 파일과, 이어하기로
+    건너뛰었지만 지난 실행에서 끝낸 파일(earlier). 중단 전에 번역한 파일도 용어 교정에서 빠지지 않는다."""
+    return tuple(result.translated)+tuple(getattr(result,'earlier',()) or ())
 
 
 class TranslationController:
@@ -418,7 +424,7 @@ class TranslationController:
             self.translation_open_button.configure(state='normal')
             self._translation_revisable=('folder',result)
             terms={}
-            for _rel,item in result.translated:
+            for _rel,item in folder_items(result):
                 terms.update(item.glossary)
             if result.memory is not None:
                 terms.update(result.memory.terms)
@@ -611,8 +617,8 @@ class TranslationController:
             elif kind=='media':
                 count,terms,text=new.translated.revised,new.translated.glossary,new.translated_text
             else:
-                count=sum(item.revised for _rel,item in new.translated)
-                terms={key:value for _rel,item in new.translated for key,value in item.glossary.items()}
+                count=sum(item.revised for _rel,item in folder_items(new))
+                terms={key:value for _rel,item in folder_items(new) for key,value in item.glossary.items()}
                 terms.update(changes)
                 text=new.translated[0][1].text if new.translated else ''
             set_text(self.translation_result_text,text[:12000])
@@ -641,12 +647,15 @@ class TranslationController:
             return translator.revise_terms(result,changes,cancelled=stop)
         if kind=='media':
             return self.services.subtitles.revise_terms(result,changes,cancelled=stop)
-        items=[]
-        for rel,item in result.translated:
-            if item.revision is not None and translator.affected_by(item,changes):
-                item=translator.revise_terms(item,changes,cancelled=stop)
-            items.append((rel,item))
-        return replace(result,translated=tuple(items))
+        def revised(pairs):
+            items=[]
+            for rel,item in pairs:
+                if item.revision is not None and translator.affected_by(item,changes):
+                    item=translator.revise_terms(item,changes,cancelled=stop)
+                items.append((rel,item))
+            return tuple(items)
+        return replace(result,translated=revised(result.translated),
+                       earlier=revised(getattr(result,'earlier',()) or ()))
 
     def _auto_review_translation(self,kind,result,model,stop):
         """(작업 스레드) 번역 도구: 번역 결과에 이어 AI 용어 검토·적용. 고쳐 쓴 결과(없으면 원래 결과)."""
