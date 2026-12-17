@@ -24,6 +24,7 @@ KEPT_VALUE = [
     ('Korean', 'English', '3억 5천만 원', '350 million won'),
     ('Korean', 'English', '30만 명이 왔다.', '300,000 people came.'),
     ('Japanese', 'Korean', '身長は170センチです。', '키는 170센티입니다.'),
+    ('Japanese', 'Korean', '今夜の夕飯は、2日目カレー。', '오늘 저녁은 이틀째 카레예요.'),
     ('English', 'Korean', 'Call me at 10:30.', '10시 30분에 전화해.'),
     ('English', 'German', 'It costs 1,500.50 euros.', 'Es kostet 1.500,50 Euro.'),
 ]
