@@ -775,7 +775,10 @@ def _plain_links(doc: Document) -> dict[int, tuple[int, bool, bool]]:
         lines = _LINE_BREAK.split(source[current.end:following.start])
         if len(lines) < 2 or lines[0].strip():
             continue                  # 같은 줄의 다음 칸(표) 또는 지문 괄호 ']' 같은 뒷부분이 있다
-        line_start = max(source.rfind('\n', 0, current.start), source.rfind('\r', 0, current.start)) + 1
+        # '\r'은 '\n' 뒤에서만 찾는다: CR이 없는 파일에서 처음까지 거슬러 훑으면 줄 수의 제곱으로 느려진다
+        # (8만 줄에서 구간 나누기만 1분).
+        newline = source.rfind('\n', 0, current.start)
+        line_start = max(newline, source.rfind('\r', newline + 1, current.start)) + 1
         if MARKDOWN_HEADING.match(source[line_start:current.start]):
             continue
         lead, cue = lines[-1], False

@@ -650,7 +650,9 @@ def _audit(units,complete,memory,failures,skip=(),only=None,median=None):
             continue
         answer=complete[index]
         source_core,answer_core=_core(unit.text),_core(answer)
-        if len(source_core)>=4 and source_core==answer_core and target and source_language!=target:
+        # 글자 없는 내용(숫자·코드만 남은 줄)은 원문과 같아도 정상이다: 다시 번역시켜도 바뀔 것이 없다.
+        if len(source_core)>=4 and source_core==answer_core and target and source_language!=target \
+                and any(char.isalpha() for char in source_core):
             issues[index]='untranslated: the translation is identical to the source'
             continue
         if target:
@@ -911,11 +913,16 @@ def _translate_batch(client,model,items,memory,target,style,kind,recent,tokens_f
     structural = False
     thinking = getattr(memory,'think',False) if think is None else think
     runaway = False
+    solo = set()                  # 배치 형식(문맥·사유 포함)으로 혼자 물어 답을 받은 (줄, 추론 여부)
     while retry < 2 and pending:
         stop_if_cancelled()
+        if len(pending)==1 and (pending[0][0],thinking) in solo and not structural:
+            break                 # 같은 줄을 같은 요청으로 또 묻지 않는다(검증 실패는 낮은 temperature에서 되풀이된다)
         try:
             values,learned=_ask(client,model,pending,memory,target,style,kind,recent,doc,strict=structural,
                                 notes=problems,think=thinking)
+            if len(pending)==1:
+                solo.add((pending[0][0],thinking))
             values=[_strip_added_label(unit.text,_speaker(doc,unit),_clean_answer(unit.text,value))
                     for (idx,unit),value in zip(pending,values)]
             good,bad=[],[]
@@ -972,8 +979,10 @@ def _translate_batch(client,model,items,memory,target,style,kind,recent,tokens_f
         if len(pending)>1:
             middle=len(pending)//2
             rest=again(pending[:middle])+again(pending[middle:])
-        elif len(items)>1 and not runaway:
-            rest=again(pending)   # 남은 한 줄도 먼저 배치 형식(문맥·사유 포함)으로 다시 묻는다
+        elif len(items)>1 and not runaway and (pending[0][0],thinking) not in solo:
+            # 남은 한 줄도 먼저 배치 형식(문맥·사유 포함)으로 다시 묻는다. 이미 그렇게 혼자 물었던 줄은
+            # 같은 요청을 되풀이하지 않고 단일 요청으로 넘어간다(낮은 temperature에서는 답도 거의 같다).
+            rest=again(pending)
         else:
             rest=_translate_single(client,model,pending[0],memory,target,doc,tokens_for_segment,last,
                                    stop_if_cancelled,failures,review,think=thinking)
