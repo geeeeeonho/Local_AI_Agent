@@ -432,6 +432,55 @@ def _speaker(doc, unit):
 # 명령이라 절 제목이 아니다(예전에는 대사마다 바로 앞 명령 줄이 절 이름으로 들어갔다).
 _HEADING=re.compile(r'^\s*(?:#{1,6}\s+|={3,}|-{3,}\s*\S|◆(?![^\r\n:：]{1,24}[:：])|Chapter\s+\d+|Scene\s+\d+'
                     r'|\[Scene\s+\d+\])',re.I)
+# 이벤트 명령 줄: '◆명령 이름：내용'(RPG Maker 이벤트 내보내기의 표기). 명령 이름으로 같은 종류인지 가린다.
+_COMMAND=re.compile(r'^\s*◆([^\r\n:：]{1,24})[:：]')
+SETUP_LINES = 2           # 대사 앞 설정 명령을 몇 줄까지 문맥으로 보낼지
+SETUP_CHARS = 160
+
+
+_TEXT_COMMANDS={}
+
+
+def _text_command(doc):
+    """문서에서 가장 많이 쓰인 이벤트 명령 이름(대사를 담는 명령, 예: 文章·Text). 설정 명령(얼굴 그림·주석)은
+    메시지마다 한두 번이라 대사 명령보다 적다. 문서마다 한 번만 센다."""
+    key=id(doc.source)
+    if key not in _TEXT_COMMANDS:
+        if len(_TEXT_COMMANDS)>64:
+            _TEXT_COMMANDS.clear()
+        counts=Counter(match.group(1) for match in re.finditer(r'(?m)^[ \t]*◆([^\r\n:：]{1,24})[:：]',doc.source))
+        _TEXT_COMMANDS[key]=(doc.source,counts.most_common(1)[0][0] if counts else None)
+    return _TEXT_COMMANDS[key][1]
+
+
+def _setup(doc, unit):
+    """이벤트 명령 줄(◆文章：…)의 바로 앞 설정 명령(얼굴 그림·주석 등 종류가 다른 명령) 몇 줄.
+
+    대사 줄에 화자 이름이 없는 추출 텍스트에서 누가 말하는지는 대개 그 앞의 설정 명령에 있다
+    ('◆顔グラフィック：駅員フミカ（0）'). 명령 이름 목록을 두지 않고 구조로만 찾는다: 빈 줄·제목·명령이
+    아닌 줄을 만나기 전까지 이어진 명령 줄을 거슬러 올라가며, 바로 앞의 같은 명령(같은 메시지의 앞 줄)은
+    건너뛰고, 설정을 찾은 뒤 다시 같은 명령이 나오면(앞 메시지) 멈춘다."""
+    segment=doc.segments[unit.segment_index]
+    source=doc.source
+    start=source.rfind('\n',0,segment.start)+1
+    line_end=source.find('\n',start)
+    current=_COMMAND.match(source[start:line_end if line_end>=0 else len(source)])
+    if not current or current.group(1)!=_text_command(doc):
+        return ''
+    found=[]
+    end=start-1
+    while end>0 and len(found)<SETUP_LINES and start-end<4000:
+        begin=source.rfind('\n',0,end)+1
+        line=source[begin:end].strip()
+        command=_COMMAND.match(line)
+        if not command:
+            break                 # 빈 줄·제목·일반 줄: 이 메시지 묶음의 시작
+        if command.group(1)!=current.group(1):
+            found.append(line)
+        elif found:
+            break                 # 설정 앞의 같은 명령: 앞 메시지(다른 화자)의 대사다
+        end=begin-1
+    return ' / '.join(reversed(found))[:SETUP_CHARS]
 
 
 def _section(doc, unit):
@@ -497,7 +546,9 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
               'Put only the translated sentence in "text": never copy ids, field names, speakers or sections into it. '
               'Copy every __LOCALAI_KEEP_…__ placeholder exactly once and never create new ones. '
               'Do not add explanations, markdown fences, or new lines. '
-              'Use each item speaker/section only as context; do not add a speaker name before the line. '
+              'Use each item speaker/section/setup only as context; do not add a speaker name before the line. '
+              '"setup" lists the commands before a line (face image, notes) and holds for the following items '
+              'until another setup appears. '
               'An item with "continues_in": <id> breaks off mid-sentence and the sentence goes on in the item with '
               'that id ("next_text" shows that line when it is not in this request, as context only); '
               '"continues_from": <id> marks a line that finishes a sentence begun in that item. Translate '
@@ -513,6 +564,12 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
     unit_details=[{'id':i,'text':unit.text, 'speaker':_speaker(doc,unit),
                    'section':_section(doc,unit)} for i,unit in items]
     asked={i for i,_unit in items}
+    last_setup=''
+    for detail,(i,unit) in zip(unit_details,items):   # 이벤트 명령 앞 설정(화자 얼굴 등): 바뀔 때만 보낸다
+        setup=_setup(doc,unit)
+        if setup and setup!=last_setup:
+            detail['setup']=setup
+        last_setup=setup or last_setup
     for detail,(i,unit) in zip(unit_details,items):   # 여러 줄에 걸친 문장(_units·continuations)
         if unit.joins:
             detail['continues_in']=i+unit.joins

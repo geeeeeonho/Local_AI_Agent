@@ -174,3 +174,32 @@ def test_the_parallel_probe_compares_sequential_and_concurrent_speed():
     lines = []
     result = parallel_probe(Client(), 'm', 3, 'text', echo=lines.append)
     assert result['speedup'] > 1.5 and lines                   # 가짜 서버는 동시에 답하므로 빨라진다
+
+
+def test_the_speaker_setup_before_event_text_reaches_the_prompt():
+    source = ('===== Event 001 / 駅前広場 =====\n◆注釈：話者=駅員フミカ\n◆顔グラフィック：駅員フミカ（0）\n'
+              '◆文章：本日の運行は終了しました。\n◆文章：切符をお持ちですか。\n'
+              '◆顔グラフィック：老婦人サヨ（0）\n◆文章：ええ、持っていますよ。\n\n普通の文です。\n')
+    doc = prepare(source, '.txt')
+    units = {unit.text: unit for unit in translation._units(doc)[0]}
+    def setup(word):
+        return translation._setup(doc, next(unit for text, unit in units.items() if word in text))
+    assert setup('運行') == '◆注釈：話者=駅員フミカ / ◆顔グラフィック：駅員フミカ（0）'
+    assert setup('切符') == setup('運行')                       # 같은 메시지의 다음 줄
+    assert setup('持っています') == '◆顔グラフィック：老婦人サヨ（0）'   # 화자가 바뀌면 그 설정만
+    assert setup('普通') == ''                                  # 명령 줄이 아니면 없음
+    assert setup('老婦人') == ''                                # 설정 명령 줄 자체에는 붙이지 않는다
+
+    class Capture:
+        def chat(self, model, messages, **kwargs):
+            self.items = json.loads(messages[-1]['content'])['items']
+            return json.dumps({'translations': [{'id': row['id'], 'text': '번역'} for row in self.items],
+                               'new_terms': {}})
+
+    client = Capture()
+    items = [(i, unit) for i, unit in enumerate(translation._units(doc)[0])]
+    translation._ask(client, 'm', items, _memory(), '한국어', 'natural', 'general', [], doc)
+    setups = [row.get('setup') for row in client.items if '文章' in row['text'] or 'KEEP' in row['text']]
+    sent = [row['setup'] for row in client.items if 'setup' in row]
+    assert sent.count('◆注釈：話者=駅員フミカ / ◆顔グラフィック：駅員フミカ（0）') == 1   # 바뀔 때만 보낸다
+    assert '◆顔グラフィック：老婦人サヨ（0）' in sent and setups
