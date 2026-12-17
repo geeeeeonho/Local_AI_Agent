@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Callable
 
 from core.tools.translation import (verify_codes, code_changes, LATIN_TARGET, keeps_clock_times, IDENTIFIER, system_context, SUPPORTED, Document, Piece, PROTECTED_TOKEN as _TOKEN, STRUCTURE_MARKS, prepare, protect, read_source, output_bytes,
-                                    render, restore, speaker_prefix, split_masked)
+                                    render, restore, speaker_prefix, split_masked,
+                                    continuations)
 from integrations.ollama.client import ModelServerError, OllamaClient, OutputLimitError, local_model_name
 from collections import Counter
 from .translation_memory import (Checkpoint, TranslationMemory, default_protector, initial_memory, name_counts,
@@ -252,7 +253,41 @@ def _units(document: Document, allow=(), cjk=False):
         units.extend(Piece(index, body, separator) for body,separator in parts)
         if len(units) > MAX_TOTAL_UNITS:
             raise ValueError('Document contains too many translation units for a single job')
+    # 여러 줄(자막 큐·대본 줄·메시지 창 줄·표의 대사 행)에 걸친 문장: 줄 구조는 그대로 두고 이어짐만 표시한다.
+    joins = continuations(document, units)
+    if joins:
+        back = {later: number for number, later in joins.items()}
+        units = [replace(unit, joins=joins[number] - number if number in joins else 0,
+                         joined=number - back[number] if number in back else 0,
+                         following=_context_text(units[joins[number]].text) if number in joins else '')
+                 for number, unit in enumerate(units)]
     return units, prefixes, maps
+
+
+def _context_text(text, limit=200):
+    """다음 줄을 문맥으로 보여 줄 때의 글: 보호 토큰은 빼서 모델이 이 줄에 옮겨 적지 않게 한다."""
+    return re.sub(r'\s+', ' ', _TOKEN.sub(' ', text)).strip()[:limit]
+
+
+def _chain(units, index):
+    """index가 든 이어지는 문장의 단위 번호들(차례대로). 이어지지 않는 단위는 자기 하나."""
+    start = index
+    while units[start].joined:
+        start -= units[start].joined
+    chain = [start]
+    while units[chain[-1]].joins:
+        chain.append(chain[-1] + units[chain[-1]].joins)
+    return chain
+
+
+def _dedupe_key(units, index):
+    """같은 문장을 한 번만 번역할 때의 열쇠. 이어지는 문장의 조각('and then')은 앞뒤 줄에 따라 번역이
+    달라지므로 문장 전체를 열쇠에 넣는다."""
+    unit = units[index]
+    if not (unit.joins or unit.joined):
+        return unit.text
+    chain = _chain(units, index)
+    return (chain.index(index), tuple(units[i].text for i in chain))
 
 
 def _batch_ranges(units, max_items=MAX_BATCH_ITEMS, max_chars=MAX_BATCH_CHARS):
@@ -261,8 +296,18 @@ def _batch_ranges(units, max_items=MAX_BATCH_ITEMS, max_chars=MAX_BATCH_CHARS):
     size = 0
     for index, unit in enumerate(units):
         if indices and (len(indices) >= max_items or size + len(unit.text) > max_chars):
-            batches.append(indices)
-            indices, size = [], 0
+            # 이어지는 문장을 두 배치로 가르지 않는다: 문장 첫 줄부터 다음 배치로 넘긴다
+            # (배치 전체가 한 문장이면 어쩔 수 없이 자르고, 다음 배치는 직전 번역을 문맥으로 받는다).
+            cut = len(indices)
+            if unit.joined:
+                cut -= 1
+                while cut >= 0 and not (units[indices[cut]].joins and not units[indices[cut]].joined):
+                    cut -= 1         # 문장 첫 줄(이어 주기만 하는 줄)을 찾는다
+            if cut <= 0:
+                cut = len(indices)
+            batches.append(indices[:cut])
+            indices = indices[cut:]
+            size = sum(len(units[i].text) for i in indices)
         indices.append(index)
         size += len(unit.text)
     if indices:
@@ -425,6 +470,13 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
               'Copy every __LOCALAI_KEEP_…__ placeholder exactly once and never create new ones. '
               'Do not add explanations, markdown fences, or new lines. '
               'Use each item speaker/section only as context; do not add a speaker name before the line. '
+              'An item with "continues_in": <id> breaks off mid-sentence and the sentence goes on in the item with '
+              'that id ("next_text" shows that line when it is not in this request, as context only); '
+              '"continues_from": <id> marks a line that finishes a sentence begun in that item. Translate '
+              'such lines as one natural sentence, then divide the translation over the same items in order '
+              'where it reads naturally in the target language (an item need not match its source line word '
+              'for word). Every item gets a part and keeps its own placeholders: never leave one empty, never '
+              'put the whole sentence in one item, never repeat a part. '
               'Use the given terminology consistently; list in new_terms only proper nouns or key terms you '
               'translated for the first time. '
               + STYLES[style] + '. Content type: ' + CONTEXT[kind] + '. '
@@ -432,6 +484,14 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
               + ('Glossary terms are mandatory. ' if memory.enforced else ''))
     unit_details=[{'id':i,'text':unit.text, 'speaker':_speaker(doc,unit),
                    'section':_section(doc,unit)} for i,unit in items]
+    asked={i for i,_unit in items}
+    for detail,(i,unit) in zip(unit_details,items):   # 여러 줄에 걸친 문장(_units·continuations)
+        if unit.joins:
+            detail['continues_in']=i+unit.joins
+            if i+unit.joins not in asked and unit.following:
+                detail['next_text']=unit.following
+        if unit.joined:
+            detail['continues_from']=i-unit.joined
     for detail in unit_details:       # 최종 검수에서 반려된 줄: 이전 번역의 문제를 알려 주고 다시 번역시킨다
         if notes and notes.get(detail['id']):
             detail['previous_problem']=notes[detail['id']]
@@ -599,6 +659,11 @@ def _audit(units,complete,memory,failures,skip=(),only=None,median=None):
             except ReviewError as exc:
                 issues[index]=str(exc)
                 continue
+        if unit.joins or unit.joined:
+            # 여러 줄에 걸친 문장은 어순에 따라 내용이 줄 사이를 옮겨 가므로 문장 전체로 길이를 잰다.
+            chain=[i for i in _chain(units,index) if i in complete]
+            source_core=''.join(_core(units[i].text) for i in chain)
+            answer_core=''.join(_core(complete[i]) for i in chain)
         if median and len(source_core)>=20:
             ratio=len(answer_core)/len(source_core)
             if ratio<median*0.3:
@@ -1719,7 +1784,7 @@ class TranslationService:
             # 요청 수가 줄고, 반복되는 대사·메시지의 표기가 자동으로 통일된다.
             first_seen,alias={},{}
             for index,unit in enumerate(units):
-                origin=first_seen.setdefault(unit.text,index)
+                origin=first_seen.setdefault(_dedupe_key(units,index),index)
                 if origin!=index:
                     alias[index]=origin
             unique=[index for index in range(len(units)) if index not in alias]
