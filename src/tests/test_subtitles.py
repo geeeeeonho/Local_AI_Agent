@@ -1272,3 +1272,46 @@ def test_a_translated_document_can_take_the_original_name(tmp_path):
 def replace_revision(result):
     from dataclasses import replace
     return replace(result, revision=None)
+
+
+def test_a_stopped_file_leaves_a_partial_result_and_resuming_finishes_it_with_the_term_review(ui, tmp_path):
+    """한 파일 번역을 중간에 [중지]하면 그때까지만 '(부분 번역)' 파일로 남고, 다시 시작하면 남은 줄만 번역해
+    완성본을 만든 뒤 자동 용어 검토가 중지 전에 번역한 줄까지 고친다."""
+    from test_desktop_ui import pump
+    w, svc, _ = ui
+    model = ReviewModel()
+    batches = {'n': 0, 'stop': True}
+    translate = model.chat
+
+    def chat(name, messages, **kwargs):
+        answer = translate(name, messages, **kwargs)
+        if 'items' in json.loads(messages[-1]['content']):
+            batches['n'] += 1
+            if batches['stop']:
+                w._translation_cancel.set()          # 첫 배치(20줄)를 마친 뒤 [중지]
+        return answer
+    model.chat = chat
+    svc.translator = _translator(tmp_path, model)
+    svc.translator.local_models = lambda: ['m:1']
+    w.navigate('tools'); w.open_tool('translate')
+    pump(w, lambda: w.translation_model.get() == 'm:1', timeout=5)
+    w.translation_auto_term_review.set(True)
+    source = tmp_path / 'story.txt'
+    source.write_text(''.join('Sato %d smiled.\n' % i for i in range(50)), encoding='utf-8')
+    w.translation_path.set(str(source)); w.analyze_translation_file()
+    pump(w, lambda: '준비됨' in w.translation_status.get(), timeout=5)
+    w.start_translation()
+    pump(w, lambda: '번역 중단됨' in w.translation_status.get(), timeout=10)
+    part = tmp_path / 'story.ko (부분 번역).txt'
+    assert str(part) in w.translation_status.get() and not model.reviews
+    lines = part.read_text(encoding='utf-8').splitlines()
+    assert lines[:20] == ['사토 %d 웃었다.' % i for i in range(20)] and lines[20:] == ['Sato %d smiled.' % i
+                                                                                    for i in range(20, 50)]
+    batches['stop'] = False
+    w.start_translation()
+    pump(w, lambda: '번역 완료' in w.translation_status.get(), timeout=10)
+    status = w.translation_status.get()
+    assert '재개 20구간' in status and 'AI 용어 검토로 1개 고침' in status
+    assert source.with_name('story.ko.txt').read_text(encoding='utf-8').splitlines() == \
+        ['사이토 %d 웃었다.' % i for i in range(50)]
+    assert not part.exists()
