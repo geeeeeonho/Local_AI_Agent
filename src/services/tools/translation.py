@@ -1204,6 +1204,80 @@ def _save_partial(output,doc,state,encoding,source_path):
         return None
 
 
+# 폴더 번역을 이어 할 때 지난 실행에서 끝낸 파일도 용어 검토·수정(revise_terms) 대상이 되게 하는 기록.
+# 폴더 작업 기록(암호화)에만 두고, 폴더 작업이 끝나면 기록과 함께 지워진다. 문서 구조(구간·보호 토큰)는
+# 원문에서 다시 만들 수 있으므로 번역문과 그 구조를 다시 만드는 데 필요한 설정만 남긴다.
+REVISION_RECORD = 1
+
+
+def _folder_key(folder,output,plan,options,labels=None,*,shared=True):
+    """폴더 작업 기록 이름. 같은 폴더·결과 폴더·모델·언어·문체·파일 목록이면 다시 실행해도 같다.
+    shared=False(폴더 맥락 공유 끔)는 이어하기용 파일 기록만 담으므로 공유 메모리 기록과 이름을 나눈다."""
+    labels=labels or {}
+    listing=[(str(labels.get(path) or path.relative_to(folder)),path.stat().st_size,path.stat().st_mtime_ns)
+             for path,_size,error in plan if not error]
+    fields={'folder':str(folder),'output':str(output),'model':local_model_name(options['model']),
+            'target':options.get('target','한국어'),'style':options.get('style','natural'),'files':listing}
+    if not shared:
+        fields['shared']=False
+    material=json.dumps(fields,ensure_ascii=False,sort_keys=True)
+    return 'folder-'+hashlib.sha256(material.encode('utf-8')).hexdigest()
+
+
+def _digest(data):
+    return hashlib.sha256(data.encode('utf-8') if isinstance(data,str) else data).hexdigest()
+
+
+def revision_record(result):
+    """끝낸 번역 Result → 폴더 작업 기록에 남길 문자열. 남길 수 없으면 None(이어하기 때 검토에서만 빠진다)."""
+    state=getattr(result,'revision',None)
+    if state is None:
+        return None
+    try:
+        return json.dumps({'version':REVISION_RECORD,'kind':state['kind'],'stage':state['stage'],
+                           'source':_digest(state['doc'].source),'output':_digest(Path(result.output).read_bytes()),
+                           'count':len(state['units']),'complete':state['complete'],'names':state['names'],
+                           'allow':sorted(state['allow']),'cjk':state['cjk'],'model':state['model'],
+                           'target':state['target'],'style':state['style'],'user_terms':state['user_terms'],
+                           'alias':state['alias'],'reviewed':sorted(state['reviewed']),
+                           'memory':vars(state['memory'])},ensure_ascii=False)
+    except (OSError,KeyError,TypeError,ValueError):
+        return None
+
+
+def restore_revision(path,output,record):
+    """revision_record로 남긴 기록에서 용어 검토·수정용 Result를 다시 만든다(모델에 묻지 않는다).
+    원본이나 결과 파일이 그 뒤에 바뀌었거나(사용자가 고친 결과를 덮어쓰지 않게) 기록이 맞지 않으면 None."""
+    try:
+        data=json.loads(record)
+        if not isinstance(data,dict) or data.get('version')!=REVISION_RECORD:
+            return None
+        path,output=Path(path),Path(output)
+        source,encoding=read_source(path)
+        if _digest(source)!=data['source'] or _digest(output.read_bytes())!=data['output']:
+            return None
+        doc=prepare(source,path.suffix,kind=data['kind'],stage=data['stage'],target=CODES[data['target']])
+        allow=frozenset(data['allow'])
+        units,prefixes,maps=_units(doc,allow,data['cjk'])
+        complete={int(index):text for index,text in data['complete'].items()}
+        if len(units)!=data['count'] or set(complete)!=set(range(len(units))):
+            return None
+        memory=TranslationMemory()
+        vars(memory).update(data['memory'])
+        names=dict(data['names'])
+        text=_assemble(doc,units,prefixes,maps,complete,names)
+    except (OSError,KeyError,TypeError,ValueError,AttributeError):
+        return None
+    revision={'doc':doc,'units':units,'prefixes':prefixes,'maps':maps,'complete':complete,'memory':memory,
+              'names':names,'allow':allow,'cjk':data['cjk'],'model':data['model'],'target':data['target'],
+              'style':data['style'],'encoding':encoding,'source_path':path,'kind':data['kind'],
+              'stage':data['stage'],'user_terms':dict(data['user_terms']),
+              'alias':{int(copy):int(origin) for copy,origin in data['alias'].items()},
+              'reviewed':frozenset(data['reviewed'])}
+    return Result(output,text,doc.detected,doc.selected,len(units),memory.summary,memory.style,
+                  dict(memory.terms),revision=revision)
+
+
 def _save_new(path,data:bytes):
     # 임시 파일에 쓰고 동기화한 다음 새 파일명으로 게시해 덮어쓰기 경쟁을 방지한다.
     fd,temp = tempfile.mkstemp(prefix='.localai-translation-',suffix='.tmp',dir=path.parent)
@@ -1298,6 +1372,9 @@ class FolderResult:
     count: int = 0              # 번역한 구간 수 합계
     memory: object = None       # 폴더 맥락 공유 시 모든 파일이 함께 쓴 폴더 메모리
     pre_review: tuple = ()      # 번역 전에 폴더 메모리 용어를 검토해 고친 것(TermAdvice)
+    # ((상대 경로, Result), ...): 중단 전 실행에서 끝내 이번에 건너뛴 파일(skipped에도 있다). 이어서 끝낸
+    # 폴더도 용어 검토·수정이 폴더 전체에 미치게 한다. 결과 파일이 그 뒤에 바뀐 파일은 넣지 않는다.
+    earlier: tuple = ()
 
 
 def language_suffix(name):
@@ -2092,7 +2169,7 @@ class TranslationService:
                                 for i,reason in remaining.items()}))
             revision={'doc':doc,'units':units,'prefixes':prefixes,'maps':maps,'complete':dict(complete),
                       'memory':memory,'names':names,'allow':allow,'cjk':cjk,'model':model,'target':target,
-                      'style':style,'encoding':encoding,'source_path':path,
+                      'style':style,'encoding':encoding,'source_path':path,'kind':kind,'stage':stage,
                       'user_terms':dict(user_terms),'alias':dict(alias),'reviewed':reviewed}
             return Result(output,output_text,doc.detected,doc.selected,len(units),
                           memory.summary,memory.style,dict(memory.terms),resumed,client.calls,kept,
@@ -2326,15 +2403,8 @@ class TranslationService:
     def _folder_memory(self,folder,output,plan,options,cancelled,labels=None):
         """폴더 전체 표본·반복 고유명사로 공유 메모리를 한 번 만든다(중단 후 재실행 시 재사용).
         labels: 원본 폴더 밖에 있는 파일(영상·음성에서 만든 자막)의 폴더 기준 이름."""
-        import hashlib
-        labels=labels or {}
         model=local_model_name(options['model'])
-        listing=[(str(labels.get(path) or path.relative_to(folder)),path.stat().st_size,path.stat().st_mtime_ns)
-                 for path,_size,error in plan if not error]
-        material=json.dumps({'folder':str(folder),'output':str(output),'model':model,
-                             'target':options.get('target','한국어'),'style':options.get('style','natural'),
-                             'files':listing},ensure_ascii=False,sort_keys=True)
-        key='folder-'+hashlib.sha256(material.encode('utf-8')).hexdigest()
+        key=_folder_key(folder,output,plan,options,labels)
         point=Checkpoint(self.checkpoint_dir,key,protector=self.protector)
         try:
             memory=point.memory()
@@ -2482,7 +2552,11 @@ class TranslationService:
                 carry['pre'],carry['reviewed']=self._folder_pre_review(point,folder_memory,plan,options,cancelled,
                                                                        fresh=point.get('started') is None)
             point.set('started','1')
-        def remember(rel,result):
+        elif any(not error for _path,_size,error in plan):
+            # 맥락 공유를 꺼도 이어하기 때 지난 실행의 파일을 용어 검토에 넣을 수 있게 파일 기록만 남긴다.
+            point=Checkpoint(self.checkpoint_dir,_folder_key(folder,output,plan,options,labels,shared=False),
+                             protector=self.protector)
+        def remember(rel,result,keep=True):
             carry['rolling'],carry['tail']=result.rolling,tuple(result.tail)
             if folder_memory is not None:
                 # 이 파일에서 새로 정해진 고유명사 번역을 다음 파일들도 그대로 쓰게 한다.
@@ -2493,11 +2567,22 @@ class TranslationService:
             if point is not None:
                 point.set('after:'+rel,json.dumps({'rolling':result.rolling,'tail':list(result.tail)},
                                                   ensure_ascii=False))
-        def recall(rel):
+                record=revision_record(result) if keep else None
+                if record is not None:
+                    point.set_secret('revision:'+rel,record)
+        def recall(rel,path=None,dest=None):
+            """지난 실행에서 끝낸 파일: 줄거리를 이어받고, 기록이 있으면 용어 검토·수정용 Result를 돌려준다."""
             value=point.get('after:'+rel) if point is not None else None
             if value:
                 data=json.loads(value)
                 carry['rolling'],carry['tail']=data.get('rolling',''),tuple(data.get('tail',()))
+            if point is None or path is None:
+                return None
+            try:
+                record=point.get_secret('revision:'+rel)
+            except Exception:           # 다른 계정이 암호화한 기록
+                return None
+            return restore_revision(path,dest,record) if record else None
         try:
             names={}
             if options.get('translate_name'):
@@ -2518,6 +2603,7 @@ class TranslationService:
                         translated,skipped,failed,others,point,folder_memory,carry,remember,recall,
                         jobs=None,media=None,names=None,dir_names=None):
         jobs=jobs or {}
+        earlier=[]
         # 결과 폴더 안의 자리: 하위 폴더 이름을 번역했으면 그 이름으로
         where=lambda path:output/mapped_dir(path.relative_to(folder).parent,dir_names or {})
         done=0
@@ -2552,7 +2638,11 @@ class TranslationService:
             if error:
                 failed.append((str(rel),error));continue
             if dest.exists():
-                recall(str(rel))
+                # 용어 수정용 상태는 이번 번역 파일과 합쳐 앞쪽 100개까지만 들고 있는다(아래와 같은 제한).
+                found=recall(str(rel),path,dest) if len(translated)+len(earlier)<100 and not job else \
+                    recall(str(rel))
+                if found is not None:
+                    earlier.append((str(rel),found))
                 skipped.append((str(rel),'already translated'));done+=size;report(done);continue
             if size==0:
                 skipped.append((str(rel),'no translatable text'))
@@ -2580,11 +2670,12 @@ class TranslationService:
                     outputs=media.finish(job[1],dest)
                     dest.unlink(missing_ok=True)
                     result=replace(result,output=outputs[0])
-                remember(str(rel),result)
+                remember(str(rel),result,keep=not job)     # 영상·음성 자막은 매번 새로 만든다
                 # 결과 파일은 이미 저장됐다. 수천 개 파일의 전문을 메모리에 들고 있지 않도록 미리보기만 남긴다.
                 # 용어 수정용 상태는 앞쪽 100개 파일까지만 들고 있는다(아주 큰 폴더의 메모리 사용 제한).
                 translated.append((str(rel),replace(result,text=result.text[:12000],
-                                                    revision=result.revision if len(translated)<100 else None)))
+                                                    revision=result.revision if len(translated)+len(earlier)<100
+                                                    else None)))
             except InterruptedError:
                 raise
             except FileExistsError:
@@ -2611,4 +2702,5 @@ class TranslationService:
                 dest.parent.mkdir(parents=True,exist_ok=True)
                 shutil.copy2(path,dest);copied+=1
         return FolderResult(output,tuple(translated),tuple(skipped),tuple(failed),copied,
-                            sum(result.count for _,result in translated),folder_memory,carry['pre'])
+                            sum(result.count for _,result in translated),folder_memory,carry['pre'],
+                            tuple((rel,replace(result,text=result.text[:12000])) for rel,result in earlier))
