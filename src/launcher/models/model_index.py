@@ -170,6 +170,16 @@ def read_manifests(model_dir, errors: list | None = None) -> dict[str, dict]:
                               errors if errors is not None else [])}
 
 
+def model_layers(model_dir, errors: list | None = None) -> dict[str, list[dict]]:
+    """Each installed model's layers (file_name, layer label, size_bytes).
+
+    Read-only, from the manifests only; the blob files are not opened here.
+    """
+    return {item['name']: item['layers'] for item in
+            _manifest_records(Path(model_dir).absolute(),
+                              errors if errors is not None else [])}
+
+
 def build_index(model_dir, roles: Mapping[str, str] | None = None) -> dict:
     """Build an inventory in memory; never create a missing model store.
 

@@ -42,6 +42,28 @@ def fit_for(tag, fallback_gib, analysis=None):
     }
 
 
+def with_local(estimate, local, context=None):
+    """Prefer the estimate read from the model's own GGUF file when there is one.
+
+    ``local`` holds the parts from ``core.models.gguf.estimate``. The file on
+    disk is the artifact Ollama will load, so it beats both LLMfit (which may
+    assume another quantization) and the catalogue's rounded figure. Speed
+    and fit hints from LLMfit are kept beside it.
+    """
+    if not local:
+        return estimate
+    from core.models.gguf import at_context
+    parts = at_context(local, context)
+    merged = dict(estimate or {})
+    merged.update({
+        "need_gib": parts["need_gib"], "mode": "gpu", "source": "gguf",
+        "weights_gib": parts["weights_gib"], "kv_gib": parts["kv_gib"],
+        "runtime_gib": parts["runtime_gib"], "context": parts["context"],
+        "max_context": parts.get("max_context"), "local": local,
+    })
+    return merged
+
+
 def projection(gpu, estimate, *, same_model_loaded=False):
     """Return percentages of one GPU, without doubling loaded model weights.
 

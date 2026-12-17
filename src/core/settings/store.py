@@ -92,6 +92,9 @@ class SettingsStore:
                      'translate_dirs': bool, 'auto_review': bool, 'mode': str, 'auto_term_review': bool}
     SUBTITLE_LIMITS = {'last_dir': 2000, 'prompt': 2000}
 
+    # 모델 화면에서 고른 보기 값: 오른쪽 GPU 패널 폭(px), GPU 예상에 쓸 컨텍스트 길이(토큰).
+    MODELS_VIEW_KEYS = {'side_width': int, 'context': int}
+
     @staticmethod
     def _allowed(values, keys, limits):
         return {key: item for key, item in dict(values).items()
@@ -125,3 +128,9 @@ class SettingsStore:
 
     def set_subtitle_preferences(self, values: dict) -> None:
         self._set_section('subtitles', values, self.SUBTITLE_KEYS, self.SUBTITLE_LIMITS)
+
+    def models_view_preferences(self) -> dict:
+        return self._section('models_view', self.MODELS_VIEW_KEYS, {})
+
+    def set_models_view_preferences(self, values: dict) -> None:
+        self._set_section('models_view', values, self.MODELS_VIEW_KEYS, {})

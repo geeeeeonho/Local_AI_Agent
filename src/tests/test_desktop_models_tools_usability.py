@@ -213,3 +213,79 @@ def test_open_tool_switches_from_its_title(ui):
     assert w.current_tool == 'reminders'
     assert w.tool_frames['reminders'].winfo_ismapped()
     assert not w.tool_frames['calendar'].winfo_manager()
+
+
+# ── GPU panel: width and estimate ───────────────────────────────────────
+def settle(w, rounds=10):
+    for _ in range(rounds):
+        w.root.update()
+
+
+def test_gpu_panel_is_wider_by_default_on_a_roomy_window(ui):
+    from apps.shared.models_view import SIDE_DEFAULT_WIDTH
+    w, _, _ = ui
+    w.root.wm_geometry('1800x1000')
+    open_models(w)
+    settle(w)
+    assert w.model_side.winfo_width() >= SIDE_DEFAULT_WIDTH - 2
+
+
+def test_dragging_resizes_the_panel_within_bounds_and_remembers(ui):
+    from apps.shared.models_view import SIDE_MIN_WIDTH
+    w, svc, _ = ui
+    w.root.wm_geometry('1800x1000')
+    open_models(w)
+    settle(w)
+    handle = w.model_side_handle
+    start = w.model_side.winfo_width()
+    handle.event_generate('<ButtonPress-1>', x=2, y=10, rootx=1000, rooty=10)
+    handle.event_generate('<B1-Motion>', x=2, y=10, rootx=900, rooty=10)
+    handle.event_generate('<ButtonRelease-1>', x=2, y=10, rootx=900, rooty=10)
+    settle(w)
+    assert w.model_side.winfo_width() == pytest.approx(start + 100, abs=3)
+    w.set_model_side_width(10)
+    settle(w)
+    assert w.model_side.winfo_width() >= SIDE_MIN_WIDTH - 2
+    w.set_model_side_width(start + 100)
+    w.save_models_view_preferences()
+    pump(w, lambda: svc.settings.models_view_preferences().get('side_width') == start + 100)
+
+
+def test_saved_width_and_context_come_back(ui):
+    w, svc, _ = ui
+    svc.settings.set_models_view_preferences({'side_width': 400, 'context': 16384})
+    w.root.wm_geometry('1800x1000')
+    open_models(w)
+    pump(w, lambda: w.gpu_context.get() == '16K')
+    settle(w)
+    assert w.model_side_user_sized and w.model_side_width == 400
+
+
+def test_ticking_a_model_shows_its_gpu_estimate_without_forcing_the_panel(ui):
+    w, _, _ = ui
+    w.root.wm_geometry('900x600')
+    open_models(w)
+    settle(w)
+    assert not w.model_side_visible()
+    tag = next(t for t, boxes in w.choice_checkbuttons.items() if boxes and t in w.choice_cards)
+    w.choice_checkbuttons[tag][0].invoke()
+    pump(w)
+    assert w._gpu_inspected_model == tag
+    assert not w.model_side_visible()
+
+
+def test_context_choice_changes_an_installed_models_estimate(ui):
+    from gguf_fixture import llama_meta
+    from test_gguf_vram_estimate import install
+    w, svc, _ = ui
+    tag = install(svc.model_dir, 'mine', llama_meta())
+    w.show_gpu_advisor({'gpu': None, 'estimates': {},
+                        'local': {}, 'loaded_tags': [], 'loaded_known': False})
+    snapshot = svc.models.gpu_advisor_snapshot()
+    w.navigate('models')
+    w.show_gpu_advisor(snapshot)
+    w.inspect_model(tag)
+    w.gpu_context.set('8K'); w.gpu_context_changed()
+    assert 'KV 캐시 1.0 (8K)' in w.gpu_breakdown.get()
+    w.gpu_context.set('32K'); w.gpu_context_changed()
+    assert 'KV 캐시 4.0 (32K)' in w.gpu_breakdown.get()
