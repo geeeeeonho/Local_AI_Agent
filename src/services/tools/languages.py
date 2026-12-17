@@ -152,20 +152,28 @@ def detect_language(text):
 # ── 지침: 공통 규칙 + 원문 언어별 + 번역 언어별 + 검증된 언어쌍 보충 ──
 _ROMANIZATION = ('Hepburn for Japanese, Hanyu Pinyin for Chinese, Revised Romanization for Korean, '
                  'standard transliteration for Cyrillic, Thai and others')
+# 중국어 인터넷 은어는 발음 장난·약어로 만들어져 글자 뜻과 실제 뜻이 다르다(글자대로 옮기면 오역).
+_ZH_SLANG = ('internet slang is often built on sound-alike characters or pinyin initials '
+             '(神马 = 什么, 尼玛, tm): translate what it means with the same tone and the same strength of '
+             'profanity, never the literal characters.')
 SOURCE_NOTES = {
     'Japanese': ('Japanese source: names by Japanese reading; words with several readings '
                  '(一日, 上手, 人気, 今日) by context; らしい/そうだ/って mark hearsay, ようだ/みたい a guess; '
-                 'katakana loanwords by meaning in context; casual vs です/ます speech per speaker.'),
+                 'katakana loanwords by meaning in context; casual vs です/ます speech per speaker; '
+                 'onomatopoeia/mimetic words (擬音語・擬態語) and character speech styles (役割語 endings such '
+                 'as ～ですわ, ～じゃ, ～っす) carry tone and personality.'),
     'Simplified Chinese': ('Chinese source: translate chengyu and idioms by meaning; respect aspect '
                            '(了/过/着) and measure words; names by Mandarin pronunciation unless the target '
-                           'has an established form.'),
+                           'has an established form; ' + _ZH_SLANG),
     'Traditional Chinese': ('Chinese source: translate chengyu and idioms by meaning; respect aspect '
-                            '(了/過/著); names by Mandarin pronunciation unless the target has an established form.'),
+                            '(了/過/著); names by Mandarin pronunciation unless the target has an established '
+                            'form; ' + _ZH_SLANG),
     'Korean': ('Korean source: map speech levels (반말/해요체/합니다체) to the target register; '
                'honorific -시- shows respect, not a different subject; omitted subjects come from context; '
                'Korean names are not translated.'),
     'English': ('English source: phrasal verbs and idioms by meaning; watch false friends; '
-                'resolve "you" to singular/plural and formal/informal from context.'),
+                'resolve "you" to singular/plural and formal/informal from context; internet slang and '
+                'abbreviations (lol, af) by meaning; keep swear words and their strength, do not drop them.'),
     'Russian': ('Russian source: keep verb aspect meaning; ты/вы marks register; '
                 'names with patronymics keep their form.'),
     'Ukrainian': 'Ukrainian source: ти/ви marks register; keep names in their Ukrainian form.',
@@ -202,13 +210,17 @@ PAIR_NOTES = {
         'never the Korean reading of the kanji; if the Korean Sino reading is a homonym of a different word, '
         'use the Korean word for the intended meaning (勉強→공부, not 면강); idioms by meaning '
         '(腹が立つ→화가 나다); hearsay らしい/そうだ/って→"~래/~라고 하더라", guess ようだ/みたい→"~것 같다"; '
-        'loanwords by context (マンション→아파트); natural collocations (電話をかける→전화를 걸다).'),
+        'loanwords by context (マンション→아파트); natural collocations (電話をかける→전화를 걸다); '
+        'onomatopoeia and mimetic words as Korean 의성어·의태어 (ドキドキ→두근두근), not transliterated; '
+        'character speech styles by an equivalent Korean speech style.'),
     ('Simplified Chinese', 'Korean'): (
         'Chinese→Korean: historical/conventional names may use the Korean Sino reading, modern names use '
-        'Mandarin pronunciation in Hangul; chengyu by meaning.'),
+        'Mandarin pronunciation in Hangul; chengyu by meaning; ordinary words, slang and swear words by '
+        'their meaning in natural Korean, never by the Korean reading of the characters.'),
     ('Traditional Chinese', 'Korean'): (
         'Chinese→Korean: historical/conventional names may use the Korean Sino reading, modern names use '
-        'Mandarin pronunciation in Hangul; chengyu by meaning.'),
+        'Mandarin pronunciation in Hangul; chengyu by meaning; ordinary words, slang and swear words by '
+        'their meaning in natural Korean, never by the Korean reading of the characters.'),
     ('Korean', 'Japanese'): 'Korean→Japanese: Korean names in katakana by Korean pronunciation.',
 }
 CLASSICAL_JA = ('The text includes Classical Japanese (古文/文語). Interpret words with their classical '
@@ -225,7 +237,10 @@ def build_guide(source_name, target_name, classical=False):
     parts.append(
         'General rules: write person/place names in the target script by their original pronunciation '
         '(romanization: %s); never translate the meaning of a name. Translate idioms and set phrases by '
-        'meaning, not word by word. Keep numbers and their units exactly; change only formatting. Resolve '
+        'meaning, not word by word, preferably with a target idiom of the same tone. Keep the author\'s own '
+        'metaphors, similes and imagery as images; rephrase one only if it would be unclear in the target. '
+        'Render slang, puns, sound words and catchphrases with target expressions of the same register and '
+        'effect. Keep numbers and their units exactly; change only formatting. Resolve '
         'words with several meanings from context. Keep each speaker\'s register consistent. Output only %s: '
         'leave no source-language words or script and do not mix in other languages.'
         % (_ROMANIZATION, target_name))

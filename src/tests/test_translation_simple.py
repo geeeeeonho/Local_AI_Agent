@@ -535,3 +535,40 @@ class FinalReviewTests(unittest.TestCase):
     def test_greek_symbols_in_the_source_are_not_leftovers(self):
         from services.tools.languages import check_output
         check_output('采用α分支，σ为0.004。', 'α 분기를 쓰고 σ는 0.004이다.', 'Simplified Chinese', 'Korean')
+
+
+class FigurativeGuideTests(unittest.TestCase):
+    """은어·관용구·비유: 뜻만 풀어 쓰지 않고 말투와 이미지를 살리라는 지침이 번역 지시문에 들어간다."""
+
+    def test_guide_keeps_imagery_and_slang_register(self):
+        from services.tools.languages import build_guide
+        guide = build_guide('Japanese', 'Korean')
+        for phrase in ('idioms', 'metaphors', 'slang', '의성어'):
+            self.assertIn(phrase, guide)
+
+    def test_novel_dialogue_keeps_voice_like_scripts(self):
+        from services.tools.translation import CONTEXT, _SPOKEN
+        self.assertIn(_SPOKEN, CONTEXT['novel'])
+        self.assertIn(_SPOKEN, CONTEXT['script'])
+
+    def test_slang_and_glosses_are_not_learned_as_terms(self):
+        from types import SimpleNamespace
+        from services.tools.translation import _learn_terms
+        from services.tools.translation_memory import TranslationMemory
+        memory = TranslationMemory()
+        unit = SimpleNamespace(text='Albria said some dumb shit. Bet, he has rizz. Got it, Mr. Lee!')
+        _learn_terms(memory, {'Albria': '알브리아', 'shit': '것', 'rizz': '매력', 'Bet': '좋아/알겠어',
+                              'Got it, Mr. Lee!': '알겠어요, 이 씨!', 'Mr. Lee': '이 씨'},
+                     [(0, unit)], ['알브리아가 바보 같은 것을 말했다. 좋아/알겠어, 매력 있어. 알겠어요, 이 씨!'])
+        self.assertEqual(memory.terms, {'Albria': '알브리아', 'Mr. Lee': '이 씨'})
+
+    def test_planning_keeps_names_but_not_sentences_or_slang(self):
+        from services.tools.translation_memory import initial_memory
+        class Planner:
+            def chat(self, name, messages, **_options):
+                return json.dumps({'summary': 's', 'terms': {
+                    'Albria': '알브리아', 'rizz': '매력', 'Got the job today, big W!': '오늘 취직했어, 대박!',
+                    'He is just salty because he lost': '그냥 져서 짜증난 거야'}},
+                    ensure_ascii=False)
+        doc = prepare('Got the job today, big W!\nAlbria has rizz.\nHe is just salty because he lost.\n', '.txt')
+        self.assertEqual(initial_memory(Planner(), 'm:1', doc, 'Korean', 'natural').terms, {'Albria': '알브리아'})

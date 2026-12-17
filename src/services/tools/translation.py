@@ -22,7 +22,8 @@ from core.tools.translation import (verify_codes, code_changes, LATIN_TARGET, ke
 from integrations.ollama.client import ModelServerError, OllamaClient, OutputLimitError, local_model_name
 from collections import Counter
 from .translation_memory import (Checkpoint, TranslationMemory, default_protector, initial_memory, name_counts,
-                                 job_key, json_object, prune, strip_reasoning, update_rolling, ROLLING_PAIRS)
+                                 job_key, json_object, prune, strip_reasoning, update_rolling, ROLLING_PAIRS,
+                                 term_candidate)
 
 from .languages import (LANGUAGES as LANGUAGE_TABLE, ReviewError, check_output, detect_language,
                         leftover_fragments,
@@ -40,7 +41,9 @@ STYLES = {'faithful':'원문에 충실하게','natural':'자연스럽게, 정보
 _SPOKEN = ('. Preserve each speaker\'s voice: tone, emotion and intensity, profanity, slang, dialect, '
            'coined words, verbal tics and interjections, with equivalent target expressions. Do not soften, '
            'censor, normalize, summarize or explain; keep deliberate ambiguity')
-CONTEXT = {'general':'일반 문서','novel':'소설 및 인물 말투','script':'대본 및 화자별 말투'+_SPOKEN,
+# 소설: 대사의 말투(_SPOKEN)에 더해 서술의 비유·이미지를 살린다(뜻만 풀어 쓰면 문체가 평탄해진다).
+_NARRATIVE = _SPOKEN + '; keep the narration\'s imagery and rhythm'
+CONTEXT = {'general':'일반 문서','novel':'소설 및 인물 말투'+_NARRATIVE,'script':'대본 및 화자별 말투'+_SPOKEN,
            'subtitle':'읽기 쉬운 자막'+_SPOKEN,'code':'기술 문서 및 코드 보호',
            'structured':'구조화 데이터 문자열 값'}
 MAX_BATCH_CHARS = 2600
@@ -557,7 +560,8 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
               'for word). Every item gets a part and keeps its own placeholders: never leave one empty, never '
               'put the whole sentence in one item, never repeat a part. '
               'Use the given terminology consistently; list in new_terms only proper nouns or key terms you '
-              'translated for the first time. '
+              'translated for the first time, never slang, idioms or ordinary words whose translation '
+              'depends on context. '
               + STYLES[style] + '. Content type: ' + CONTEXT[kind] + '. '
               + (memory.guide + ' ' if memory.guide else '')
               + ('Glossary terms are mandatory. ' if memory.enforced else ''))
@@ -885,6 +889,8 @@ def _learn_terms(memory,learned,items,values):
             continue
         key,value=key.strip(),value.strip()
         if not (2<=len(key)<=40 and 1<=len(value)<=60) or key in memory.terms or key==value:
+            continue
+        if not term_candidate(key,value):
             continue
         if key in source and value in output and '__LOCALAI_KEEP_' not in key+value \
                 and _usable_term(memory,key,value):
