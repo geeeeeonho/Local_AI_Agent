@@ -22,7 +22,8 @@ from core.tools.translation import (verify_codes, code_changes, LATIN_TARGET, ke
 from integrations.ollama.client import ModelServerError, OllamaClient, OutputLimitError, local_model_name
 from collections import Counter
 from .translation_memory import (Checkpoint, TranslationMemory, default_protector, initial_memory, name_counts,
-                                 job_key, json_object, prune, strip_reasoning, update_rolling, ROLLING_PAIRS)
+                                 job_key, json_object, prune, strip_reasoning, update_rolling, ROLLING_PAIRS,
+                                 term_candidate)
 
 from .languages import (LANGUAGES as LANGUAGE_TABLE, ReviewError, check_output, detect_language,
                         leftover_fragments,
@@ -888,6 +889,8 @@ def _learn_terms(memory,learned,items,values):
             continue
         key,value=key.strip(),value.strip()
         if not (2<=len(key)<=40 and 1<=len(value)<=60) or key in memory.terms or key==value:
+            continue
+        if not term_candidate(key,value):
             continue
         if key in source and value in output and '__LOCALAI_KEEP_' not in key+value \
                 and _usable_term(memory,key,value):

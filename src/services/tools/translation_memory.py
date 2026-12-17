@@ -106,7 +106,30 @@ def json_object(text):
     return value
 
 
-def _fixed_map(value, source, limit, keys_max=55, values_max=65):
+# ── 용어로 받을 수 있는 항목 ──
+# 문서 용어(계획·학습)는 이후 모든 배치에 '이 번역을 써라'로 전달되고, 한중일 용어는 줄마다 강제된다.
+# 그래서 문맥에 따라 뜻이 달라지는 말이 용어로 굳으면 다른 문맥에서도 같은 번역이 강요된다.
+# 실측(Gemma 4 E4B, 영어 슬랭): 'shit → 것/상황', 'my ass → 내 생각엔'이 용어로 굳었고, 계획 단계는
+# 'Got the job today, big W!' 같은 문장을 통째로 용어로 보냈다.
+# 문장·구절 부호가 든 '용어'는 문장이다. 'Mr. Smith'처럼 이름 속 마침표는 허용하고 끝 마침표만 본다.
+_SENTENCE_LIKE = re.compile(r'[,!?，、。！？…]|\.$')
+
+
+def _ordinary_word(term):
+    """라틴 문자 소문자로만 된 말(rizz, my ass, glow up). 고유명사·약어는 대문자가 들어가므로 이런 말은
+    은어·일반어로 본다."""
+    letters = [char for char in term if char.isalpha()]
+    return bool(letters) and all(char.isascii() and char.islower() for char in letters)
+
+
+def term_candidate(source, translated):
+    """고유명사·핵심 용어로 받을 만한가. 문장, 라틴 소문자 일반어·은어, '좋아/알겠어'처럼 '/'로 뜻을
+    늘어놓은 뜻풀이(그대로 쓰면 '/'가 늘어 제어 코드 손상 검사에 걸려 그 줄이 원문으로 남는다)는 뺀다."""
+    return not (_SENTENCE_LIKE.search(source) or _ordinary_word(source)
+                or ('/' in translated and '/' not in source))
+
+
+def _fixed_map(value, source, limit, keys_max=55, values_max=65, accept=None):
     if not isinstance(value, dict):
         return {}
     result = {}
@@ -119,6 +142,8 @@ def _fixed_map(value, source, limit, keys_max=55, values_max=65):
         if not 2 <= len(key) <= keys_max or not translated or len(translated) > values_max:
             continue
         if key not in source or '\n' in key or '\n' in translated:
+            continue
+        if accept and not accept(key, translated):
             continue
         result[key] = translated
     return result
@@ -199,7 +224,7 @@ def initial_memory(client, model, doc, target, style, *, cancelled=None, entitie
     return TranslationMemory(
         summary=_clip(parsed.get('summary'), MAX_SUMMARY) or default.summary,
         style=_clip(parsed.get('style'), MAX_STYLE) or style,
-        terms=_fixed_map(parsed.get('terms'),doc.source,MAX_GLOSSARY),
+        terms=_fixed_map(parsed.get('terms'),doc.source,MAX_GLOSSARY,accept=term_candidate),
         speakers=_fixed_map(parsed.get('speakers'),doc.source,MAX_SPEAKERS),
     )
 

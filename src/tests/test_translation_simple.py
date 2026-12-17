@@ -550,3 +550,24 @@ class FigurativeGuideTests(unittest.TestCase):
         from services.tools.translation import CONTEXT, _SPOKEN
         self.assertIn(_SPOKEN, CONTEXT['novel'])
         self.assertIn(_SPOKEN, CONTEXT['script'])
+
+    def test_slang_and_glosses_are_not_learned_as_terms(self):
+        from types import SimpleNamespace
+        from services.tools.translation import _learn_terms
+        from services.tools.translation_memory import TranslationMemory
+        memory = TranslationMemory()
+        unit = SimpleNamespace(text='Albria said some dumb shit. Bet, he has rizz. Got it, Mr. Lee!')
+        _learn_terms(memory, {'Albria': '알브리아', 'shit': '것', 'rizz': '매력', 'Bet': '좋아/알겠어',
+                              'Got it, Mr. Lee!': '알겠어요, 이 씨!', 'Mr. Lee': '이 씨'},
+                     [(0, unit)], ['알브리아가 바보 같은 것을 말했다. 좋아/알겠어, 매력 있어. 알겠어요, 이 씨!'])
+        self.assertEqual(memory.terms, {'Albria': '알브리아', 'Mr. Lee': '이 씨'})
+
+    def test_planning_keeps_names_but_not_sentences_or_slang(self):
+        from services.tools.translation_memory import initial_memory
+        class Planner:
+            def chat(self, name, messages, **_options):
+                return json.dumps({'summary': 's', 'terms': {
+                    'Albria': '알브리아', 'rizz': '매력', 'Got the job today, big W!': '오늘 취직했어, 대박!'}},
+                    ensure_ascii=False)
+        doc = prepare('Got the job today, big W!\nAlbria has rizz.\n', '.txt')
+        self.assertEqual(initial_memory(Planner(), 'm:1', doc, 'Korean', 'natural').terms, {'Albria': '알브리아'})
