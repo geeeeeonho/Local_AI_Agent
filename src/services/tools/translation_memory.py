@@ -112,6 +112,8 @@ def json_object(text):
 # 실측(Gemma 4 E4B, 영어 슬랭): 'shit → 것/상황', 'my ass → 내 생각엔'이 용어로 굳었고, 계획 단계는
 # 'Got the job today, big W!' 같은 문장을 통째로 용어로 보냈다.
 # 문장·구절 부호가 든 '용어'는 문장이다. 'Mr. Smith'처럼 이름 속 마침표는 허용하고 끝 마침표만 본다.
+# 띄어 쓰는 언어에서 이보다 긴 항목은 이름이 아니라 문장이다('He's just salty because he lost the game').
+MAX_TERM_WORDS = 5
 _SENTENCE_LIKE = re.compile(r'[,!?，、。！？…]|\.$')
 
 
@@ -125,7 +127,7 @@ def _ordinary_word(term):
 def term_candidate(source, translated):
     """고유명사·핵심 용어로 받을 만한가. 문장, 라틴 소문자 일반어·은어, '좋아/알겠어'처럼 '/'로 뜻을
     늘어놓은 뜻풀이(그대로 쓰면 '/'가 늘어 제어 코드 손상 검사에 걸려 그 줄이 원문으로 남는다)는 뺀다."""
-    return not (_SENTENCE_LIKE.search(source) or _ordinary_word(source)
+    return not (_SENTENCE_LIKE.search(source) or len(source.split()) > MAX_TERM_WORDS or _ordinary_word(source)
                 or ('/' in translated and '/' not in source))
 
 

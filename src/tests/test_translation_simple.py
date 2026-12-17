@@ -567,7 +567,8 @@ class FigurativeGuideTests(unittest.TestCase):
         class Planner:
             def chat(self, name, messages, **_options):
                 return json.dumps({'summary': 's', 'terms': {
-                    'Albria': '알브리아', 'rizz': '매력', 'Got the job today, big W!': '오늘 취직했어, 대박!'}},
+                    'Albria': '알브리아', 'rizz': '매력', 'Got the job today, big W!': '오늘 취직했어, 대박!',
+                    'He is just salty because he lost': '그냥 져서 짜증난 거야'}},
                     ensure_ascii=False)
-        doc = prepare('Got the job today, big W!\nAlbria has rizz.\n', '.txt')
+        doc = prepare('Got the job today, big W!\nAlbria has rizz.\nHe is just salty because he lost.\n', '.txt')
         self.assertEqual(initial_memory(Planner(), 'm:1', doc, 'Korean', 'natural').terms, {'Albria': '알브리아'})
