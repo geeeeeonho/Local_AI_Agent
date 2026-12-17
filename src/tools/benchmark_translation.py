@@ -3,6 +3,11 @@
     python -m tools.benchmark_translation --model gemma3:12b
     python -m tools.benchmark_translation --model gemma3:12b --precise --report after.json
     python -m tools.benchmark_translation --compare before.json after.json
+    python -m tools.benchmark_translation --model gemma3:12b --parallel-probe 2
+
+--parallel-probe N은 번역 배치 크기의 요청 N개를 차례로 보낼 때와 동시에 보낼 때의 생성 속도를 비교한다.
+앱이 띄우는 Ollama는 OLLAMA_NUM_PARALLEL=1(동시 요청은 줄을 선다)이므로, 병렬 번역을 검토하려면 Ollama를
+OLLAMA_NUM_PARALLEL=N으로 띄운 뒤 재야 한다. 배속이 1.3배 이상이고 VRAM이 넘치지 않을 때만 의미가 있다.
 
 기본 자료는 tests/fixtures/translation_dataset(일본어 TXT·JSON, 중국어 장문)이다. 파일마다
 걸린 시간, 모델 요청 수, 검수에서 고친 줄·남은 문제, 원문 유지 줄, 원문 문자 잔류율, 구조 보존(JSON)을
@@ -135,6 +140,46 @@ class _Endpoint:
         return [item.get('name') or item.get('model') for item in self.client.list_models()]
 
 
+def _probe_text(root, limit=1800):
+    """측정용 원문: 데이터셋의 첫 텍스트 파일 앞부분(번역 배치 하나쯤)."""
+    for path in dataset_files(root, '*.txt'):
+        return path.read_text(encoding='utf-8')[:limit]
+    return '雨の日の駅で、彼女は最後の列車を待っていた。' * 40
+
+
+def parallel_probe(client, model, count, text, *, target='Korean', predict=768, num_ctx=8192, echo=print):
+    """같은 크기의 번역 요청 count개를 차례로/동시에 보내 {'sequential','parallel','speedup'}(초당 생성 토큰).
+    요청마다 seed를 달리해 같은 답을 캐시로 돌려받지 않게 한다."""
+    import threading
+
+    def ask(number, stats):
+        client.chat(model, [{'role': 'system', 'content': 'Translate the text into %s. Output only the translation.'
+                             % target}, {'role': 'user', 'content': text}], temperature=.15, num_ctx=num_ctx,
+                    num_predict=predict, seed=1000 + number, stats=stats, keep_alive='10m')
+
+    def measure(parallel):
+        stats = [{} for _ in range(count)]
+        started = time.monotonic()
+        if parallel:
+            threads = [threading.Thread(target=ask, args=(count + n, stats[n])) for n in range(count)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        else:
+            for n in range(count):
+                ask(n, stats[n])
+        tokens = sum(item.get('eval_count', 0) for item in stats)
+        return tokens / max(1e-6, time.monotonic() - started)
+
+    ask(-1, {})                                    # 모델 적재·문맥 창 준비(측정에서 뺀다)
+    sequential, parallel = measure(False), measure(True)
+    result = {'sequential': round(sequential, 1), 'parallel': round(parallel, 1),
+              'speedup': round(parallel / sequential, 2) if sequential else 0.0}
+    echo('요청 %d개 · 차례로 %.1f tok/s · 동시에 %.1f tok/s · %.2f배' % (count, sequential, parallel, result['speedup']))
+    return result
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Measure translation speed and quality on sample files')
     parser.add_argument('--model')
@@ -148,6 +193,8 @@ def main(argv=None):
     parser.add_argument('--no-audit-think', action='store_true', help='검수 재번역에 추론을 쓰지 않음(예전 동작)')
     parser.add_argument('--report', help='결과를 JSON으로 저장')
     parser.add_argument('--compare', nargs=2, metavar=('BEFORE', 'AFTER'))
+    parser.add_argument('--parallel-probe', type=int, metavar='N',
+                        help='요청 N개를 차례로/동시에 보내 생성 속도 비교(OLLAMA_NUM_PARALLEL=N으로 띄운 Ollama)')
     args = parser.parse_args(argv)
     if args.compare:
         before, after = (json.loads(Path(path).read_text(encoding='utf-8')) for path in args.compare)
@@ -155,6 +202,13 @@ def main(argv=None):
         return 0
     if not args.model:
         parser.error('--model is required')
+    if args.parallel_probe:
+        if args.parallel_probe < 2:
+            parser.error('--parallel-probe needs 2 or more requests')
+        from integrations.ollama.client import OllamaClient
+        parallel_probe(OllamaClient(args.endpoint, timeout=600), args.model, args.parallel_probe,
+                       _probe_text(Path(args.dataset)))
+        return 0
     from services.tools.translation import TranslationService
     out = Path(args.out) if args.out else Path(tempfile.mkdtemp(prefix='translation-bench-'))
     service = TranslationService(_Endpoint(args.endpoint), checkpoint_dir=out / '.checkpoints',

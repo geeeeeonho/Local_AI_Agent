@@ -1,5 +1,6 @@
 """번역 처리 효율: 같은 요청 되풀이 줄이기, 글자 없는 줄의 오검수, 줄바꿈 종류별 이어지는 줄."""
 import json
+import time
 
 from core.tools.translation import Piece, continuations, prepare
 from services.tools import translation
@@ -69,3 +70,107 @@ def test_carriage_return_files_still_find_the_heading_line():
         texts = [unit.text for unit in units]
         assert texts.index('Title,') not in joins                  # 제목 줄은 다음 줄로 잇지 않는다
         assert joins.get(texts.index('A line,')) == texts.index('goes on.')
+
+
+class Recording(Stubborn):
+    """요청마다 seed를 기록한다."""
+    def __init__(self):
+        super().__init__()
+        self.seeds = []
+
+    def chat(self, model, messages, **kwargs):
+        self.seeds.append(kwargs.get('seed'))
+        return super().chat(model, messages, **kwargs)
+
+
+def test_the_first_request_has_a_fixed_seed_and_retries_change_it():
+    texts = ['First line.', 'Stuck line.']
+    doc = _Doc()
+    doc.segments = tuple(_segment(text) for text in texts)
+    units = [Piece(i, text, '\n') for i, text in enumerate(texts)]
+    client = Recording()
+    translation._translate_batch(client, 'm', list(enumerate(units)), _memory(), '한국어', 'natural',
+                                 'general', [], [{}, {}], doc, failures=set(), review=set())
+    assert client.seeds[0] == translation.SEED                 # 같은 입력이면 같은 첫 답(재현 가능)
+    assert client.seeds[1] != client.seeds[0]                  # 다시 물을 때는 다른 표본
+
+
+def test_every_request_through_the_service_client_carries_a_seed():
+    seen = []
+
+    class Client:
+        def chat(self, model, messages, **kwargs):
+            seen.append(kwargs.get('seed'))
+            return '{}'
+
+    counted = translation._CountedClient(Client())
+    counted.chat('m', [], temperature=.1)
+    counted.chat('m', [], temperature=.1, seed=99)
+    assert seen == [translation.SEED, 99]
+
+
+class Echo:
+    """번역 요청에 든 줄을 기록하고 '번역'한다."""
+    def __init__(self):
+        self.asked = []
+
+    def chat(self, model, messages, **kwargs):
+        data = json.loads(messages[-1]['content'])
+        if 'items' not in data:
+            return json.dumps({'summary': 'story', 'style': '', 'terms': {}, 'speakers': {}})
+        self.asked += [row['text'] for row in data['items']]
+        out = [{'id': row['id'], 'text': row['text'].replace('Open the door', '문을 열어라')}
+               for row in data['items']]
+        return json.dumps({'translations': out, 'new_terms': {}}, ensure_ascii=False)
+
+
+class _Inference:
+    def ensure_ready(self):
+        return 'http://127.0.0.1:11434'
+
+    def local_models(self):
+        return ['m:1']
+
+
+def test_lines_with_only_codes_and_numbers_are_not_sent_to_the_model(tmp_path):
+    source = tmp_path / 'ui.txt'
+    source.write_text('Open the door.\n\\V[12] / 300\n……！\nOpen the door, \\N[1].\n', encoding='utf-8')
+    model = Echo()
+    service = translation.TranslationService(_Inference(), lambda _: model, checkpoint_dir=tmp_path / 'cp',
+                                             protector=None)
+    result = service.translate_file(source, model='m:1', target='한국어', kind='general')
+    assert result.text == '문을 열어라.\n\\V[12] / 300\n……！\n문을 열어라, \\N[1].\n'
+    assert all(any(char.isalpha() for char in translation._TOKEN.sub(' ', text)) for text in model.asked)
+
+
+def test_the_story_summary_sees_the_whole_stretch_since_the_last_update():
+    units = [Piece(i, 'Story line %03d.' % i, '\n') for i in range(200)]
+    complete = {i: '번역 %d' % i for i in range(200)}
+    window = translation._story_window(units, complete, 199, 15 * 100)     # 마지막 100줄 분량
+    assert len(window) == translation.ROLLING_PAIRS and window == sorted(window)
+    assert window[0] == 100 and window[-1] == 199                             # 끝 몇 줄만이 아니라 고르게
+    assert translation._story_window(units, complete, 9, 10**6) == list(range(10))
+
+
+def test_rpg_event_commands_are_not_section_headings():
+    source = ('===== Map026 Event 001 / 駅前広場 =====\n◆顔グラフィック：駅員フミカ（0）\n'
+              '◆文章：本日の運行は終了しました。\n\n◆第二章\n夜が明けた。\n')
+    doc = prepare(source, '.txt')
+    units = {unit.text: unit for unit in translation._units(doc)[0]}
+    line = next(unit for text, unit in units.items() if '運行' in text)
+    assert translation._section(doc, line) == 'Map026 Event 001 / 駅前広場'
+    assert translation._section(doc, units['夜が明けた。']) == '◆第二章'.strip(' =-#\t')
+
+
+def test_the_parallel_probe_compares_sequential_and_concurrent_speed():
+    from tools.benchmark_translation import parallel_probe
+
+    class Client:
+        def chat(self, model, messages, *, stats=None, **kwargs):
+            time.sleep(.05)
+            stats['eval_count'] = 100
+            return 'ok'
+
+    lines = []
+    result = parallel_probe(Client(), 'm', 3, 'text', echo=lines.append)
+    assert result['speedup'] > 1.5 and lines                   # 가짜 서버는 동시에 답하므로 빨라진다
