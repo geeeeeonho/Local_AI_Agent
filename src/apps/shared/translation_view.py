@@ -8,7 +8,7 @@ from tkinter import ttk
 from services.tools.languages import SOURCE_LABELS, TARGET_LABELS, LANGUAGES as _ALL
 
 CODES={item.label:item.code for item in _ALL if item.target}
-from .widgets import FoldGroup, note, text_box, set_text, status_line, ScrollArea, wrap_to_parent
+from .widgets import FoldGroup, note, text_box, set_text, status_line, ScrollArea, wrap_to_parent, stage_badge
 from .glossary_editor import GlossaryEditor
 
 KINDS={'자동 감지':'auto','일반 문서':'general','소설':'novel','대본 / 대사':'script',
@@ -59,6 +59,7 @@ def build(parent,w,toolbar=None):
     w.translation_status_label=status_line(header,w.translation_status)
     bar=ttk.Frame(header)          # 진행 막대는 번역을 처음 시작할 때 나타난다
     w.translation_progress_row=bar
+    w.translation_stage_badge=stage_badge(bar)      # 여러 단계 작업이면 막대 앞에 '2/4 단계 · 구간 번역'
     w.translation_progress_bar=ttk.Progressbar(bar,variable=w.translation_progress,maximum=100,
                                                mode='determinate')
     w.translation_progress_bar.pack(side='left',fill='x',expand=True)

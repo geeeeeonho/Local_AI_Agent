@@ -504,6 +504,36 @@ def test_model_download_progress_is_rendered_inside_the_models_page(ui):
     assert '25.0%' in w.model_progress_text.get()
 
 
+def test_translation_progress_names_the_step_and_shows_the_whole_job(ui,monkeypatch):
+    """여러 단계 번역: 막대 앞에 '2/4 단계 · 구간 번역', 막대는 전체 진행률, 옆에는 단계 안 진행."""
+    from types import SimpleNamespace
+    from core.progress import StageTracker
+    from apps.shared.job_stages import document_plan
+
+    w,svc,backend=ui
+    w.navigate('tools');w.open_tool('translate');pump(w)
+    monkeypatch.setattr(w.runner,'busy',lambda key=None:key=='tools.translate')
+    steps=StageTracker(document_plan(pre_review=True,auto_review=True))
+    snap=steps.report('translate',0.5,'60/120 구간')
+    w._handle_event(SimpleNamespace(topic='runtime.progress',payload={
+        'service':'translator','done':60,'total':120,'eta':'약 3분 남음','steps':snap.as_dict(),
+        'message':'번역 중: 60/120 구간'}))
+    pump(w)
+    assert w.translation_stage_badge.cget('text')=='2/4 단계 · 구간 번역'
+    assert w.translation_progress_label.cget('text')=='전체 %d%% · 60/120 구간 · 약 3분 남음'%snap.percent
+    assert abs(w.translation_progress.get()-100*snap.overall)<1e-6
+    # 마무리 검수는 막대를 멈추지 않고 다음 단계로 보인다
+    w._translation_steps=steps
+    w._translation_phase('audit',1,4)
+    w._tick();pump(w)
+    assert w.translation_stage_badge.cget('text')=='3/4 단계 · 마무리 검수'
+    assert '문제 줄 다시 번역 1/4' in w.translation_progress_label.cget('text')
+    # 단계 정보가 없는 예전 진행 표시는 단계 표시를 숨긴다
+    w.set_translation_progress(3,10,'')
+    assert not w.translation_stage_badge.winfo_manager()
+    assert w.translation_progress_label.cget('text')=='30% · 3/10'
+
+
 def test_model_delete_confirmation_stays_inline_without_messagebox(ui,monkeypatch):
     from tkinter import messagebox
 

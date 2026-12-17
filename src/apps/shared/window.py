@@ -14,7 +14,7 @@ from .specs import SPECS, LABELS, navigation_groups, nav_style
 from .tasks import TaskRunner
 from core.window_size import ACTIVITY_LINES, activity_lines
 from .widgets import (opening_geometry, set_text, set_status, theme,
-                      wrap_to_parent)
+                      wrap_to_parent, show_steps)
 from .themes import themed
 from .attention import request_attention
 from . import views
@@ -27,6 +27,8 @@ from .models_view import (ModelAccordion, CatalogColumns, CatalogMatrix, MatrixC
 from .model_groups import group_catalog, search_text, matches_filter
 from services.models.advisor import DEFAULT_CONTEXT as DEFAULT_GPU_CONTEXT
 from .widgets import ScrollArea
+from core.progress import Snapshot, StageTracker
+from .job_stages import model_plan
 
 
 class DesktopWindow(TranslationController, SubtitleController, SpeechModelsController, ToolsController):
@@ -325,8 +327,12 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         if event.topic=='runtime.progress' and data.get('service')=='translator':
             # 작업이 끝난 뒤 늦게 처리된 진행 이벤트가 완료/실패 표시를 덮어쓰지 않게 한다.
             if hasattr(self,'translation_status') and self.runner.busy('tools.translate'):
-                self.translation_say('Working',str(data.get('message') or '번역 중...'))
-                if isinstance(data.get('total'),int):
+                if data.get('message'):
+                    self.translation_say('Working',str(data['message']))
+                steps=Snapshot.of(data.get('steps'))
+                if steps is not None:          # 여러 단계 작업: 단계 번호·이름과 전체 %
+                    self.show_translation_steps(steps,data.get('eta') or '')
+                elif isinstance(data.get('total'),int):
                     self.set_translation_progress(data.get('done') or 0,data['total'],data.get('eta') or '')
                 elif data.get('phase'):         # 마무리 단계: 막대는 그대로 두고 옆에 단계 이름
                     self.translation_progress_label.configure(text=str(data['phase']))
@@ -354,6 +360,9 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         # sat on "[1/5] Network preparation" for the entire ninety seconds that
         # Docker Desktop was booting, with the explanation in the activity log.
         service=data.get('service')
+        if event.topic=='runtime.progress' and service=='models' and data.get('stage'):
+            self.model_stage_event(data)
+            return
         if event.topic=='runtime.progress' and service=='models' and data.get('status'):
             self.update_model_transfer(data)
             # Ollama streams pull progress several times a second. Every chunk
@@ -399,6 +408,31 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
             parts.append(f"{float(completed)/(1024**3):.1f}/{float(total)/(1024**3):.1f} GB")
         return ' · '.join(p for p in parts if p)
 
+    def show_model_steps(self,snapshot,extra=''):
+        """모델 적용의 단계('2/3 단계 · 모델 받기')와 전체 %를 진행 줄에 그린다."""
+        if not hasattr(self,'model_progress_text'):
+            return
+        self.model_progress.configure(value=100.0*snapshot.overall)
+        text=show_steps(self.model_stage_badge,snapshot)
+        self.model_progress_text.set(' · '.join(part for part in (text,extra) if part)[:180])
+
+    def model_stage_event(self,data):
+        """(Tk 스레드) 모델 적용 작업이 단계·대상을 바꿨다. 받기 진행 이벤트와 같은 순서로 처리된다."""
+        steps=getattr(self,'_model_steps',None)
+        if steps is None:
+            return
+        stage=str(data.get('stage'))
+        item,items=data.get('item') or 0,data.get('items') or 0
+        detail=str(data.get('model') or '')
+        if stage=='install' and items:
+            steps.item(item,items)
+            snap=steps.report('install',0.0,detail)
+        elif items:
+            snap=steps.report(stage,(item-1)/items,('%d/%d · %s'%(item,items,detail)) if detail else '')
+        else:
+            snap=steps.report(stage,None,detail)
+        self.show_model_steps(snap)
+
     def update_model_transfer(self,data):
         """Render Ollama pull progress inside the existing Models page."""
         if not hasattr(self,'model_progress_text'):
@@ -421,6 +455,14 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         digest=str(data.get('digest') or '')
         layer=(' · '+digest[:18]) if digest else ''
         pct=(f" · {percent:.1f}%" if percent is not None else '')
+        steps=getattr(self,'_model_steps',None)
+        if steps is not None:
+            # 적용 중: 막대는 전체 진행률, 설명에는 지금 받는 층의 %와 크기
+            key='remove' if status=='삭제 중' else 'install'
+            snap=steps.report(key,percent/100.0 if percent is not None and key=='install' else None,model)
+            # 한 줄에 다 보이게: 층 이름(digest)은 빼고 받는 비율·크기만(없으면 상태 글)
+            self.show_model_steps(snap,' · '.join(p for p in (pct.strip(' ·'),amount) if p) or status)
+            return
         parts=[p for p in (model,status+layer,pct.strip(' ·'),amount) if p]
         self.model_progress_text.set(' · '.join(parts)[:180])
 
@@ -1860,10 +1902,17 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         if hasattr(self,'model_progress_text'):
             self.model_progress_text.set(
                 f"준비 중 · 설치 {len(plan['install'])}개 · 삭제 {len(plan['remove'])}개")
+        self._model_steps=StageTracker(model_plan(removes=len(plan['remove']),installs=len(plan['install'])))
+        self.show_model_steps(self._model_steps.snapshot(),
+                              f"설치 {len(plan['install'])}개 · 삭제 {len(plan['remove'])}개")
 
         def work():
             done={'install':[],'remove':[],'failed':[]}
             say=lambda text:self.services.events.emit('runtime.progress',{'message':'models.apply: '+text})
+            # 단계 바뀜은 받기 진행과 같은 이벤트 줄로 보내 화면 스레드에서 순서대로 처리한다
+            stage=lambda key,item=0,items=0,model='':self.services.events.emit('runtime.progress',{
+                'service':'models','stage':key,'item':item,'items':items,'model':model})
+            stage('prepare',model='Ollama 준비 확인')
             say('시작 · Ollama 준비 확인 중 (설치 %d개 · 삭제 %d개)' % (len(plan['install']),len(plan['remove'])))
             try:
                 self.services.setup.ensure_model_runtime(download=bool(plan['install']))
@@ -1871,6 +1920,7 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
                 done['failed'].append(('prepare','Ollama',str(exc)))
                 return done
             for index,tag in enumerate(plan['remove'],1):
+                stage('remove',index,len(plan['remove']),tag)
                 self.services.events.emit('runtime.progress', {
                     'service':'models','model':tag,'status':'삭제 중'})
                 try:
@@ -1879,6 +1929,7 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
                 except Exception as exc:done['failed'].append(('remove',tag,str(exc)))
             for index,tag in enumerate(plan['install'],1):
                 if self.runner.cancel.is_set():break
+                stage('install',index,len(plan['install']),tag)
                 say('설치 시작 %d/%d · %s' % (index,len(plan['install']),tag))
                 try:
                     self.services.setup.install_model(tag,cancel=self.runner.cancel);done['install'].append(tag)
@@ -1889,7 +1940,12 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         def finished(done):
             self.apply_button.configure(text='선택대로 적용')
             self.apply_button.state(['!disabled'])
+            steps,self._model_steps=self._model_steps,None
             if hasattr(self,'model_progress'):
+                if not done['failed'] and steps is not None:
+                    show_steps(self.model_stage_badge,steps.finish())
+                else:
+                    show_steps(self.model_stage_badge,None)
                 self.model_progress.configure(value=100 if not done['failed'] else 0)
             if hasattr(self,'model_progress_text'):
                 self.model_progress_text.set(
@@ -1906,12 +1962,18 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         def failed(exc):
             self.apply_button.configure(text='선택대로 적용')
             self.apply_button.state(['!disabled'])
+            self._model_steps=None
             if hasattr(self,'model_progress'):
+                show_steps(self.model_stage_badge,None)
                 self.model_progress.configure(value=0)
             if hasattr(self,'model_progress_text'):
                 self.model_progress_text.set('실패 · '+str(exc))
 
-        if self.run_task('models.apply',work,finished,error=failed):
+        if not self.run_task('models.apply',work,finished,error=failed):
+            self._model_steps=None
+            if hasattr(self,'model_stage_badge'):
+                show_steps(self.model_stage_badge,None)
+        else:
             ahead=self.runner.mutations_ahead('models.apply')
             if ahead and hasattr(self,'model_progress_text'):
                 self.model_progress_text.set('대기 중 · '+', '.join(ahead)+' 작업이 끝나면 시작합니다')

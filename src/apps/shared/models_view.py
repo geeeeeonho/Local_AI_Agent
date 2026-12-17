@@ -13,7 +13,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from .widgets import (PanelHost, ScrollArea, Disclosure, ResponsiveGrid, set_text,
-                      text_box, wrap_to_parent)
+                      text_box, wrap_to_parent, stage_badge)
 from . import speech_models_view
 
 
@@ -350,6 +350,7 @@ def _progress_row(parent, w):
                      style='Muted.TLabel', width=38, anchor='w')
     text.pack(side='left', padx=(10, 0))
     w.model_progress = bar
+    w.model_stage_badge = stage_badge(frame)
     return frame
 
 

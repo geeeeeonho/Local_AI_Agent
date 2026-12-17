@@ -716,6 +716,10 @@ def test_translation_tool_turns_a_media_file_into_translated_subtitles(ui, tmp_p
     pump(w, lambda: (tmp_path / 'movie.en.srt').exists() and not w.runner.busy('tools.translate'), timeout=15)
     pump(w, lambda: '완료' in w.translation_status.get(), timeout=5)
     assert (tmp_path / 'movie.srt').exists()
+    # 영상 → 자막 → 번역은 한 진행 줄에서 단계 번호와 전체 %로 보인다
+    import re
+    assert re.match(r'(\d)/\1 단계 · ', w.translation_stage_badge.cget('text'))     # 마지막 단계에서 끝남
+    assert w.translation_progress_label.cget('text').startswith('전체 100%')
     # 자막용 자동 설정은 일반 번역의 기본값으로 저장하지 않는다(다른 값을 바꿔 저장해도)
     w.translation_language.set('English')
     pump(w, lambda: svc.settings.translation_preferences().get('target') == 'English', timeout=4)

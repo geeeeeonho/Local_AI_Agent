@@ -1,6 +1,6 @@
 """Tk 화면에서 자막 만들기 도구를 쓰기 위한 콜백. 실제 작업은 worker thread.
 
-번역 화면도 영상·음성 파일을 받으면 여기의 공통 함수(options_from, overall, report_text)로
+번역 화면도 영상·음성 파일을 받으면 여기의 공통 함수(options_from, stage_detail, report_text)와 단계 목록(job_stages)로
 같은 자막 서비스를 부른다. 두 화면이 서로 다른 규칙을 갖지 않게 하기 위해서다.
 """
 import time
@@ -9,12 +9,14 @@ from pathlib import Path
 from threading import Event
 from tkinter import filedialog
 
+from core.progress import Snapshot, StageTracker
 from core.tools import speech
 from services.tools.subtitles import Options, Translate, language_code, media_for_subtitle, scan_subtitles
 from .subtitle_view import FORMATS, LINES, MEDIA_PATTERN, MODEL_LABELS, QUALITIES
 from .translation_view import STYLES
-from .widgets import set_status, set_text, finished_level, watch_text_edits
+from .widgets import set_status, set_text, finished_level, watch_text_edits, show_steps
 from .glossary_editor import AutoReview
+from .job_stages import STAGES, TRANSLATE_PHASES, review_plan, subtitle_plan  # noqa: F401 (TRANSLATE_PHASES: 번역 화면)
 
 KEY_LABELS = {key: label for label, key in MODEL_LABELS.items()}
 # 저장값('srt'·'vtt'·'both') ↔ 화면 이름
@@ -22,25 +24,12 @@ FORMAT_KEYS = {(value[0] if len(value) == 1 else 'both'): value for value in FOR
 FORMAT_NAMES = {(value[0] if len(value) == 1 else 'both'): label for label, value in FORMATS.items()}
 QUALITY_NAMES = {value: label for label, value in QUALITIES.items()}
 LINE_NAMES = {value: label for label, value in LINES.items()}
-# 번역 중 구간 번역 밖에서 시간이 드는 단계(services.tools.translation.PHASES). 번역·자막 화면이 함께 쓴다.
-TRANSLATE_PHASES = {'pre_review': '번역 전 용어 검토(추론)', 'audit_think': '마무리 검수 · 문제 줄 추론 재번역',
-                    'audit': '마무리 검수 · 문제 줄 다시 번역', 'repair': '마무리 · 남은 원문 조각 고치기',
-                    'verify': '저장 전 검사'}
-STAGES = {'audio': '오디오 추출', 'speech': '음성 인식', 'review': '의심 구간 재확인', 'write': '자막 쓰기',
-          'translate': '번역', **TRANSLATE_PHASES}
-# (시작, 폭): 단계별 진행률을 전체 진행률로. 번역이 있으면 인식 몫을 줄인다.
-_WEIGHTS = {False: {'audio': (0.0, 0.06), 'speech': (0.06, 0.72), 'review': (0.78, 0.18),
-                    'write': (0.96, 0.04)},
-            True: {'audio': (0.0, 0.04), 'speech': (0.04, 0.46), 'review': (0.50, 0.12),
-                   'write': (0.62, 0.02), 'translate': (0.64, 0.36),
-                   # 번역 전 검토는 번역 시작 자리에, 마무리 단계는 다 찬 막대에서 단계 이름으로 보인다
-                   'pre_review': (0.64, 0.0), 'audit_think': (1.0, 0.0), 'audit': (1.0, 0.0),
-                   'repair': (1.0, 0.0), 'verify': (1.0, 0.0)}}
+# 단계 이름(STAGES·TRANSLATE_PHASES)과 전체 진행률 계산은 job_stages·core.progress에 있다.
 
 
-def overall(stage, fraction, translating):
-    start, width = _WEIGHTS[bool(translating)].get(stage, (0.0, 0.0))
-    return min(1.0, start + width * max(0.0, min(1.0, fraction)))
+def stage_detail(stage, note=''):
+    """서비스의 단계 보고(키, 설명) → 진행 줄 설명('음성 인식 3/5')."""
+    return '%s%s' % (STAGES.get(stage, stage), ' ' + note if note else '')
 
 
 def options_from(prefs, *, language='자동 감지', model=''):
@@ -480,13 +469,19 @@ class SubtitleController:
             len(files), ' → 검수 후 번역' if translate else ''), log=True)
         events = self.services.events
         current = {'file': ''}
+        steps = self._subtitle_steps = StageTracker(review_plan(
+            sync=options is not None, translate=translate is not None,
+            pre_review=bool(translate and translate.pre_review)))
+        self.show_subtitle_steps(steps.snapshot(), '준비 중')
 
         def progress(stage, fraction, note):
-            events.emit('runtime.progress', {'service': 'subtitles', 'fraction': overall(stage, fraction, translate is not None),
+            snap = steps.report(stage, fraction, stage_detail(stage, note))
+            events.emit('runtime.progress', {'service': 'subtitles', 'fraction': snap.overall, 'steps': snap.as_dict(),
                                              'message': '%s기존 자막 검수 · %s' % (current['file'], STAGES.get(stage, stage))})
 
         def on_file(index, count, path):
             current['file'] = ('파일 %d/%d · %s · ' % (index, count, path.name)) if count > 1 else ''
+            steps.item(index, count, path.name)
         stop = lambda: self._subtitle_cancel.is_set() or self.runner.cancel.is_set()
 
         def work():
@@ -503,7 +498,7 @@ class SubtitleController:
 
         def done(batch):
             unlock()
-            self.set_subtitle_progress(1.0, '')
+            self.show_subtitle_steps(steps.finish(), '')
             reports = (['결과 폴더: %s (원본 폴더는 그대로)' % batch.output] if batch.output else [])
             reports += [('■ %s\n' % path.name if len(files) > 1 else '') + review_report(result)
                         for path, result in batch.results]
@@ -762,8 +757,24 @@ class SubtitleController:
     def set_subtitle_progress(self, fraction, note=''):
         if not self.subtitle_progress_row.winfo_manager():
             self.subtitle_progress_row.pack(fill='x')
+        show_steps(self.subtitle_stage_badge, None)
         self.subtitle_progress.set(100.0 * fraction)
         self.subtitle_progress_label.configure(text='%d%%%s' % (100 * fraction, ' · ' + note if note else ''))
+
+    def show_subtitle_steps(self, snapshot, extra=''):
+        """여러 단계 작업의 진행(Snapshot): 막대는 전체 %, 앞에는 '2/7 단계 · 음성 인식'."""
+        if not self.subtitle_progress_row.winfo_manager():
+            self.subtitle_progress_row.pack(fill='x')
+        self.subtitle_progress.set(100.0 * snapshot.overall)
+        self.subtitle_progress_label.configure(text=show_steps(self.subtitle_stage_badge, snapshot, extra))
+
+    def _subtitle_stage(self, key, fraction, detail):
+        """(작업 스레드) 자막 작업 뒤 이어지는 단계(AI 용어 검토)를 같은 진행 줄에 알린다."""
+        steps = getattr(self, '_subtitle_steps', None)
+        if steps is not None:
+            snap = steps.report(key, fraction, detail)
+            self.services.events.emit('runtime.progress', {'service': 'subtitles', 'fraction': snap.overall,
+                                                           'steps': snap.as_dict()})
 
     def subtitle_progress_event(self, data):
         """작업 스레드가 보낸 진행 이벤트(Tk 스레드에서 처리)."""
@@ -776,7 +787,10 @@ class SubtitleController:
         if data.get('message'):
             self.subtitle_say('Working', data['message'])
             self.log('[자막] ' + data['message'])
-        if isinstance(data.get('fraction'), (int, float)):
+        snapshot = Snapshot.of(data.get('steps'))
+        if snapshot is not None:
+            self.show_subtitle_steps(snapshot, data.get('eta', ''))
+        elif isinstance(data.get('fraction'), (int, float)):
             self.set_subtitle_progress(data['fraction'], data.get('eta', ''))
 
     def cancel_subtitles(self):
@@ -829,20 +843,27 @@ class SubtitleController:
         self.subtitle_say('Working', '자막 만들기 시작…', log=True)
         events = self.services.events
         current = {'file': '', 'started': time.monotonic()}
+        auto_review = translate is not None and self.subtitle_auto_term_review.get()
+        steps = self._subtitle_steps = StageTracker(subtitle_plan(
+            translate=translate is not None, pre_review=bool(translate and translate.pre_review),
+            auto_review=auto_review))
+        self.show_subtitle_steps(steps.snapshot(), '준비 중')
 
         def progress(stage, fraction, note):
-            value = overall(stage, fraction, translate is not None)
+            snap = steps.report(stage, fraction, stage_detail(stage, note))
+            value = snap.overall
             elapsed = time.monotonic() - current['started']
             eta = ''
             if 0.05 < value < 1.0 and elapsed > 10:
                 eta = '약 %d분 남음' % max(1, int(elapsed / value * (1 - value) / 60))
             events.emit('runtime.progress', {'service': 'subtitles', 'fraction': value, 'eta': eta,
+                                             'steps': snap.as_dict(),
                                              'message': '%s%s%s' % (current['file'], STAGES.get(stage, stage),
                                                                     ' ' + note if note else '')})
 
         def on_file(index, count, path):
             current['file'] = ('파일 %d/%d · %s · ' % (index, count, path.name)) if count > 1 else ''
-            current['started'] = time.monotonic()
+            steps.item(index, count, path.name)
 
         def on_text(line):
             events.emit('runtime.progress', {'service': 'subtitles', 'line': line})
@@ -852,7 +873,6 @@ class SubtitleController:
         # 화면 값은 작업 스레드가 아니라 여기(화면 스레드)에서 읽어 둔다.
         folder = Path(self.subtitle_path.get().strip())
         translate_dirs = self.subtitle_translate_dirs.get()
-        auto_review = translate is not None and self.subtitle_auto_term_review.get()
         self._subtitle_auto_review = AutoReview()
 
         def work():
@@ -877,7 +897,7 @@ class SubtitleController:
 
         def done(batch):
             unlock()
-            self.set_subtitle_progress(1.0, '파일 %d개' % len(batch.results) if len(files) > 1 else '')
+            self.show_subtitle_steps(steps.finish(), '파일 %d개' % len(batch.results) if len(files) > 1 else '')
             if batch.results:
                 last = batch.results[-1][1]
                 self._subtitle_last_output = getattr(batch, 'output', None) or (last.translated_outputs or last.outputs)[0]
@@ -996,7 +1016,7 @@ class SubtitleController:
         auto = self.auto_review_terms('tools.subtitles', self.subtitle_say,
                                       [item.translated for item in results if item.translated is not None],
                                       lambda changes: self._revise_subtitles(results, changes, stop),
-                                      model=model, stop=stop)
+                                      model=model, stop=stop, stage=self._subtitle_stage)
         self._subtitle_auto_review = auto
         if auto.result is None:
             return batch

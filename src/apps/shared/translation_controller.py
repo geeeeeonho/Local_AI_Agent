@@ -6,14 +6,16 @@ from threading import Event
 from tkinter import filedialog
 from .translation_view import KINDS, STYLES, LANGUAGES as TARGETS
 from services.tools.languages import SOURCE_LABELS as SOURCES
-from .widgets import set_text, set_status, finished_level, watch_text_edits
+from .widgets import set_text, set_status, finished_level, watch_text_edits, show_steps
 from .glossary_editor import AutoReview
 from core.tools.speech import MEDIA
 from services.tools.subtitles import Translate, scan as scan_media
 from services.tools.translation import AUTO_REVIEW_TERMS, ModelServerError, place_as_original
 from core.tools.translation import SUPPORTED
-from .subtitle_controller import (options_from, overall, report_text, friendly as subtitle_error, STAGES,
+from .subtitle_controller import (options_from, stage_detail, report_text, friendly as subtitle_error,
                                   TRANSLATE_PHASES)
+from .job_stages import document_plan, folder_plan, subtitle_plan
+from core.progress import Snapshot, StageTracker
 from .subtitle_view import MEDIA_PATTERN
 
 KIND_NAMES={value:label for label,value in KINDS.items()}
@@ -330,6 +332,12 @@ class TranslationController:
         main_name=self.translation_main_name.get()
         self._translation_kept_original=None
         current={'file':''}
+        auto_review=self.translation_auto_term_review.get()
+        # 폴더는 영상·음성이 있는지 작업 스레드에서 확인한 뒤 단계 목록을 바꾼다(work)
+        steps=self._translation_steps=StageTracker(
+            folder_plan(auto_review=auto_review) if folder_mode else
+            document_plan(pre_review=options['pre_review'],auto_review=auto_review))
+        self.show_translation_steps(steps.snapshot(),'준비 중')
         def progress(n,total):
             # 작업 스레드에서 호출된다. 화면 갱신은 이벤트로 Tk 스레드에 넘긴다.
             now=time.monotonic()
@@ -339,14 +347,20 @@ class TranslationController:
             done_here=n-clock['first']
             if done_here>0 and n<total:
                 eta='약 %s 남음'%_duration((now-clock['start'])/done_here*(total-n))
+            snap=self._translation_steps.report('translate',n/total if total else 0.0,
+                                                current['file'] if folder_mode else '%d/%d 구간'%(n,total))
             self.services.events.emit('runtime.progress',{'service':'translator',
-                'done':n,'total':total,'eta':eta,
+                'done':n,'total':total,'eta':eta,'steps':snap.as_dict(),
                 'message':'%s번역 중: %d/%d 구간%s'%(current['file'] if folder_mode else '',n,total,
                                                      ' · '+eta if eta else '')})
         def on_file(index,count,name):
-            current['file']='파일 %d/%d · %s · '%(index,count,name)
+            current['file']='파일 %d/%d · %s'%(index,count,name)
+            if name.startswith(('자막 만들기 · ','음성 인식 · ')):     # 폴더 안 영상·음성을 먼저 자막으로
+                snap=self._translation_steps.report('media',max(0,index-1)/count if count else 0.0,current['file'])
+                self.services.events.emit('runtime.progress',{'service':'translator','steps':snap.as_dict(),
+                                                              'message':current['file']+'...'})
+            current['file']+=' · '
         translate_dirs=self.translation_translate_dirs.get()   # 화면 값은 화면 스레드에서 읽어 둔다
-        auto_review=self.translation_auto_term_review.get()
         self._translation_auto_review=AutoReview()
         def work():
             stop=lambda:self._translation_cancel.is_set() or self.runner.cancel.is_set()
@@ -354,11 +368,12 @@ class TranslationController:
                 folder_options=dict(options)
                 folder_options.pop('path');output_dir=folder_options.pop('output_path')
                 folder_options['translate_dirs']=translate_dirs
+                media=self._folder_media(options['source_language'],main_name)
+                if media is not None and scan_media(path):
+                    self._translation_steps=StageTracker(folder_plan(media=True,auto_review=auto_review))
                 result=self.services.translator.translate_folder(
                     path,output_dir=output_dir,progress=progress,on_file=on_file,cancelled=stop,
-                    shared_context=shared_context,
-                    media=self._folder_media(options['source_language'],main_name),
-                    **folder_options)
+                    shared_context=shared_context,media=media,**folder_options)
                 return self._auto_review_translation('folder',result,options['model'],stop) if auto_review else result
             result=self.services.translator.translate_file(**options,progress=progress,cancelled=stop)
             # 이름을 번역하면 결과는 새 이름으로 원본 옆에 두고, 원본 이름은 바꾸지 않는다.
@@ -374,7 +389,7 @@ class TranslationController:
         def done(result):
             if folder_mode:
                 return folder_finished(result)
-            self.set_translation_progress(result.count,result.count,'')
+            self.show_translation_steps(self._translation_steps.finish(),'%d구간'%result.count)
             unlock()
             kept=result.kept_lines
             kept_note=(' · 원문 유지 %d줄(%s%s)'%(len(kept),', '.join(map(str,kept[:8])),
@@ -407,7 +422,7 @@ class TranslationController:
             self.translation_tabs.select(1)
         def folder_finished(result):
             files=len(result.translated)+len(result.skipped)+len(result.failed)
-            self.set_translation_progress(files,max(files,1),'파일 %d개'%files)
+            self.show_translation_steps(self._translation_steps.finish(),'파일 %d개'%files)
             unlock()
             review=sum(len(r.review_lines) for _,r in result.translated)
             kept=sum(len(r.kept_lines) for _,r in result.translated)
@@ -521,12 +536,15 @@ class TranslationController:
         self.translation_say('Working','자막을 만든 뒤 번역합니다...',log=True)
         self.set_translation_progress(0,100,'준비 중')
         events=self.services.events
-        def progress(stage,fraction,note):
-            value=overall(stage,fraction,True)
-            events.emit('runtime.progress',{'service':'translator','done':int(value*1000),'total':1000,
-                        'message':'%s%s'%(STAGES.get(stage,stage),' '+note if note else '')})
-        stop=lambda:self._translation_cancel.is_set() or self.runner.cancel.is_set()
         auto_review=self.translation_auto_term_review.get()
+        steps=self._translation_steps=StageTracker(subtitle_plan(translate=True,pre_review=options['pre_review'],
+                                                                  auto_review=auto_review))
+        self.show_translation_steps(steps.snapshot(),'준비 중')
+        def progress(stage,fraction,note):
+            snap=steps.report(stage,fraction,stage_detail(stage,note))
+            events.emit('runtime.progress',{'service':'translator','done':int(snap.overall*1000),'total':1000,
+                        'steps':snap.as_dict(),'message':stage_detail(stage,note)})
+        stop=lambda:self._translation_cancel.is_set() or self.runner.cancel.is_set()
         self._translation_auto_review=AutoReview()
         def work():
             prefs=self.services.settings.subtitle_preferences()
@@ -549,7 +567,7 @@ class TranslationController:
             self.root.after_idle(self.update_translation_destination)
         def done(result):
             unlock()
-            self.set_translation_progress(100,100,'')
+            self.show_translation_steps(steps.finish())
             outputs=result.translated_outputs or result.outputs
             self._translation_last_output=outputs[0]
             self.translation_open_button.configure(state='normal')
@@ -637,7 +655,10 @@ class TranslationController:
     def _translation_phase(self,key,done,total):
         """(작업 스레드) 구간 번역 밖의 단계(번역 전 용어 검토·마무리 검수 등)를 상태 줄과 진행 막대 옆에 알린다."""
         label=TRANSLATE_PHASES.get(key,key)+(' %d/%d'%(done,total) if total else '')
+        steps=getattr(self,'_translation_steps',None)
+        snap=steps.report(key,done/total if total else None,label) if steps is not None else None
         self.services.events.emit('runtime.progress',{'service':'translator','phase':label,
+            **({'steps':snap.as_dict()} if snap is not None else {}),
             'message':label+(' · 추론 모드라 줄마다 시간이 걸립니다' if key in ('pre_review','audit_think') else '')+'...'})
 
     def _revise_translation(self,kind,result,changes,stop):
@@ -662,16 +683,26 @@ class TranslationController:
         auto=self.auto_review_terms('tools.translate',self.translation_say,
                                     translation_results(kind,result)+([result] if kind=='folder' else []),
                                     lambda changes:self._revise_translation(kind,result,changes,stop),
-                                    model=model,stop=stop)
+                                    model=model,stop=stop,stage=self._translation_stage)
         self._translation_auto_review=auto
         return auto.result if auto.result is not None else result
 
-    def auto_review_terms(self,key,say,translations,revise,*,model,stop):
+    def _translation_stage(self,key,fraction,detail):
+        """(작업 스레드) 번역 뒤 이어지는 단계(AI 용어 검토)를 번역 진행 줄에 알린다."""
+        steps=getattr(self,'_translation_steps',None)
+        if steps is not None:
+            snap=steps.report(key,fraction,detail)
+            self.services.events.emit('runtime.progress',{'service':'translator','steps':snap.as_dict()})
+
+    def auto_review_terms(self,key,say,translations,revise,*,model,stop,stage=None):
         """(작업 스레드) 번역에 이어 같은 작업 안에서 용어 사전을 추론 모델로 검토하고, 제안을 바로 적용한다.
 
         translations: 검토할 번역 Result들, revise(바뀐 용어)→새 결과. 번역 전에 이미 검토한 용어(계획 단계
         용어, Result.pre_review)는 다시 묻지 않고, 번역하며 새로 정한 용어만 검토한다. 번역은 이미 끝나
-        저장됐으므로 검토가 실패하거나 취소돼도 번역 결과는 그대로 쓴다(AutoReview.result가 None이면 바뀐 것 없음)."""
+        저장됐으므로 검토가 실패하거나 취소돼도 번역 결과는 그대로 쓴다(AutoReview.result가 None이면 바뀐 것 없음).
+        stage(키, 0~1, 설명): 진행 줄의 'AI 용어 검토' 단계를 알릴 곳(job_stages.TERM_REVIEW). 검토가 단계의
+        앞 70%, 제안 적용(그 용어가 든 줄만 다시 번역)이 나머지다."""
+        stage=stage or (lambda key,fraction,detail:None)
         pre={}
         for item in translations:
             pre.update((advice.source,advice) for advice in getattr(item,'pre_review',()) or ())
@@ -689,7 +720,9 @@ class TranslationController:
         events=self.services.events
         events.emit('runtime.progress',{'service':'glossary-review','key':key,
                     'message':'번역 완료 · AI 용어 검토 중(용어 %d개, 추론 모드)...'%min(len(terms),AUTO_REVIEW_TERMS)})
+        stage('term_review',0.0,'용어 %d개 · 추론 모드'%min(len(terms),AUTO_REVIEW_TERMS))
         def progress(done,total):
+            stage('term_review',0.7*done/total if total else 0.0,'용어 %d/%d개'%(done,total))
             events.emit('runtime.progress',{'service':'glossary-review','key':key,
                         'message':'번역 완료 · AI 용어 검토 중 · %d/%d개...'%(done,total)})
         advice=()
@@ -700,6 +733,7 @@ class TranslationController:
                 return AutoReview(pre=pre)
             events.emit('runtime.progress',{'service':'glossary-review','key':key,
                         'message':'AI 제안 %d개 적용 중 · 그 용어가 든 줄만 다시 번역합니다...'%len(advice)})
+            stage('term_apply',0.7,'제안 %d개 적용 · 그 용어가 든 줄만 다시 번역'%len(advice))
             return AutoReview(revise({item.source:item.suggestion for item in advice}),tuple(advice),pre=pre)
         except Exception as exc:          # 취소 포함: 번역 결과는 살린다
             return AutoReview(None,tuple(advice),exc,pre=pre)
@@ -765,9 +799,17 @@ class TranslationController:
         self.translation_glossary_text.insert('1.0','\n'.join(kept))
         self.schedule_translation_save()
 
+    def show_translation_steps(self,snapshot,extra=''):
+        """여러 단계 작업의 진행(Snapshot): 막대는 전체 %, 앞에는 '2/4 단계 · 구간 번역'."""
+        if not self.translation_progress_row.winfo_manager():
+            self.translation_progress_row.pack(fill='x')
+        self.translation_progress.set(100.0*snapshot.overall)
+        self.translation_progress_label.configure(text=show_steps(self.translation_stage_badge,snapshot,extra))
+
     def set_translation_progress(self,done,total,note=''):
         if not self.translation_progress_row.winfo_manager():
             self.translation_progress_row.pack(fill='x')
+        show_steps(self.translation_stage_badge,None)
         percent=100.0*done/total if total else 0.0
         self.translation_progress.set(percent)
         text='%d%% · %d/%d'%(percent,done,total) if total else ''
