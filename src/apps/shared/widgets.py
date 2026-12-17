@@ -160,6 +160,30 @@ def status_line(parent, variable, *, side='top'):
     return label
 
 
+def stage_badge(row):
+    """진행 줄 맨 앞에 붙는 단계 표시('파일 2/5 · 2/4 단계 · 구간 번역'). show_steps가 채우고 숨긴다."""
+    return ttk.Label(row, text='', style='Stage.TLabel')
+
+
+def show_steps(badge, snapshot, extra=''):
+    """여러 단계 작업의 진행(core.progress.Snapshot)을 진행 줄에 그린다.
+
+    badge(stage_badge)에는 단계 번호·이름, 돌려주는 글은 막대 옆 설명('전체 41% · 45/120 구간 · 약 3분 남음')이다.
+    막대 값(전체 %)은 부르는 쪽이 snapshot.overall로 맞춘다(화면마다 막대 변수가 달라서).
+    snapshot이 None이면 단계 표시를 숨기고 빈 글을 돌려준다(단계가 없는 예전 진행 표시)."""
+    if snapshot is None:
+        if badge.winfo_manager():
+            badge.pack_forget()
+        return ''
+    badge.configure(text=snapshot.headline())
+    if not badge.winfo_manager():
+        others = [child for child in badge.master.pack_slaves() if child is not badge]
+        badge.pack(side='left', padx=(0, 8), **({'before': others[0]} if others else {}))
+    parts = ['전체 %d%%' % snapshot.percent, snapshot.detail_text(), extra]
+    text = ' · '.join(part for part in parts if part)
+    return text if len(text) <= 90 else text[:89] + '…'     # 긴 파일 이름이 막대를 밀어내지 않게
+
+
 def finished_level(state, level='info'):
     """상태 줄을 'Ready'로 바꾸며 기록에도 남기는 말은 사용자가 시작한 작업이 끝났다는 뜻이다.
     오류·경고로 지정한 줄은 그대로 두고, 나머지는 기록에서 성공색('success')으로 보이게 한다."""

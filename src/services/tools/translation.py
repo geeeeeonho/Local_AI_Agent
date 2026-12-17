@@ -925,7 +925,7 @@ def _clean_single(source, answer):
 
 
 # 구간 번역 밖에서 시간이 드는 단계(translate_file의 phase 키). 화면 이름은 앱이 붙인다.
-PHASES = ('pre_review','audit_think','audit','repair','verify')
+PHASES = ('pre_review','audit_think','audit','repair','verify','prepare')   # prepare: 폴더 번역만
 AUDIT_THINK_LIMIT = 24     # 검수에서 추론으로 다시 번역하는 줄 수(작업마다). 넘는 줄은 예전처럼 추론 없이
 AUDIT_THINK_MAX = 64       # 긴 문서도 이 이상은 추론하지 않는다(추론 요청은 이 수의 1/4번 이하)
 
@@ -2545,6 +2545,8 @@ class TranslationService:
         # pre/reviewed: 번역 전 폴더 용어 검토 결과(_translate_plan이 파일과 결과에 넘긴다)
         point=None;folder_memory=None;carry={'rolling':'','tail':(),'pre':(),'reviewed':frozenset()}
         if shared_context and any(size for _path,size,error in plan if not error):
+            if options.get('phase'):        # 폴더 요약·용어 준비: 파일 번역 전 단계로 화면에 보인다
+                options['phase']('prepare',0,0)
             _key,point,folder_memory=self._folder_memory(folder,output,plan,options,cancelled,labels)
             carry['rolling']=folder_memory.rolling
             if options.get('pre_review'):

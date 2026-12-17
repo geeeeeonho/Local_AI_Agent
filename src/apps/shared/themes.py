@@ -324,6 +324,8 @@ class ThemeController:
                   background=[('active',p.hover)],foreground=[('active',p.fg)])
         style.configure('Alert.TLabel', foreground=p.danger)
         style.configure('Success.TLabel', foreground=p.success, font=('Segoe UI', 9, 'bold'))
+        # 긴 작업의 '2/4 단계 · 구간 번역': 진행 막대 앞에서 지금 단계를 한눈에
+        style.configure('Stage.TLabel', foreground=p.info, font=('Segoe UI', 9, 'bold'))
         # A readiness line has three states and they have to be told apart at a
         # glance; "the button is no longer greyed out" is not a signal anyone
         # notices while looking at a log.

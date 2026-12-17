@@ -9,7 +9,7 @@ from tkinter import ttk
 from core.tools import speech
 from services.tools.languages import SOURCE_LABELS, TARGET_LABELS
 from .translation_view import STYLES
-from .widgets import FoldGroup, ScrollArea, SideBySide, note, set_text, status_line, text_box, wrap_to_parent
+from .widgets import FoldGroup, ScrollArea, SideBySide, note, set_text, status_line, text_box, wrap_to_parent, stage_badge
 from .glossary_editor import GlossaryEditor
 
 FORMATS = {'SRT (가장 널리 쓰임)': ('srt',), 'WebVTT (웹·유튜브)': ('vtt',), 'SRT + WebVTT': ('srt', 'vtt')}
@@ -70,6 +70,7 @@ def build(parent, w, toolbar=None):
     w.subtitle_status_label = status_line(header, w.subtitle_status)
     bar = ttk.Frame(header)
     w.subtitle_progress_row = bar
+    w.subtitle_stage_badge = stage_badge(bar)
     ttk.Progressbar(bar, variable=w.subtitle_progress, maximum=100, mode='determinate').pack(
         side='left', fill='x', expand=True)
     w.subtitle_progress_label = ttk.Label(bar, text='', style='Muted.TLabel')

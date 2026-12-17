@@ -867,3 +867,22 @@ def test_gpu_inspector_does_not_double_count_loaded_model(ui):
     assert float(w.gpu_bars['used'][0]['value']) == float(
         w.gpu_bars['projected'][0]['value'])
     assert '중복 합산하지 않습니다' in w.gpu_fit_note.get()
+
+
+def test_apply_shows_its_step_and_overall_progress(ui):
+    """설치·삭제를 함께 적용하면 진행 줄 앞에 '몇 번째 단계 · 단계 이름', 막대는 전체 진행률."""
+    w, svc, backend = ui
+    tag = store_model(svc)
+    open_models(w)
+    w.set_selection('none')
+    wanted = sorted(w.choice_vars)[0]
+    w.choice_vars[wanted].set(True)
+    w.apply_selection()
+    w.apply_selection()
+    assert w.model_stage_badge.winfo_manager()
+    assert w.model_stage_badge.cget('text') == '1/3 단계 · Ollama 준비'
+    pump(w, lambda: not w.runner.busy('models.apply') and w._model_steps is None, timeout=5)
+    assert ('remove', tag) in backend.calls and ('pull', wanted) in backend.calls
+    assert w.model_stage_badge.cget('text') == '3/3 단계 · 모델 받기'
+    assert w.model_progress_text.get().startswith('완료 · 설치 1 · 삭제 1')
+    assert float(w.model_progress['value']) == 100.0
