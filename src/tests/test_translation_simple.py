@@ -535,3 +535,18 @@ class FinalReviewTests(unittest.TestCase):
     def test_greek_symbols_in_the_source_are_not_leftovers(self):
         from services.tools.languages import check_output
         check_output('采用α分支，σ为0.004。', 'α 분기를 쓰고 σ는 0.004이다.', 'Simplified Chinese', 'Korean')
+
+
+class FigurativeGuideTests(unittest.TestCase):
+    """은어·관용구·비유: 뜻만 풀어 쓰지 않고 말투와 이미지를 살리라는 지침이 번역 지시문에 들어간다."""
+
+    def test_guide_keeps_imagery_and_slang_register(self):
+        from services.tools.languages import build_guide
+        guide = build_guide('Japanese', 'Korean')
+        for phrase in ('idioms', 'metaphors', 'slang', '의성어'):
+            self.assertIn(phrase, guide)
+
+    def test_novel_dialogue_keeps_voice_like_scripts(self):
+        from services.tools.translation import CONTEXT, _SPOKEN
+        self.assertIn(_SPOKEN, CONTEXT['novel'])
+        self.assertIn(_SPOKEN, CONTEXT['script'])

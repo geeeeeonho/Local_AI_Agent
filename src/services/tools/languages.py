@@ -155,7 +155,9 @@ _ROMANIZATION = ('Hepburn for Japanese, Hanyu Pinyin for Chinese, Revised Romani
 SOURCE_NOTES = {
     'Japanese': ('Japanese source: names by Japanese reading; words with several readings '
                  '(一日, 上手, 人気, 今日) by context; らしい/そうだ/って mark hearsay, ようだ/みたい a guess; '
-                 'katakana loanwords by meaning in context; casual vs です/ます speech per speaker.'),
+                 'katakana loanwords by meaning in context; casual vs です/ます speech per speaker; '
+                 'onomatopoeia/mimetic words (擬音語・擬態語) and character speech styles (役割語 endings such '
+                 'as ～ですわ, ～じゃ, ～っす) carry tone and personality.'),
     'Simplified Chinese': ('Chinese source: translate chengyu and idioms by meaning; respect aspect '
                            '(了/过/着) and measure words; names by Mandarin pronunciation unless the target '
                            'has an established form.'),
@@ -202,7 +204,9 @@ PAIR_NOTES = {
         'never the Korean reading of the kanji; if the Korean Sino reading is a homonym of a different word, '
         'use the Korean word for the intended meaning (勉強→공부, not 면강); idioms by meaning '
         '(腹が立つ→화가 나다); hearsay らしい/そうだ/って→"~래/~라고 하더라", guess ようだ/みたい→"~것 같다"; '
-        'loanwords by context (マンション→아파트); natural collocations (電話をかける→전화를 걸다).'),
+        'loanwords by context (マンション→아파트); natural collocations (電話をかける→전화를 걸다); '
+        'onomatopoeia and mimetic words as Korean 의성어·의태어 (ドキドキ→두근두근), not transliterated; '
+        'character speech styles by an equivalent Korean speech style.'),
     ('Simplified Chinese', 'Korean'): (
         'Chinese→Korean: historical/conventional names may use the Korean Sino reading, modern names use '
         'Mandarin pronunciation in Hangul; chengyu by meaning.'),
@@ -225,7 +229,10 @@ def build_guide(source_name, target_name, classical=False):
     parts.append(
         'General rules: write person/place names in the target script by their original pronunciation '
         '(romanization: %s); never translate the meaning of a name. Translate idioms and set phrases by '
-        'meaning, not word by word. Keep numbers and their units exactly; change only formatting. Resolve '
+        'meaning, not word by word, preferably with a target idiom of the same tone. Keep the author\'s own '
+        'metaphors, similes and imagery as images; rephrase one only if it would be unclear in the target. '
+        'Render slang, puns, sound words and catchphrases with target expressions of the same register and '
+        'effect. Keep numbers and their units exactly; change only formatting. Resolve '
         'words with several meanings from context. Keep each speaker\'s register consistent. Output only %s: '
         'leave no source-language words or script and do not mix in other languages.'
         % (_ROMANIZATION, target_name))
