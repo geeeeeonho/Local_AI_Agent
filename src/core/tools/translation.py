@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import bilingual, encodings, markup, xlsx
@@ -224,6 +224,10 @@ class Segment:
     # CSV/TSV 칸: 구분자(쓸 때 필요한 만큼 따옴표로 감싼다)와 원래 따옴표로 감싸져 있었는지
     cell: str = ''
     quoted: bool = False
+    # 구조상 대사 흐름: (무리, 순번). 무리가 같고 순번이 하나 차이인 이웃 구간은 한 문장이 이어질 수
+    # 있다(RPG Maker 한 메시지 창의 401 줄들, 대사 객체 배열의 같은 칸, 표의 같은 열·같은 화자 줄).
+    # 무리의 첫 값이 STRONG_ONLY_FLOW면 쉼표·소문자 시작처럼 분명한 신호가 있을 때만 잇는다.
+    flow: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -242,6 +246,12 @@ class Piece:
     segment_index: int
     text: str
     after: str
+    # 문장이 joins만큼 뒤의 단위로 이어진다 / joined만큼 앞의 단위에서 이어져 온다(0이면 없음, 대개 1).
+    # following: 이어지는 단위의 글(보호 토큰은 뺀 문맥용). 줄 구조는 그대로 두고 번역 때 문맥으로만
+    # 쓴다(continuations).
+    joins: int = 0
+    joined: int = 0
+    following: str = ''
 
 
 def detect(source: str, suffix: str) -> str:
@@ -459,6 +469,8 @@ class _JSON:
         self.target = target      # 번역 언어 코드: {"jp": …, "ko": ""} 에서 채울 칸을 고른다
         self.labels = []          # 객체마다 이름표(name/title/displayName) — 안쪽 문장의 소속 문맥
         self.speaker = ''         # RPG Maker: 직전 101(대화 시작)의 화자
+        self.message, self.line = 0, 0   # RPG Maker: 메시지 창 번호와 그 안의 줄 번호(401·405)
+        self.element = None       # 지금 읽는 값이 배열의 몇 번째 원소인가: (배열 위치, 순번)
 
     def space(self, pos):
         while pos < len(self.source) and self.source[pos].isspace():
@@ -468,6 +480,7 @@ class _JSON:
     def value(self, pos, key=''):
         pos = self.space(pos)
         source = self.source
+        element, self.element = self.element, None
         if source[pos] == '{':
             start = pos
             pos = self.space(pos + 1)
@@ -500,6 +513,7 @@ class _JSON:
             self.labels.pop()
             if parameters is not None and code is not None:
                 self.filter_command(code, parameters)
+                self.message_flow(code, parameters)
                 if code == 101:            # 대화 시작: 이후 401 대사의 화자(MZ 이름 칸, 없으면 첫 값)
                     values = json.loads(source[start:pos + 1]).get('parameters') or []
                     names = [v for v in (values[4:5] + values[:1]) if isinstance(v, str) and v.strip()]
@@ -508,10 +522,15 @@ class _JSON:
                     self.speaker = ""
             if len(fields) >= 2:
                 self.pair(fields, first)
+            if element is not None and code is None:
+                self.object_flow(fields, first, element)
             return pos + 1
         if source[pos] == '[':
+            array, index = pos, 0
             pos = self.space(pos + 1)
             while source[pos] != ']':
+                self.element = (array, index)
+                index += 1
                 pos = self.value(pos, key)
                 pos = self.space(pos)
                 if source[pos] != ',':
@@ -521,8 +540,11 @@ class _JSON:
         literal, end = self.decoder.raw_decode(source, pos)
         if isinstance(literal, str) and not _json_skip(key, literal):
             section = next((label for label in reversed(self.labels) if label and label != literal), '')
+            # 문자열 배열의 이웃 원소({"lines": ["…if he", "came back…"]}). 선택지·태그 목록일 수도 있어
+            # 분명한 신호가 있을 때만 잇는다. RPG Maker 명령 인자는 message_flow가 다시 정한다.
+            flow = ((STRONG_ONLY_FLOW, element[0], key), element[1]) if element and key != 'parameters' else None
             self.result.append(Segment(pos, end, literal, True, self.speaker if key == 'parameters' else '',
-                                       section))
+                                       section, flow=flow))
             if len(self.result) > MAX_SEGMENTS:
                 raise ValueError('Document contains too many JSON string values')
         return end
@@ -589,6 +611,40 @@ class _JSON:
             pos = self.space(pos + 1)
         return pos + 1, spans
 
+    def message_flow(self, code, spans):
+        """RPG Maker: 한 메시지 창(101 뒤의 401 줄들, 105 뒤의 405 줄들)의 줄을 한 흐름으로 묶는다.
+        다른 명령이 끼면 흐름이 끊긴다. 선택지(102) 같은 다른 명령의 문자열은 흐름에 넣지 않는다."""
+        if code in (401, 405):
+            flow = ('message', self.message)
+            for _index, begin, end in spans:
+                for number in range(begin, min(end, len(self.result))):
+                    self.result[number] = replace(self.result[number], flow=(flow, self.line))
+                    self.line += 1
+            return
+        self.message, self.line = self.message + 1, 0
+        for _index, begin, end in spans:
+            for number in range(begin, min(end, len(self.result))):
+                if self.result[number].flow is not None:
+                    self.result[number] = replace(self.result[number], flow=None)
+
+    def object_flow(self, fields, first, element):
+        """대사 객체 배열([{"speaker": "A", "text": "…"}, …]): 이웃 객체의 같은 문자열 칸은 같은 화자일 때
+        한 흐름이다. 이름표 칸(name·title …)은 흐름이 아니다."""
+        source = self.source
+        speaker = ''
+        for name, start, end, _begin, _end in fields:
+            if source[start] == '"' and bilingual.classify(name).speaker:
+                value = json.loads(source[start:end])
+                speaker = value.strip()[:40] if isinstance(value, str) else ''
+                break
+        for number in range(first, len(self.result)):
+            item = self.result[number]
+            for name, start, end, _begin, _end in fields:
+                if start <= item.start < end and name not in LABEL_KEYS and \
+                        (source[start] == '"' or source.startswith('null', start)):
+                    self.result[number] = replace(item, flow=(('object', element[0], name, speaker), element[1]))
+                    break
+
     def filter_command(self, code, spans):
         """RPG Maker 이벤트 명령이면 화면 문장 위치만 남기고 나머지 구간은 번역 대상에서 뺀다."""
         allowed = RPG_TEXT_COMMANDS.get(code, ())
@@ -634,7 +690,9 @@ def prepare(source: str, suffix: str, *, kind='auto', stage=False, target: str =
             sep, fills = bilingual.csv_fills(text, suffix, target=target, key_skip=_key_skip,
                                              value_skip=_value_skip, sep=sep)
             segments += [Segment(offset + fill.start, offset + fill.end, fill.text, speaker=fill.speaker,
-                                 replaces=fill.replaces, cell=sep, quoted=fill.quoted) for fill in fills]
+                                 replaces=fill.replaces, cell=sep, quoted=fill.quoted,
+                                 flow=((offset,) + fill.flow[:1], fill.flow[1]) if fill.flow else None)
+                         for fill in fills]
             if len(segments) > MAX_SEGMENTS:
                 raise ValueError('Document contains too many table cells to translate')
     else:
@@ -642,6 +700,160 @@ def prepare(source: str, suffix: str, *, kind='auto', stage=False, target: str =
         segments = _plain(source, suffix, stage, selected, labels)
         return Document(source, suffix, detected, selected, tuple(segments), tuple(labels))
     return Document(source, suffix, detected, selected, tuple(segments))
+
+
+# ── 이어지는 대사 ──
+# 자막 큐·대본 줄·게임 메시지 창 줄은 구조를 지키려 한 줄씩 번역하지만, 한 문장이 여러 줄에 걸친 경우가
+# 많다('I told him that if he' / 'came back, I'd leave.'). 그런 줄은 따로 옮기면 어순이 다른 언어에서
+# 어색하게 끊긴다. 구조상 이웃(같은 문단·큐·메시지 창·대사 흐름)이면서 문장이 끝나지 않은 줄을 찾아
+# 번역 때 '다음 줄로 이어짐'을 알린다. 줄 구조(줄 수·칸·큐)는 그대로이고 문맥만 더한다.
+STRONG_ONLY_FLOW = 'list'
+_CLOSERS = '.!?\u3002\uff01\uff1f\u203c\u2049\u266a\u266b~\uff5e\u300d\u300f\u201d"\u2019\')\uff09]\u3011\u3009\u300b'
+_JOINERS = ',\uff0c\u3001;\uff1b'
+_TRAILERS = ('...', '\u2026', '\u2025', '\u2014', '\u2013', '--', '-')
+_DIALOGUE_DASH = re.compile(r'[-\u2013\u2014]\s')
+_LINE_BREAK = re.compile(r'\r\n|\n|\r')
+
+
+def _bare(text: str) -> str:
+    """앞뒤 공백과 보호 토큰(제어 코드 자리)을 뺀 글: 문장이 어떻게 끝나고 시작하는지 볼 때 쓴다."""
+    return PROTECTED_TOKEN.sub(' ', text).strip()
+
+
+def _wordy(text: str) -> bool:
+    """문장 조각일 만한 길이인가(낱말 둘 이상 또는 한중일 글자 넷 이상). 'Sword'·'Options' 같은 이름은 아니다."""
+    return len(text.split()) >= 2 or len(re.findall('[' + _WIDE + ']', text)) >= 4
+
+
+def _ending(text: str) -> str:
+    """'close'(끝맺음·닫는 인용), 'join'(쉼표·읽점), 'trail'(말줄임·줄표), 'label'(쌍점), 'open'(기호 없음)."""
+    if text.endswith(_TRAILERS):
+        return 'trail'
+    if text[-1] in _JOINERS:
+        return 'join'
+    if text[-1] in ':\uff1a':
+        return 'label'
+    return 'close' if text[-1] in _CLOSERS else 'open'
+
+
+def _runs_on(text: str, following: str, weak: bool) -> bool:
+    """text 다음에 following이 오면 한 문장이 이어지는가(문장부호·대소문자로만 판단, 낱말 목록 없음).
+    weak: 끝맺음 기호 없이 끝난 것만으로도 이어진다고 볼 수 있는가(글쓴이가 문장 끝에 기호를 찍는 흐름)."""
+    end, start = _bare(text), _bare(following)
+    if not end or not start or _DIALOGUE_DASH.match(start) or SPEAKER.match(start):
+        return False                  # '- 응.'처럼 줄표로 시작하거나 'Author: …'처럼 이름표가 붙은 줄은 새 말이다
+    kind = _ending(end)
+    lower = start[0].isalpha() and start[0].islower()
+    resumed = start.startswith(('...', '\u2026', '\u2025'))
+    if kind == 'join':
+        return True
+    if kind == 'trail':
+        return lower or resumed       # 'I was going to...' / '...say it.' — 말줄임 뒤 대문자면 말이 끊긴 것
+    if kind != 'open':
+        return False
+    if lower or resumed:
+        return True
+    # 대본의 인물 이름·장면 제목('STEEL', 'INT. HOUSE - DAY') 뒤의 보통 대사 줄은 이어지는 문장이 아니다.
+    # 둘 다 대문자인 줄('CE FILM RELATE DES ÉVÉNEMENTS' / 'QUI ONT EXISTÉ.')은 이어질 수 있다.
+    return weak and _wordy(end) and not (_shouting(end) and not _shouting(start))
+
+
+def _shouting(text: str) -> bool:
+    letters = [char for char in text if char.isalpha()]
+    return len(letters) >= 2 and all(char.isupper() for char in letters)
+
+
+def _plain_links(doc: Document) -> dict[int, tuple[int, bool, bool]]:
+    """줄 단위 문서: {구간 i: (i + 1, 빈틈 없이 붙은 줄인가, 약한 신호도 쓰는가)} — i와 i+1이 이웃인 경우만.
+    같은 문단의 다음 줄(빈 줄·화자 이름표·목록 기호·제목·지문 없이 바로 이어진 줄)과,
+    자막이면 다음 큐(사이에 빈 줄·큐 번호·시간 줄만 있는 경우)가 이웃이다."""
+    source, segments = doc.source, doc.segments
+    subtitle = doc.suffix in ('.srt', '.vtt') or doc.selected == 'subtitle'
+    links = {}
+    for index in range(len(segments) - 1):
+        current, following = segments[index], segments[index + 1]
+        lines = _LINE_BREAK.split(source[current.end:following.start])
+        if len(lines) < 2 or lines[0].strip():
+            continue                  # 같은 줄의 다음 칸(표) 또는 지문 괄호 ']' 같은 뒷부분이 있다
+        line_start = max(source.rfind('\n', 0, current.start), source.rfind('\r', 0, current.start)) + 1
+        if MARKDOWN_HEADING.match(source[line_start:current.start]):
+            continue
+        lead, cue = lines[-1], False
+        timecode = TIMECODE_PREFIX.match(lead)
+        if timecode:
+            lead, cue = lead[timecode.end():], True
+        if not re.fullmatch(r'[\s>]*', lead):
+            continue                  # 다음 줄 앞에 화자 이름표·목록 기호·지문 괄호가 있다
+        middle = lines[1:-1]
+        if middle:
+            if not subtitle or not any(TIMESTAMP.match(line) for line in middle):
+                continue              # 빈 줄(문단 나눔)이나 건너뛴 줄(지문·코드)이 사이에 있다
+            boundary = all(not line.strip() or line.strip().isdecimal() or TIMESTAMP.match(line) or
+                           (doc.suffix == '.vtt' and number + 1 < len(middle) and TIMESTAMP.match(middle[number + 1]))
+                           for number, line in enumerate(middle))
+            if not boundary:
+                continue
+            cue = True
+        links[index] = (index + 1, not (cue and subtitle), True)
+    return links
+
+
+FLOW_LOOKAHEAD = 8   # 대사 객체의 다른 칸(화자 이름 값 등)이 사이에 끼어도 다음 대사를 찾는 거리
+
+
+def _flow_links(doc: Document) -> dict[int, tuple[int, bool, bool]]:
+    """구조에서 정한 흐름(JSON·표): {구간 i: (j, True, 약한 신호도 쓰는가)} — j는 무리가 같고 순번이 하나
+    뒤인 구간. 대사 객체의 화자 이름 값처럼 다른 칸이 사이에 낄 수 있어 몇 구간 앞까지 찾는다."""
+    links, segments = {}, doc.segments
+    for index, segment in enumerate(segments):
+        if not segment.flow:
+            continue
+        for later in range(index + 1, min(len(segments), index + 1 + FLOW_LOOKAHEAD)):
+            flow = segments[later].flow
+            if flow and flow[0] == segment.flow[0]:
+                if flow[1] == segment.flow[1] + 1:
+                    links[index] = (later, True, segment.flow[0][0] != STRONG_ONLY_FLOW)
+                break
+    return links
+
+
+def continuations(doc: Document, units) -> dict[int, int]:
+    """번역 단위(Piece) 가운데 문장이 다른 단위로 이어지는 것: {단위 번호: 이어지는 단위 번호}.
+    이어지는 단위는 대개 바로 다음 단위이고, 대사 객체에서는 화자 이름 값 같은 단위를 건너뛸 수 있다.
+
+    구조상 이웃이어야 한다: 한 구간 안에서 줄바꿈 하나로 나뉜 단위(빈 줄은 문단 나눔), 길이 때문에 나뉜
+    단위, 그리고 이웃 구간(_plain_links·_flow_links). 그다음 문장부호로 판단한다(_runs_on).
+    끝맺음 기호 없이 끝난 줄을 이어지는 줄로 보는 것은 빈틈 없이 붙은 줄 묶음(문단·메시지 창·한 큐)
+    안에서, 그 묶음의 마지막 줄이 끝맺음 기호로 끝날 때(글쓴이가 문장 끝에 기호를 찍는다)뿐이다.
+    가사·안내문처럼 줄마다 기호 없이 끊어 쓴 묶음, 일본어 자막처럼 기호를 거의 안 쓰는 글, 그리고 큐와
+    큐 사이(제목 카드·화면 전환에서 끊기는 일이 많다)는 쉼표·소문자 시작 같은 분명한 신호만 쓴다."""
+    if doc.suffix in MARKUP:
+        return {}                     # HTML·전자책은 블록 하나가 이미 한 구간(줄바꿈을 이어 붙였다)
+    segment_links = _flow_links(doc) if doc.suffix == '.json' or doc.suffix in TABLES else _plain_links(doc)
+    first = {}
+    for number, unit in enumerate(units):
+        first.setdefault(unit.segment_index, number)
+    neighbours = {}                   # {단위: (다음 단위, 빈틈 없이 붙었나, 약한 신호도 쓰나)}
+    for number, unit in enumerate(units):
+        if number + 1 < len(units) and units[number + 1].segment_index == unit.segment_index:
+            breaks = unit.after.count('\n') + unit.after.count('\r') - unit.after.count('\r\n')
+            if breaks <= 1:
+                neighbours[number] = (number + 1, True, True)
+        elif unit.segment_index in segment_links:
+            later, tight, weak = segment_links[unit.segment_index]
+            if later in first:
+                neighbours[number] = (first[later], tight, weak)
+    # 묶음의 끝(빈틈 없이 붙은 다음 줄이 없는 단위)이 끝맺음 기호로 끝나는가: 뒤에서부터 묶음을 따라간다
+    closes = [False] * len(units)
+    for number in range(len(units) - 1, -1, -1):
+        later, tight, _weak = neighbours.get(number, (None, False, False))
+        if tight:
+            closes[number] = closes[later]
+        else:
+            text = _bare(units[number].text)
+            closes[number] = bool(text) and _ending(text) == 'close'
+    return {number: later for number, (later, tight, weak) in neighbours.items()
+            if _runs_on(units[number].text, units[later].text, weak and tight and closes[number])}
 
 
 def _markup_blocks(source: str, suffix: str):

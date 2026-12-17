@@ -247,6 +247,8 @@ class Fill:
     quoted: bool
     speaker: str = ''
     replaces: str | None = None
+    # 대사 흐름: (칸 번호, 화자)가 같고 줄 번호가 하나 차이인 칸은 문장이 이어질 수 있는 이웃이다.
+    flow: tuple | None = None
 
 
 def csv_fills(source: str, suffix: str, *, target: str = '',
@@ -263,7 +265,10 @@ def csv_fills(source: str, suffix: str, *, target: str = '',
     first = [cell.value for cell in rows[0]]
     header = _is_header(first, rows[1:], key_skip)
     names = first + [''] * (width - len(first)) if header else [''] * width
-    data = [row for row in (rows[1:] if header else rows) if any(cell.value.strip() for cell in row)]
+    # 원래 줄 번호를 함께 둔다: 빈 줄을 사이에 둔 두 줄은 대사 흐름의 이웃이 아니다.
+    numbered = [(number, row) for number, row in enumerate(rows) if not (header and number == 0)
+                and any(cell.value.strip() for cell in row)]
+    data = [row for _number, row in numbered]
 
     def value(row, index):
         return row[index].value if index < len(row) else ''
@@ -287,16 +292,16 @@ def csv_fills(source: str, suffix: str, *, target: str = '',
         pairs = _content_pairs(names, data, value, blank, value_skip)
     if not pairs:
         fills = []
-        for row in data:
+        for number, row in numbered:
             for index, cell in enumerate(row):
                 if index < len(names) and key_skip(names[index]):
                     continue
                 if cell.value.strip() and not value_skip(cell.value):
-                    fills.append(Fill(cell.start, cell.end, cell.value, cell.quoted))
+                    fills.append(Fill(cell.start, cell.end, cell.value, cell.quoted, flow=((index, ''), number)))
         return sep, fills
     who = speaker_column(names, pairs)
     fills = []
-    for row in data:
+    for number, row in numbered:
         speaker = value(row, who).strip() if who is not None else ''
         for pair in pairs:
             if pair.speaker:
@@ -309,7 +314,8 @@ def csv_fills(source: str, suffix: str, *, target: str = '',
             if cell.value.strip() and cell.value not in [value(row, i) for i in pair.sources]:
                 continue        # 이미 번역된 칸은 그대로 둔다
             fills.append(Fill(cell.start, cell.end, original, cell.quoted,
-                              '' if pair.speaker else speaker[:40], cell.value))
+                              '' if pair.speaker else speaker[:40], cell.value,
+                              None if pair.speaker else ((pair.target, speaker), number)))
     fills.sort(key=lambda fill: fill.start)
     return sep, fills
 
