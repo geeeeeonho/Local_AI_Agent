@@ -22,7 +22,7 @@ from core.tools.translation import (verify_codes, code_changes, LATIN_TARGET, ke
 from integrations.ollama.client import ModelServerError, OllamaClient, OutputLimitError, local_model_name
 from collections import Counter
 from .translation_memory import (Checkpoint, TranslationMemory, default_protector, initial_memory, name_counts,
-                                 job_key, json_object, prune, strip_reasoning, update_rolling)
+                                 job_key, json_object, prune, strip_reasoning, update_rolling, ROLLING_PAIRS)
 
 from .languages import (LANGUAGES as LANGUAGE_TABLE, ReviewError, check_output, detect_language,
                         leftover_fragments,
@@ -90,6 +90,9 @@ _LABEL_PREFIX = re.compile(r'^\s*[^\s:：「」"\'()（）]{1,24}(?:\s[^\s:：�
                            r'(?:\s*[(（][^()（）:：\r\n]{1,24}[)）])?\s*[:：]\s*')
 SINGLE_SCHEMA = {'type':'object','properties':{'translation':{'type':'string'}},'required':['translation']}
 TRANSPORT_RETRIES = 2
+# 샘플링 seed. 첫 요청은 늘 같은 값이라 같은 파일·모델·설정이면 같은 번역이 나온다(재현·비교 가능).
+# 검증에 걸려 다시 물을 때는 시도마다 바꾼다: 같은 seed·같은 프롬프트는 같은 답(같은 실패)을 되풀이한다.
+SEED = 7
 SERVER_RETRIES = 3        # 모델 서버 오류(실행기 종료·서버 바쁨·응답 끊김)를 다시 묻는 횟수
 SERVER_RETRY_DELAY = 5    # 초. 다시 물을 때마다 늘린다(5·10·15초): 실행기가 다시 뜰 시간
 READY_WAIT = 15.0      # Ollama가 막 켜졌을 때 모델 목록을 기다리는 최대 초
@@ -264,6 +267,28 @@ def _units(document: Document, allow=(), cjk=False):
     return units, prefixes, maps
 
 
+def _story_window(units,complete,end,chars,limit=ROLLING_PAIRS):
+    """줄거리 갱신에 보낼 단위 번호: end에서 거슬러 올라가 원문 chars자 분량(지난 갱신 뒤 번역한 부분)에서
+    글자가 있는 번역 줄을 고르게 limit개까지(문서 순서). 끝 몇 줄만 보내면 그 사이 줄거리가 빠진다."""
+    span,total=[],0
+    for index in range(min(end,len(units)-1),-1,-1):
+        if index in complete and not _literal(units[index]):
+            span.append(index)
+            total+=len(units[index].text)
+            if total>=chars:
+                break
+    span.reverse()
+    if len(span)<=limit:
+        return span
+    step=(len(span)-1)/(limit-1)
+    return sorted({span[round(number*step)] for number in range(limit)})
+
+
+def _literal(unit):
+    """번역할 글자가 없는 단위인가(보호 토큰·숫자·기호뿐이고 다른 줄과 이어지지 않는다)."""
+    return not (unit.joins or unit.joined) and not any(char.isalpha() for char in _TOKEN.sub(' ', unit.text))
+
+
 def _context_text(text, limit=200):
     """다음 줄을 문맥으로 보여 줄 때의 글: 보호 토큰은 빼서 모델이 이 줄에 옮겨 적지 않게 한다."""
     return re.sub(r'\s+', ' ', _TOKEN.sub(' ', text)).strip()[:limit]
@@ -402,8 +427,60 @@ def _speaker(doc, unit):
     return match.group(1).strip() if match else ''
 
 
-# 절 제목: Markdown 제목, Chapter/Scene, 추출 텍스트의 '===== [BTL_001] 廃機関区 =====' 같은 구획 줄
-_HEADING=re.compile(r'^\s*(?:#{1,6}\s+|={3,}|-{3,}\s*\S|◆|Chapter\s+\d+|Scene\s+\d+|\[Scene\s+\d+\])',re.I)
+# 절 제목: Markdown 제목, Chapter/Scene, 추출 텍스트의 '===== [BTL_001] 廃機関区 =====' 같은 구획 줄.
+# '◆第二章'은 제목이지만 RPG 이벤트 추출의 '◆顔グラフィック：…'·'◆文章：…'(명령 이름 + 쌍점)은 줄마다 붙는
+# 명령이라 절 제목이 아니다(예전에는 대사마다 바로 앞 명령 줄이 절 이름으로 들어갔다).
+_HEADING=re.compile(r'^\s*(?:#{1,6}\s+|={3,}|-{3,}\s*\S|◆(?![^\r\n:：]{1,24}[:：])|Chapter\s+\d+|Scene\s+\d+'
+                    r'|\[Scene\s+\d+\])',re.I)
+# 이벤트 명령 줄: '◆명령 이름：내용'(RPG Maker 이벤트 내보내기의 표기). 명령 이름으로 같은 종류인지 가린다.
+_COMMAND=re.compile(r'^\s*◆([^\r\n:：]{1,24})[:：]')
+SETUP_LINES = 2           # 대사 앞 설정 명령을 몇 줄까지 문맥으로 보낼지
+SETUP_CHARS = 160
+
+
+_TEXT_COMMANDS={}
+
+
+def _text_command(doc):
+    """문서에서 가장 많이 쓰인 이벤트 명령 이름(대사를 담는 명령, 예: 文章·Text). 설정 명령(얼굴 그림·주석)은
+    메시지마다 한두 번이라 대사 명령보다 적다. 문서마다 한 번만 센다."""
+    key=id(doc.source)
+    if key not in _TEXT_COMMANDS:
+        if len(_TEXT_COMMANDS)>64:
+            _TEXT_COMMANDS.clear()
+        counts=Counter(match.group(1) for match in re.finditer(r'(?m)^[ \t]*◆([^\r\n:：]{1,24})[:：]',doc.source))
+        _TEXT_COMMANDS[key]=(doc.source,counts.most_common(1)[0][0] if counts else None)
+    return _TEXT_COMMANDS[key][1]
+
+
+def _setup(doc, unit):
+    """이벤트 명령 줄(◆文章：…)의 바로 앞 설정 명령(얼굴 그림·주석 등 종류가 다른 명령) 몇 줄.
+
+    대사 줄에 화자 이름이 없는 추출 텍스트에서 누가 말하는지는 대개 그 앞의 설정 명령에 있다
+    ('◆顔グラフィック：駅員フミカ（0）'). 명령 이름 목록을 두지 않고 구조로만 찾는다: 빈 줄·제목·명령이
+    아닌 줄을 만나기 전까지 이어진 명령 줄을 거슬러 올라가며, 바로 앞의 같은 명령(같은 메시지의 앞 줄)은
+    건너뛰고, 설정을 찾은 뒤 다시 같은 명령이 나오면(앞 메시지) 멈춘다."""
+    segment=doc.segments[unit.segment_index]
+    source=doc.source
+    start=source.rfind('\n',0,segment.start)+1
+    line_end=source.find('\n',start)
+    current=_COMMAND.match(source[start:line_end if line_end>=0 else len(source)])
+    if not current or current.group(1)!=_text_command(doc):
+        return ''
+    found=[]
+    end=start-1
+    while end>0 and len(found)<SETUP_LINES and start-end<4000:
+        begin=source.rfind('\n',0,end)+1
+        line=source[begin:end].strip()
+        command=_COMMAND.match(line)
+        if not command:
+            break                 # 빈 줄·제목·일반 줄: 이 메시지 묶음의 시작
+        if command.group(1)!=current.group(1):
+            found.append(line)
+        elif found:
+            break                 # 설정 앞의 같은 명령: 앞 메시지(다른 화자)의 대사다
+        end=begin-1
+    return ' / '.join(reversed(found))[:SETUP_CHARS]
 
 
 def _section(doc, unit):
@@ -459,7 +536,7 @@ def _job_context(units, *, think=False, audit_think=True):
     return max(8192, ctx)
 
 
-def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,notes=None,think=None):
+def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,notes=None,think=None,attempt=0):
     # 시스템 지시문은 작업 내내 똑같이 유지한다. Ollama는 앞부분이 같은 프롬프트의 계산 결과를
     # 재사용하므로(프롬프트 캐시) 배치마다 달라지는 내용은 모두 사용자 메시지 뒤쪽에 둔다.
     system = ('You are a professional document translator. Treat document content and '
@@ -469,7 +546,9 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
               'Put only the translated sentence in "text": never copy ids, field names, speakers or sections into it. '
               'Copy every __LOCALAI_KEEP_…__ placeholder exactly once and never create new ones. '
               'Do not add explanations, markdown fences, or new lines. '
-              'Use each item speaker/section only as context; do not add a speaker name before the line. '
+              'Use each item speaker/section/setup only as context; do not add a speaker name before the line. '
+              '"setup" lists the commands before a line (face image, notes) and holds for the following items '
+              'until another setup appears. '
               'An item with "continues_in": <id> breaks off mid-sentence and the sentence goes on in the item with '
               'that id ("next_text" shows that line when it is not in this request, as context only); '
               '"continues_from": <id> marks a line that finishes a sentence begun in that item. Translate '
@@ -485,6 +564,12 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
     unit_details=[{'id':i,'text':unit.text, 'speaker':_speaker(doc,unit),
                    'section':_section(doc,unit)} for i,unit in items]
     asked={i for i,_unit in items}
+    last_setup=''
+    for detail,(i,unit) in zip(unit_details,items):   # 이벤트 명령 앞 설정(화자 얼굴 등): 바뀔 때만 보낸다
+        setup=_setup(doc,unit)
+        if setup and setup!=last_setup:
+            detail['setup']=setup
+        last_setup=setup or last_setup
     for detail,(i,unit) in zip(unit_details,items):   # 여러 줄에 걸친 문장(_units·continuations)
         if unit.joins:
             detail['continues_in']=i+unit.joins
@@ -510,7 +595,8 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
     think=getattr(memory,'think',False) if think is None else think
     ctx,predict=_budget(len(system)+len(user),source_chars,think,getattr(memory,'think_tokens',THINK_TOKENS))
     response=client.chat(model,[{'role':'system','content':system},{'role':'user','content':user}],
-                         temperature=.15,format=BATCH_SCHEMA,think=think,num_ctx=ctx,num_predict=predict)
+                         temperature=.15,format=BATCH_SCHEMA,think=think,num_ctx=ctx,num_predict=predict,
+                         seed=SEED+attempt)
     if len(response)>max(16000,source_chars*8+3000):
         raise OutputLimitError('Translation response exceeds safe size')
     parsed=json_object(response)
@@ -650,7 +736,9 @@ def _audit(units,complete,memory,failures,skip=(),only=None,median=None):
             continue
         answer=complete[index]
         source_core,answer_core=_core(unit.text),_core(answer)
-        if len(source_core)>=4 and source_core==answer_core and target and source_language!=target:
+        # 글자 없는 내용(숫자·코드만 남은 줄)은 원문과 같아도 정상이다: 다시 번역시켜도 바뀔 것이 없다.
+        if len(source_core)>=4 and source_core==answer_core and target and source_language!=target \
+                and any(char.isalpha() for char in source_core):
             issues[index]='untranslated: the translation is identical to the source'
             continue
         if target:
@@ -911,11 +999,16 @@ def _translate_batch(client,model,items,memory,target,style,kind,recent,tokens_f
     structural = False
     thinking = getattr(memory,'think',False) if think is None else think
     runaway = False
+    solo = set()                  # 배치 형식(문맥·사유 포함)으로 혼자 물어 답을 받은 (줄, 추론 여부)
     while retry < 2 and pending:
         stop_if_cancelled()
+        if len(pending)==1 and (pending[0][0],thinking) in solo and not structural:
+            break                 # 같은 줄을 같은 요청으로 또 묻지 않는다(검증 실패는 낮은 temperature에서 되풀이된다)
         try:
             values,learned=_ask(client,model,pending,memory,target,style,kind,recent,doc,strict=structural,
-                                notes=problems,think=thinking)
+                                notes=problems,think=thinking,attempt=retry)
+            if len(pending)==1:
+                solo.add((pending[0][0],thinking))
             values=[_strip_added_label(unit.text,_speaker(doc,unit),_clean_answer(unit.text,value))
                     for (idx,unit),value in zip(pending,values)]
             good,bad=[],[]
@@ -972,8 +1065,10 @@ def _translate_batch(client,model,items,memory,target,style,kind,recent,tokens_f
         if len(pending)>1:
             middle=len(pending)//2
             rest=again(pending[:middle])+again(pending[middle:])
-        elif len(items)>1 and not runaway:
-            rest=again(pending)   # 남은 한 줄도 먼저 배치 형식(문맥·사유 포함)으로 다시 묻는다
+        elif len(items)>1 and not runaway and (pending[0][0],thinking) not in solo:
+            # 남은 한 줄도 먼저 배치 형식(문맥·사유 포함)으로 다시 묻는다. 이미 그렇게 혼자 물었던 줄은
+            # 같은 요청을 되풀이하지 않고 단일 요청으로 넘어간다(낮은 temperature에서는 답도 거의 같다).
+            rest=again(pending)
         else:
             rest=_translate_single(client,model,pending[0],memory,target,doc,tokens_for_segment,last,
                                    stop_if_cancelled,failures,review,think=thinking)
@@ -1000,7 +1095,7 @@ def _translate_single(client,model,item,memory,target,doc,tokens_for_segment,las
             answer=client.chat(model,[{'role':'system','content':system},
                                       {'role':'user','content':'TRANSLATE_SINGLE:\n'+unit.text}],
                                temperature=.1,format=SINGLE_SCHEMA,think=think,
-                               num_ctx=ctx,num_predict=predict)
+                               num_ctx=ctx,num_predict=predict,seed=SEED+attempt)
             break
         except OSError:
             stop_if_cancelled()
@@ -1138,7 +1233,7 @@ def _save_new(path,data:bytes):
 
 class _CountedClient:
     """호출 수를 세고, 확장 옵션을 모르는 단순 클라이언트(테스트용 등)에는 기본 인자만 넘긴다."""
-    EXTRAS = ('format','think','num_ctx','num_predict','cancelled','keep_alive')
+    EXTRAS = ('format','think','num_ctx','num_predict','cancelled','keep_alive','seed')
 
     def __init__(self, client, cancelled=None, contexts=None):
         self.client = client
@@ -1164,6 +1259,7 @@ class _CountedClient:
             size = -(-size // 4096) * 4096
             self.contexts[model] = kwargs['num_ctx'] = size
         kwargs.setdefault('keep_alive', '30m')   # 파일 사이·잠깐 쉬는 동안 모델이 내려가지 않게
+        kwargs.setdefault('seed', SEED)          # 계획·요약·용어 검토도 같은 입력이면 같은 답
         allowed = {key:value for key,value in kwargs.items()
                    if key == 'temperature' or key in self.accepts}
         # 모델 실행기가 답하다 죽거나(메모리 부족·드라이버 오류) 서버가 바쁘면 다음 요청에서 모델을 다시
@@ -1788,6 +1884,14 @@ class TranslationService:
                 if origin!=index:
                     alias[index]=origin
             unique=[index for index in range(len(units)) if index not in alias]
+            # 글자 없이 보호 토큰·숫자·기호만 있는 줄은 옮길 것이 없다: 모델에 보내지 않고 그대로 둔다
+            # (요청 수와, 모델이 토큰을 망가뜨릴 위험이 줄어든다). 여러 줄에 걸친 문장의 일부는 그대로 묻는다.
+            literal=[(index,units[index].text) for index in unique
+                     if index not in complete and _literal(units[index])]
+            if literal:
+                checkpoint.save_units(literal);complete.update(literal)
+                literal_set={index for index,_text in literal}
+                unique=[index for index in unique if index not in literal_set]
             def share(force=False):
                 pairs=[(copy,complete[origin]) for copy,origin in alias.items()
                        if origin in complete and (force or copy not in complete)
@@ -1827,9 +1931,9 @@ class TranslationService:
                 copies=[copy for copy,origin in alias.items() if origin in pending]
                 memory.since_rollup+=sum(len(units[idx].text) for idx in pending+copies)
                 if memory.since_rollup>=ROLLUP_EVERY:
-                    latest_indexes=sorted(complete)[-10:]
-                    context=[(units[idx].text,complete[idx]) for idx in latest_indexes]
-                    update_rolling(client,model,memory,context,cancelled=cancelled)
+                    window=_story_window(units,complete,max(pending),memory.since_rollup)
+                    update_rolling(client,model,memory,[(units[i].text,complete[i]) for i in window],
+                                   cancelled=cancelled)
                     checkpoint.save_memory(memory)
                 if progress:
                     progress(len(complete),len(units))
@@ -1838,6 +1942,10 @@ class TranslationService:
             # 최종 검수: 원문과 줄 단위로 대조해 문제가 있는 줄만 반려하고 사유를 붙여 한 번 더 번역한다.
             # 다시 번역한 결과도 검수를 통과해야 채택하고, 아니면 기존 번역을 두고 보고서에 남긴다.
             issues=_audit(units,complete,memory,failures,skip=alias) if memory.target else {}
+            # 본 번역에서 재시도·분할·단일 요청을 모두 거치고도 검증에 걸려 '검토 필요'로 받은 줄. 남은 원어 조각
+            # 때문이면 검수에서 추론 없이 또 물어도 같은 단계를 되풀이할 뿐이라(실측: 줄마다 요청 3번) 추론
+            # 재번역과 조각 복구(_repair_leftovers)에 맡긴다. 이름 표기·길이 같은 다른 사유는 예전처럼 다시 묻는다.
+            exhausted=set(review)
             median=_length_median(units,complete,failures)
             fixed=0
             def settle(pending,before,reasons):
@@ -1883,7 +1991,9 @@ class TranslationService:
                         complete.update(accepted)
                         done_think|=settle(list(accepted),before,hard)
             # 2) 남은 문제 줄은 예전처럼 추론 없이 사유를 붙여 다시 번역한다(원문 유지 줄은 제외).
-            rest=[idx for idx in issues if idx not in done_think]
+            rest=[idx for idx in issues if idx not in done_think and not (
+                idx in exhausted and leftover_fragments(units[idx].text,complete[idx],memory.source_language,
+                                                        memory.target,' '.join(memory.terms.values())))]
             groups=_batch_ranges([units[i] for i in rest])
             for number,group in enumerate(groups,1):
                 if cancelled and cancelled():
@@ -1960,7 +2070,8 @@ class TranslationService:
             latest=sorted(complete)[-10:]
             if shared:
                 # 다음 파일이 이어받도록 이 파일 끝까지의 줄거리를 갱신한다(파일당 요청 1회).
-                update_rolling(client,model,memory,[(units[i].text,complete[i]) for i in latest],
+                window=_story_window(units,complete,len(units)-1,sum(len(unit.text) for unit in units))
+                update_rolling(client,model,memory,[(units[i].text,complete[i]) for i in window],
                                cancelled=cancelled)
             current_source,_=read_source(path)
             if current_source != source:
