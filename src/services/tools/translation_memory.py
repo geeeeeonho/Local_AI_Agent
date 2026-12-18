@@ -124,11 +124,20 @@ def _ordinary_word(term):
     return bool(letters) and all(char.isascii() and char.islower() for char in letters)
 
 
-def term_candidate(source, translated):
-    """고유명사·핵심 용어로 받을 만한가. 문장, 라틴 소문자 일반어·은어, '좋아/알겠어'처럼 '/'로 뜻을
-    늘어놓은 뜻풀이(그대로 쓰면 '/'가 늘어 제어 코드 손상 검사에 걸려 그 줄이 원문으로 남는다)는 뺀다."""
+def _sentence_start_word(term, text):
+    """문장 첫머리라 대문자로 쓴 일반어('She' → 그녀). 같은 글에 소문자로도 나오면 고유명사가 아니다.
+    실측: 'She → 그녀'가 용어로 굳어 한국어가 생략하는 대명사를 줄마다 '그녀'로 옮겼다."""
+    if not text or not term[:1].isupper() or not _ordinary_word(term.lower()):
+        return False                       # 라틴 문자 낱말만 본다(한중일 용어는 대소문자가 없다)
+    return re.search(r'(?<![\w])' + re.escape(term.lower()) + r'(?![\w])', text) is not None
+
+
+def term_candidate(source, translated, text=''):
+    """고유명사·핵심 용어로 받을 만한가. 문장, 라틴 소문자 일반어·은어, 문장 첫머리라 대문자인 일반어
+    (text: 같은 글), '좋아/알겠어'처럼 '/'로 뜻을 늘어놓은 뜻풀이(그대로 쓰면 '/'가 늘어 제어 코드 손상
+    검사에 걸려 그 줄이 원문으로 남는다)는 뺀다."""
     return not (_SENTENCE_LIKE.search(source) or len(source.split()) > MAX_TERM_WORDS or _ordinary_word(source)
-                or ('/' in translated and '/' not in source))
+                or _sentence_start_word(source, text) or ('/' in translated and '/' not in source))
 
 
 def _fixed_map(value, source, limit, keys_max=55, values_max=65, accept=None):
@@ -145,7 +154,7 @@ def _fixed_map(value, source, limit, keys_max=55, values_max=65, accept=None):
             continue
         if key not in source or '\n' in key or '\n' in translated:
             continue
-        if accept and not accept(key, translated):
+        if accept and not accept(key, translated, source):
             continue
         result[key] = translated
     return result

@@ -188,7 +188,11 @@ SOURCE_NOTES = {
 }
 TARGET_NOTES = {
     'Korean': ('Korean output: keep each speaker\'s 존댓말/반말 consistent with the source; numbers with '
-               'counters as Arabic numerals (15분, 3일, 28명) and never confuse units; no hanja.'),
+               'counters as Arabic numerals (15분, 3일, 28명) and never confuse units; no hanja; use the word '
+               'Koreans actually say in that situation: not a Sino-Korean word read off the source characters '
+               'when everyday Korean says it another way, and no Hangul transliteration of a foreign word '
+               'that has a common Korean word (keep loanwords Koreans really use, such as 커피, 버스); leave '
+               'out pronouns (그녀, 그것, 당신) where natural Korean omits them.'),
     'Japanese': ('Japanese output: match each speaker\'s です/ます or plain style; foreign names in katakana; '
                  'no Hangul.'),
     'Simplified Chinese': 'Simplified Chinese output: simplified characters only; Chinese punctuation.',
@@ -207,8 +211,9 @@ TARGET_NOTES = {
 PAIR_NOTES = {
     ('Japanese', 'Korean'): (
         'Japanese→Korean rules: names by Japanese pronunciation in Hangul (高橋→다카하시, 渡辺→와타나베), '
-        'never the Korean reading of the kanji; if the Korean Sino reading is a homonym of a different word, '
-        'use the Korean word for the intended meaning (勉強→공부, not 면강); idioms by meaning '
+        'never the Korean reading of the kanji; if the Korean Sino reading is a different word or not what '
+        'Koreans would say, use the natural Korean word (勉強→공부, not 면강; 大丈夫→괜찮다, not 대장부; '
+        '迷惑→민폐); idioms by meaning '
         '(腹が立つ→화가 나다); hearsay らしい/そうだ/って→"~래/~라고 하더라", guess ようだ/みたい→"~것 같다"; '
         'loanwords by context (マンション→아파트); natural collocations (電話をかける→전화를 걸다); '
         'onomatopoeia and mimetic words as Korean 의성어·의태어 (ドキドキ→두근두근), not transliterated; '
@@ -216,11 +221,17 @@ PAIR_NOTES = {
     ('Simplified Chinese', 'Korean'): (
         'Chinese→Korean: historical/conventional names may use the Korean Sino reading, modern names use '
         'Mandarin pronunciation in Hangul; chengyu by meaning; ordinary words, slang and swear words by '
-        'their meaning in natural Korean, never by the Korean reading of the characters.'),
+        'their meaning in natural Korean, never by the Korean reading of the characters, which often '
+        'means something else or sounds unnatural (手机→휴대폰, 爱人→아내/남편, 东西→물건, 质量→품질).'),
     ('Traditional Chinese', 'Korean'): (
         'Chinese→Korean: historical/conventional names may use the Korean Sino reading, modern names use '
         'Mandarin pronunciation in Hangul; chengyu by meaning; ordinary words, slang and swear words by '
-        'their meaning in natural Korean, never by the Korean reading of the characters.'),
+        'their meaning in natural Korean, never by the Korean reading of the characters, which often '
+        'means something else or sounds unnatural (手机→휴대폰, 爱人→아내/남편, 东西→물건, 质量→품질).'),
+    ('English', 'Korean'): (
+        'English→Korean: translate everyday English words into Korean words (meeting→회의, career→경력, '
+        'awesome→끝내주는), not Hangul transliterations; use a loanword only where it is the usual Korean '
+        'word (팀, 데이트, 커피) and never transliterate whole phrases.'),
     ('Korean', 'Japanese'): 'Korean→Japanese: Korean names in katakana by Korean pronunciation.',
 }
 CLASSICAL_JA = ('The text includes Classical Japanese (古文/文語). Interpret words with their classical '
@@ -280,9 +291,10 @@ _QUANTITY = re.compile(r'(\d+(?:[.,  ]\d+)*)\s?((?:(?:%s)(?![a-z]))*)' % _SCALE_
 # 숫자를 쓰지 않고 말로 옮겨도 되는 관용구(24/7 → 연중무휴)
 _NUMBER_IDIOMS = re.compile(r'\b24\s*/\s*7\b|\b9\s*(?:-|to)\s*5\b|\b50\s*/\s*50\b', re.I)
 # 10 이하의 수를 말로 쓴 형태(한국어 고유어·한자 숫자·영어). 작은 수만 이렇게 인정한다.
-_SPELLED = {1: ('하나', '한 ', '한개', '첫', '처음', '一', 'one', 'first', 'once'),
-            2: ('둘', '두', '二', '两', '兩', 'two', 'second', 'twice', 'both'),
-            3: ('셋', '세', '三', 'three', 'third'), 4: ('넷', '네', '四', 'four', 'fourth'),
+# 날수(하루·이틀·사흘·나흘)도 같은 수다: 2日目 → 이틀째가 자연스러운 한국어인데 숫자 누락으로 잡혔다.
+_SPELLED = {1: ('하나', '한 ', '한개', '첫', '처음', '하루', '一', 'one', 'first', 'once'),
+            2: ('둘', '두', '이틀', '二', '两', '兩', 'two', 'second', 'twice', 'both'),
+            3: ('셋', '세', '사흘', '三', 'three', 'third'), 4: ('넷', '네', '나흘', '四', 'four', 'fourth'),
             5: ('다섯', '五', 'five', 'fifth'), 6: ('여섯', '六', 'six', 'sixth'),
             7: ('일곱', '七', 'seven', 'seventh'), 8: ('여덟', '八', 'eight', 'eighth'),
             9: ('아홉', '九', 'nine', 'ninth'), 10: ('열', '十', 'ten', 'tenth')}

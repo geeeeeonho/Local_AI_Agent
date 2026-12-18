@@ -890,7 +890,7 @@ def _learn_terms(memory,learned,items,values):
         key,value=key.strip(),value.strip()
         if not (2<=len(key)<=40 and 1<=len(value)<=60) or key in memory.terms or key==value:
             continue
-        if not term_candidate(key,value):
+        if not term_candidate(key,value,source):
             continue
         if key in source and value in output and '__LOCALAI_KEEP_' not in key+value \
                 and _usable_term(memory,key,value):

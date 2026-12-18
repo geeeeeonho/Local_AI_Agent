@@ -546,6 +546,14 @@ class FigurativeGuideTests(unittest.TestCase):
         for phrase in ('idioms', 'metaphors', 'slang', '의성어'):
             self.assertIn(phrase, guide)
 
+    def test_korean_output_prefers_everyday_words_over_calques_and_transliteration(self):
+        from services.tools.languages import build_guide
+        for source in ('English', 'Simplified Chinese', 'Japanese', ''):
+            self.assertIn('Koreans actually say', build_guide(source, 'Korean'))
+        self.assertIn('transliterat', build_guide('English', 'Korean'))
+        self.assertIn('Korean reading of the characters', build_guide('Simplified Chinese', 'Korean'))
+        self.assertNotIn('Koreans actually say', build_guide('Korean', 'Japanese'))
+
     def test_novel_dialogue_keeps_voice_like_scripts(self):
         from services.tools.translation import CONTEXT, _SPOKEN
         self.assertIn(_SPOKEN, CONTEXT['novel'])
@@ -561,6 +569,15 @@ class FigurativeGuideTests(unittest.TestCase):
                               'Got it, Mr. Lee!': '알겠어요, 이 씨!', 'Mr. Lee': '이 씨'},
                      [(0, unit)], ['알브리아가 바보 같은 것을 말했다. 좋아/알겠어, 매력 있어. 알겠어요, 이 씨!'])
         self.assertEqual(memory.terms, {'Albria': '알브리아', 'Mr. Lee': '이 씨'})
+
+    def test_capitalized_sentence_start_word_is_not_a_name(self):
+        from types import SimpleNamespace
+        from services.tools.translation import _learn_terms
+        from services.tools.translation_memory import TranslationMemory
+        memory = TranslationMemory()
+        unit = SimpleNamespace(text='She is on our team. Rose says she is not a racist.')
+        _learn_terms(memory, {'She': '그녀', 'Rose': '로즈'}, [(0, unit)], ['그녀는 우리 팀이야. 로즈는 그녀가 아니래.'])
+        self.assertEqual(memory.terms, {'Rose': '로즈'})
 
     def test_planning_keeps_names_but_not_sentences_or_slang(self):
         from services.tools.translation_memory import initial_memory
