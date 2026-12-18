@@ -134,3 +134,21 @@ def test_report_lists_corrections():
     assert '용어집·대본 표기로 맞춘 이름 1곳: Katherine → Catherine' in text
     assert 'AI 인식 교정 1곳: 00:01:01 welcome → welcome back(같은 소리 다른 말)' in text
     assert 'AI가 확인을 권한 곳 1곳(고치지 않음): 00:01:02 rules' in text
+
+
+def test_confirmed_corrections_without_evidence_are_only_flagged(tmp_path, fake_engine):
+    """모의 검증: 작은 모델이 구어 '그쵸'를 근거 없이 '그렇죠'로 '확정'했다. 근거 없는 교정은 반영하지 않는다."""
+    from services.tools.subtitles import Options
+
+    class Ungrounded(RestoringTranslator):
+        def review_source(self, model, requests, **kwargs):
+            self.requests.append(requests)
+            return [[Finding(item['id'], 'typo', 'welcome', 'welcomes', 'confirmed', 'none')
+                     for item in shown['segments'] if 'welcome' in item['text']]
+                    + [Finding(item['id'], 'typo', 'rules', 'rules', 'hold', 'none')       # 바꿀 것 없음
+                       for item in shown['segments'] if 'rules' in item['text']]
+                    for shown in requests]
+
+    result = _service(tmp_path, fake_engine, Ungrounded()).make(
+        _wav(tmp_path / 'show.wav'), Options(model='large-v3-turbo', glossary='Show = 쇼', restore_model='m'))
+    assert result.restored == () and [flag[1:] for flag in result.restore_flags] == [('welcome', 'welcomes', 'hold')]

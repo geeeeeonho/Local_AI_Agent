@@ -529,6 +529,14 @@ RESTORE_SCRIPT_MS = 20000   # 대본에 없는 말 앞뒤로 근거로 보여 �
 RESTORE_SCRIPT_LINES = 10
 
 
+def _grounded(finding):
+    """근거 없이 '확정'한 교정은 보류로 낮춘다: 자막은 사람이 말한 그대로가 기본이다. 모의 검증에서 작은
+    모델이 구어 '그쵸'를 근거 없이(evidence 'none') '그렇죠'로 고쳤다. 근거는 용어집·대본·요약·다른 구간."""
+    if finding.verdict == 'confirmed' and finding.evidence.strip().lower() in ('', 'none', 'reading'):
+        return replace(finding, verdict='hold')
+    return finding
+
+
 def restoration_requests(segments, targets, *, glossary=(), characters=(), placed=None):
     """AI 원문 복원 요청들과 요청마다의 {구간 ID: 구간 번호}. 이어진 구간끼리 묶어 앞뒤 문맥을 함께 보인다.
     대본이 있으면(placed) 그 구간 근처 대본 줄을 'script' 근거로 붙인다."""
@@ -1074,6 +1082,7 @@ class SubtitleService:
                                         ensure_ascii=False), encoding='utf-8')
         segments, applied, flagged = list(segments), [], []
         for (shown, ids), findings in zip(requests, found):
+            findings = [_grounded(finding) for finding in findings if finding.before.strip() != finding.after.strip()]
             result = restoration.apply({key: segments[index].text for key, index in ids.items()}, findings)
             for finding in result.applied:
                 index = ids[finding.segment]
