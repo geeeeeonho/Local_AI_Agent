@@ -364,7 +364,7 @@ def _answer(sentences, step=300):
 def test_a_missed_line_is_listened_to_again_with_the_script_as_a_hint(tmp_path, fake_engine, monkeypatch):
     from services.tools.subtitles import Options, SubtitleService
     script = tmp_path / 'script.txt'
-    script.write_text('Hello and welcome to the show.\nThe weather is nice today.\n'
+    script.write_text('MARY: Hello and welcome to the show.\nThe weather is nice today.\n'
                       'Today we talk about subtitles, and why rules matter.\n', encoding='utf-8')
     hints, calls = [], []
     original = SubtitleService._recognize_snippets
@@ -382,6 +382,8 @@ def test_a_missed_line_is_listened_to_again_with_the_script_as_a_hint(tmp_path, 
     result = _service(tmp_path, fake_engine).make(_wav(tmp_path / 'show.wav'),
                                                   Options(model='large-v3-turbo', script=str(script)))
     assert hints and 'The weather is nice today.' in hints[0]          # 못 찾은 줄의 글을 힌트로
+    # 처음 인식의 이름 힌트(Mary)는 다시 듣기 힌트에 넣지 않는다: 엔진이 600자에서 잘라 대본 줄이 잘린다
+    assert not hints[0].startswith('Mary')
     # 구간을 묶어 한 번에 듣는다(모델을 구간마다 다시 올리지 않음). 사용자가 고른 모델·품질 그대로.
     assert len(calls) == 1 and calls[0][0] == len(result.relistened)
     assert calls[0][1] == 'large-v3-turbo' and calls[0][2] == 'best'

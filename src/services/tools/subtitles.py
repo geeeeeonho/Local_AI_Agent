@@ -524,7 +524,8 @@ def _overlapping(segments, runs):
             if any(start < segment.end and segment.start < end for start, end in spans)]
 
 
-RESTORE_BATCH = 12          # AI 원문 복원 한 요청의 구간 수(앞뒤 문맥이 되도록 이어진 구간끼리)
+RESTORE_BATCH = 20          # AI 원문 복원 한 요청의 최대 구간 수(앞뒤 문맥이 되도록 이어진 구간끼리)
+RESTORE_CHARS = 900         # 한 요청의 구간 글 길이 상한. 짧은 구간이 많으면 한 요청에 더 담아 요청 수를 줄인다
 RESTORE_SCRIPT_MS = 20000   # 대본에 없는 말 앞뒤로 근거로 보여 줄 대본 줄의 시간 범위
 RESTORE_SCRIPT_LINES = 10
 
@@ -540,12 +541,17 @@ def _grounded(finding):
 def restoration_requests(segments, targets, *, glossary=(), characters=(), placed=None):
     """AI 원문 복원 요청들과 요청마다의 {구간 ID: 구간 번호}. 이어진 구간끼리 묶어 앞뒤 문맥을 함께 보인다.
     대본이 있으면(placed) 그 구간 근처 대본 줄을 'script' 근거로 붙인다."""
-    groups, current = [], []
+    groups, current, size, previous = [], [], 0, None
     for index in targets:
-        if current and (index != current[-1] + 1 or len(current) >= RESTORE_BATCH):
+        text = segments[index].text
+        follows, previous = previous is not None and index == previous + 1, index
+        if not any(char.isalpha() for char in text):
+            continue                  # 글자가 없는 구간(숫자·♪)은 고칠 말이 없다(이어진 흐름은 끊지 않는다)
+        if current and (not follows or len(current) >= RESTORE_BATCH or size + len(text) > RESTORE_CHARS):
             groups.append(current)
-            current = []
+            current, size = [], 0
         current.append(index)
+        size += len(text)
     if current:
         groups.append(current)
     starts = []
@@ -1164,6 +1170,7 @@ class SubtitleService:
         if script is not None and not script_align.script_lines(script):
             raise ValueError('The script has no lines to place')
         glossary, characters = trusted_terms(options.glossary, script)
+        typed = options.prompt               # 사용자가 적은 힌트(대본 줄 다시 듣기는 이름 대신 대본 글을 힌트로 쓴다)
         hint = asr_review.recognition_hint(characters + [term for term in glossary
                                                          if fits_language(term, language_code(options.language))])
         if hint:
@@ -1191,8 +1198,9 @@ class SubtitleService:
                 data.get(speech.VAD_MAP_KEY) or ())
             if script is not None:
                 # 대본 줄을 음성에서 찾지 못한 구간만, 그 줄 글을 힌트로 다시 듣는다(오디오가 남아 있을 때).
-                segments, relistened = self._script_relisten(media, options, work, segments, script, code,
-                                                             rules, duration, voiced, report, cancelled)
+                # 엔진은 힌트를 600자에서 자르므로, 이름 힌트를 빼야 대본 줄 힌트가 잘리지 않는다(대본 글에 이름이 있다)
+                segments, relistened = self._script_relisten(media, replace(options, prompt=typed), work, segments,
+                                                             script, code, rules, duration, voiced, report, cancelled)
         finally:
             for name in ('audio.wav',) + tuple('input' + suffix for suffix in sorted(speech.NATIVE_AUDIO)):
                 (work / name).unlink(missing_ok=True)       # 큰 임시 오디오는 끝나면 지운다

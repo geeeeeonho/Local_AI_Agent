@@ -152,3 +152,14 @@ def test_confirmed_corrections_without_evidence_are_only_flagged(tmp_path, fake_
     result = _service(tmp_path, fake_engine, Ungrounded()).make(
         _wav(tmp_path / 'show.wav'), Options(model='large-v3-turbo', glossary='Show = 쇼', restore_model='m'))
     assert result.restored == () and [flag[1:] for flag in result.restore_flags] == [('welcome', 'welcomes', 'hold')]
+
+
+def test_requests_pack_short_segments_and_skip_letterless_ones():
+    from services.tools.subtitles import RESTORE_BATCH, restoration_requests
+    short = [_segment(' Hi', ' Bob.') for _ in range(50)]
+    short[3] = _segment(' ♪', ' 123')
+    requests = restoration_requests(short, range(50))
+    assert sum(len(shown['segments']) for shown, _ids in requests) == 49          # ♪·숫자만 있는 구간은 묻지 않는다
+    assert len(requests) == 3 and all(len(shown['segments']) <= RESTORE_BATCH for shown, _ids in requests)
+    long = [_segment(*(' word',) * 40) for _ in range(10)]                     # 구간 글 200자씩
+    assert [len(shown['segments']) for shown, _ids in restoration_requests(long, range(10))] == [4, 4, 2]
