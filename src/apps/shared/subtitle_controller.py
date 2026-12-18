@@ -79,6 +79,11 @@ def report_text(result):
             Path(result.script).name, (' · 음성에서 찾지 못한 대본 줄 %d개(시각 추정): %s' % (
                 len(missed), ', '.join(map(str, missed[:30])) + (' …' if len(missed) > 30 else '')))
             if missed else ' · 모든 줄을 음성에서 찾음'))
+        asides, labels = getattr(result, 'script_asides', ()), getattr(result, 'script_labels', 0)
+        if asides or labels:
+            parts = ['장면 제목·인물 이름 줄 %d개(%s)' % (len(asides), ', '.join(asides[:3]) + (' …' if len(asides) > 3 else ''))
+                     if asides else '', '화자 이름표 %d개' % labels if labels else '']
+            lines.append('음성에 없어 자막에서 뺌: ' + ' · '.join(part for part in parts if part))
         relistened = getattr(result, 'relistened', ())
         if relistened:
             used = sum(1 for _start, _end, accepted in relistened if accepted)
