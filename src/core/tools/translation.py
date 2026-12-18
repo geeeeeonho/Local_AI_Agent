@@ -736,7 +736,7 @@ def _ending(text: str) -> str:
     return 'close' if text[-1] in _CLOSERS else 'open'
 
 
-def _runs_on(text: str, following: str, weak: bool) -> bool:
+def runs_on(text: str, following: str, weak: bool) -> bool:
     """text 다음에 following이 오면 한 문장이 이어지는가(문장부호·대소문자로만 판단, 낱말 목록 없음).
     weak: 끝맺음 기호 없이 끝난 것만으로도 이어진다고 볼 수 있는가(글쓴이가 문장 끝에 기호를 찍는 흐름)."""
     end, start = _bare(text), _bare(following)
@@ -755,10 +755,18 @@ def _runs_on(text: str, following: str, weak: bool) -> bool:
         return True
     # 대본의 인물 이름·장면 제목('STEEL', 'INT. HOUSE - DAY') 뒤의 보통 대사 줄은 이어지는 문장이 아니다.
     # 둘 다 대문자인 줄('CE FILM RELATE DES ÉVÉNEMENTS' / 'QUI ONT EXISTÉ.')은 이어질 수 있다.
-    return weak and _wordy(end) and not (_shouting(end) and not _shouting(start))
+    return weak and _wordy(end) and not (shouting(end) and not shouting(start))
 
 
-def _shouting(text: str) -> bool:
+def closes_sentence(text: str) -> bool:
+    """줄이 끝맺음 기호(마침표·물음표·닫는 인용 등)로 끝나는가. 줄 묶음의 마지막 줄이 이렇게 끝나면 글쓴이가
+    문장 끝에 기호를 찍는 흐름이라, 묶음 안의 기호 없는 줄 끝을 이어지는 문장으로 볼 수 있다(runs_on의 weak)."""
+    text = _bare(text)
+    return bool(text) and _ending(text) == 'close'
+
+
+def shouting(text: str) -> bool:
+    """글자가 둘 이상이고 모두 대문자인가(대본의 인물 이름·장면 제목 줄). 대소문자가 없는 글은 아니다."""
     letters = [char for char in text if char.isalpha()]
     return len(letters) >= 2 and all(char.isupper() for char in letters)
 
@@ -825,7 +833,7 @@ def continuations(doc: Document, units) -> dict[int, int]:
     이어지는 단위는 대개 바로 다음 단위이고, 대사 객체에서는 화자 이름 값 같은 단위를 건너뛸 수 있다.
 
     구조상 이웃이어야 한다: 한 구간 안에서 줄바꿈 하나로 나뉜 단위(빈 줄은 문단 나눔), 길이 때문에 나뉜
-    단위, 그리고 이웃 구간(_plain_links·_flow_links). 그다음 문장부호로 판단한다(_runs_on).
+    단위, 그리고 이웃 구간(_plain_links·_flow_links). 그다음 문장부호로 판단한다(runs_on).
     끝맺음 기호 없이 끝난 줄을 이어지는 줄로 보는 것은 빈틈 없이 붙은 줄 묶음(문단·메시지 창·한 큐)
     안에서, 그 묶음의 마지막 줄이 끝맺음 기호로 끝날 때(글쓴이가 문장 끝에 기호를 찍는다)뿐이다.
     가사·안내문처럼 줄마다 기호 없이 끊어 쓴 묶음, 일본어 자막처럼 기호를 거의 안 쓰는 글, 그리고 큐와
@@ -853,10 +861,9 @@ def continuations(doc: Document, units) -> dict[int, int]:
         if tight:
             closes[number] = closes[later]
         else:
-            text = _bare(units[number].text)
-            closes[number] = bool(text) and _ending(text) == 'close'
+            closes[number] = closes_sentence(units[number].text)
     return {number: later for number, (later, tight, weak) in neighbours.items()
-            if _runs_on(units[number].text, units[later].text, weak and tight and closes[number])}
+            if runs_on(units[number].text, units[later].text, weak and tight and closes[number])}
 
 
 def _markup_blocks(source: str, suffix: str):

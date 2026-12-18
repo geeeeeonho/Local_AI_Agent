@@ -2,7 +2,10 @@
 
 흐름
   1. 대본을 줄로 나눈다(빈 줄·통째로 괄호인 지문 줄은 말하지 않으므로 뺀다). SRT·WebVTT를 주면
-     큐 글을 한 줄씩 쓴다.
+     큐 글을 한 줄씩 쓴다. 번역의 대본 판정(core.tools.translation)으로 말하지 않을 수 있는 글을 찾는다:
+     장면 제목·인물 이름 줄('INT. HOUSE - DAY', 'ALICE'), 화자 이름표('BOB: …'). 이런 글은 음성에서
+     들리지 않을 때만 자막에서 뺀다(내레이터가 장면 제목을 읽는 영상도 있다). 문장이 다음 줄로 이어지는
+     줄('we should have left' / 'before the storm hit.')은 한 문장으로 보고 새 큐를 강제하지 않는다.
   2. 대본과 인식 결과를 글자 단위로 맞춘다. 대소문자·문장부호·공백·전각/반각 차이는 무시한다.
      인식이 틀린 글자가 있어도 앞뒤가 맞으면 그 사이 대본 글자는 앞뒤 시각 사이에 고르게 놓는다.
   3. 대본 낱말마다 시각을 정해 자막 단어(Word)로 돌려준다. 대본 한 줄은 새 큐에서 시작하도록
@@ -17,10 +20,10 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from difflib import Match, SequenceMatcher
 
-from core.tools import subtitles
+from core.tools import subtitles, translation
 from core.tools.subtitles import Word
 
 CHUNK_CHARS = 240          # 한 번에 맞출 대본 글자 수(줄 단위로 끊는다)
@@ -40,16 +43,34 @@ GUESSED_PROB = 0.3         # 시각을 추정한 단어의 확신도(자막 검�
 DEFAULT_MS_PER_CHAR = 180
 
 _STAGE = re.compile(r'^\s*(?:\[[^\]]*\]|\([^)]*\)|（[^）]*）|【[^】]*】|〔[^〕]*〕)\s*$')
+# 말하지 않을 수 있는 줄(음성에서 들리지 않으면 자막에서 뺀다).
+# 장면 제목: 'INT. HOUSE - DAY' 'EXT/INT CAR' 'I/E' 'EST.', 한국 대본 'S#12.' '씬 3', 'SCENE 4'.
+_HEADING = re.compile(r'^(?:(?:INT|EXT|EST|INT\.?/EXT|EXT\.?/INT|I/E)(?:\.|\s)|S\s*#\s*\d|씬\s*\d|scene\s+\d)',
+                      re.IGNORECASE)
+# Fountain 표기: 강제 장면 제목('.FLASHBACK'), 절('# 1막')·개요('= …'), 쪽 나눔('==='), 가운데 정렬('> 끝 <')
+_FOUNTAIN = re.compile(r'^(?:\.(?=[^.\s])|#|=|>.*<$)')
+# 화면 전환: 'CUT TO:' 'SMASH CUT TO:' 'FADE IN:' 'FADE OUT.' 'FADE TO BLACK.'
+_TRANSITION = re.compile(r'^(?:[^a-z]*\bTO:|FADE (?:IN|OUT|TO BLACK)[.:]?)$')
+# 인물 이름 줄의 덧붙임: 'ALICE (V.O.)' 'BOB (CONT'D)', Fountain 강제 인물 이름 '@McCLANE', 동시 대사 '^'
+_CUE_EXTENSION = re.compile(r'\s*\([^)]*\)\s*\^?$')
+_CUE_ENDINGS = '!?.。！？…'
+_NOTE = re.compile(r'\[\[.*?\]\]')        # Fountain 메모 [[…]]는 읽지 않는다
+CUE_WORDS = 4                               # 인물 이름 줄의 최대 낱말 수
+SCREENPLAY_CUES = 3                         # 인물 이름 줄이 이만큼 있으면 시나리오 형식으로 본다
+_EMPHASIS = re.compile(r'\*+|(?<!\w)_+|_+(?!\w)')   # 시나리오의 강조 표기 *기울임* **굵게** _밑줄_
 
 
 @dataclass(frozen=True)
 class Alignment:
     words: tuple            # 대본 낱말(Word), 시각은 음성에서
-    boundaries: tuple       # 각 줄 첫 단어의 위치(첫 줄 제외) — 이 앞에서 큐를 끊는다
+    boundaries: tuple       # 새 문장으로 시작하는 줄의 첫 단어 위치(첫 줄 제외) — 이 앞에서 큐를 끊는다
     lines: tuple            # 자막에 쓴 대본 줄
     coverage: tuple         # 줄마다 음성에서 찾은 글자 비율(0~1)
     line_starts: tuple      # 줄마다 첫 단어 위치
     unscripted: tuple = ()  # 대본에 없는 말(애드리브 등)로 보이는 인식 단어 묶음 ((Word, …), …)
+    continued: tuple = ()   # 앞 줄의 문장이 이어지는 줄 번호(0부터) — 이 줄은 새 큐를 강제하지 않는다
+    asides: tuple = ()      # 음성에서 들리지 않아 뺀 장면 제목·인물 이름 줄의 글
+    unread_labels: int = 0  # 음성에서 들리지 않아 뺀 화자 이름표 수
 
     @property
     def missed(self):
@@ -57,18 +78,105 @@ class Alignment:
         return tuple(number for number, value in enumerate(self.coverage, 1) if value < FOUND)
 
 
-def script_lines(text):
-    """대본 글 → 자막에 쓸 줄. SRT·WebVTT면 큐마다 한 줄."""
-    text = (text or '').lstrip('﻿')
+@dataclass(frozen=True)
+class ScriptLine:
+    """대본 한 줄. text는 자막에 쓸 글, label은 그 앞의 화자 이름표('BOB: ')."""
+    text: str
+    label: str = ''
+    aside: bool = False         # 장면 제목·인물 이름·화면 전환처럼 말하지 않을 수 있는 줄
+    continues: bool = False     # 앞 줄의 문장이 이 줄로 이어진다(새 큐를 강제하지 않는다)
+
+
+def _kind(line, before_blank, next_line):
+    """'mark'(장면 제목·화면 전환·Fountain 표기), 'cue'(인물 이름 줄) 또는 ''(글). 인물 이름 줄은 Fountain
+    규칙대로 앞이 빈 줄이고 바로 다음 줄에 대사가 있어야 한다. 대소문자가 없는 글(한중일)은 대문자
+    판정을 쓰지 않는다."""
+    if _HEADING.match(line) or _FOUNTAIN.match(line) or _TRANSITION.match(line):
+        return 'mark'
+    if not before_blank or not next_line:
+        return ''
+    name = _CUE_EXTENSION.sub('', line)
+    if line.startswith('@') or (translation.shouting(name) and len(name.split()) <= CUE_WORDS
+                                and not name.endswith(tuple(_CUE_ENDINGS))):
+        return 'cue'
+    return ''
+
+
+def _blocks_of(text):
+    """대본 글 → (줄 묶음 [[(줄, 말하지 않을 수 있음), …], …], 자막 파일인가). 빈 줄·지문 줄·말하지 않을 수
+    있는 줄이 묶음을 나눈다(그 너머로는 문장이 이어진다고 보지 않는다). SRT·WebVTT는 큐 하나가 한 묶음.
+
+    인물 이름 줄이 여럿인 시나리오 형식(Fountain 등)이면 대사는 인물 이름 줄 바로 밑의 묶음뿐이다.
+    나머지 글(지문·표지의 'Title: …')도 말하지 않을 수 있는 줄로 본다."""
     cues = subtitles.parse(text) if '-->' in text else []
-    raw = [' '.join(line.strip() for line in cue.lines if line.strip()) for cue in cues] if cues \
-        else text.splitlines()
+    if cues:
+        joined = (' '.join(line.strip() for line in cue.lines if line.strip()) for cue in cues)
+        return [[(line, False)] for line in joined if line], True
+    raw = [' '.join(_NOTE.sub(' ', line).split()) for line in text.splitlines()]
+    kinds, blank = [], True
+    for index, line in enumerate(raw):
+        if not line or _STAGE.match(line):
+            kinds.append('blank' if not line else 'stage')
+            blank = not line or blank
+            continue
+        kinds.append(_kind(line, blank, raw[index + 1] if index + 1 < len(raw) else ''))
+        blank = False
+    screenplay = kinds.count('cue') >= SCREENPLAY_CUES
+    blocks, current, speaking = [], [], False
+    for line, kind in zip(raw, kinds):
+        if kind in ('blank', 'stage'):
+            if current:
+                blocks.append(current)
+            current = []
+            speaking = speaking and kind == 'stage'      # 대사 중간의 '(beat)'는 대사를 끝내지 않는다
+            continue
+        if kind or (screenplay and not speaking):
+            if current:
+                blocks.append(current)
+            blocks.append([(line, True)])
+            current, speaking = [], kind == 'cue'
+            continue
+        current.append((_EMPHASIS.sub('', line) if screenplay else line, False))
+    if current:
+        blocks.append(current)
+    return blocks, False
+
+
+def parse_script(text):
+    """대본 글 → [ScriptLine, …]. 빈 줄·통째로 괄호인 지문 줄은 뺀다. SRT·WebVTT면 큐마다 한 줄.
+
+    이어짐은 번역의 대사 이어짐 판정(translation.runs_on)과 같다: 쉼표·소문자 시작 같은 분명한 신호는
+    언제나, 끝맺음 기호 없이 끝난 줄은 빈틈 없이 붙은 묶음의 마지막 줄이 끝맺음 기호로 끝날 때만
+    (글쓴이가 문장 끝에 기호를 찍는 흐름). 큐와 큐 사이는 분명한 신호만 쓴다."""
+    text = (text or '').lstrip('\ufeff')
+    blocks, cued = _blocks_of(text)
     lines = []
-    for line in raw:
-        line = ' '.join(line.split())
-        if line and not _STAGE.match(line):
-            lines.append(line)
+    previous = None                     # 이어질 수 있는 앞 줄(큐 사이면 묶음이 달라도)
+    for block in blocks:
+        weak = not cued and translation.closes_sentence(block[-1][0])
+        for position, (line, aside) in enumerate(block):
+            if aside:
+                lines.append(ScriptLine(line, aside=True))
+                previous = None
+                continue
+            speaker = translation.speaker_prefix(line)
+            label, spoken = (line[:speaker.end()], line[speaker.end():].strip()) if speaker else ('', line)
+            if not spoken:
+                lines.append(ScriptLine(line, aside=True))       # 'ALICE:'만 있는 줄
+                previous = None
+                continue
+            joined = (previous is not None and not label and (position > 0 or cued)
+                      and translation.runs_on(previous, spoken, weak and position > 0))
+            lines.append(ScriptLine(spoken, label, continues=joined))
+            previous = spoken
+        if not cued:
+            previous = None             # 빈 줄·지문 너머로는 잇지 않는다
     return lines
+
+
+def script_lines(text):
+    """대본 글 → 자막에 쓸 줄(이름표 포함). SRT·WebVTT면 큐마다 한 줄."""
+    return [line.label + line.text for line in parse_script(text)]
 
 
 def _key(text):
@@ -204,34 +312,107 @@ def _rate(timed):
     return max(40, min(600, sum(span for span, _ in spans) // total)) if total else DEFAULT_MS_PER_CHAR
 
 
+def _match_asides(found, line_keys, skip, heard):
+    """대사를 맞춘 뒤(found), 각 줄 앞부분 skip 글자(이름표, 또는 말하지 않을 수 있는 줄 전체)를 앞뒤 대사가
+    맞은 자리 사이의 아직 쓰지 않은 음성에서 찾아 found에 더한다. 바로 다음 대사 앞의 음성부터 본다
+    (이름표·장면 제목을 읽는다면 그 대사 직전에 읽는다)."""
+    used = set(found.values())
+    keys = [char for char, _start, _end in heard]
+    first, last = [len(keys)] * len(skip), [-1] * len(skip)      # 줄마다 대사가 맞은 처음·끝 위치
+    for (line, _offset), position in found.items():
+        first[line], last[line] = min(first[line], position), max(last[line], position)
+    after = [len(keys)] * (len(skip) + 1)                       # 이 줄부터 끝까지 맞은 가장 앞 위치
+    for line in range(len(skip) - 1, -1, -1):
+        after[line] = min(after[line + 1], first[line])
+    before = -1                                                 # 앞 줄들에서 맞은 가장 뒤 위치
+    for line, cut in enumerate(skip):
+        low, high = before + 1, after[line]
+        before = max(before, last[line])
+        if not cut:
+            continue
+        reach = cut * WINDOW_FACTOR + MIN_BLOCK * 4
+        free = [position for position in range(max(low, high - reach), high) if position not in used]
+        if not free:
+            continue
+        target = line_keys[line][:cut]
+        blocks = [block for block in SequenceMatcher(None, target, [keys[position] for position in free],
+                                                     autojunk=False).get_matching_blocks() if block.size >= MIN_BLOCK]
+        if sum(block.size for block in blocks) < cut * FOUND:
+            continue
+        for block in blocks:
+            for step in range(block.size):
+                found[(line, block.a + step)] = free[block.b + step]
+                used.add(free[block.b + step])
+                before = max(before, free[block.b + step])
+
+
 def align(text, words, *, spaced=True, speech=()):
     """대본 글과 인식 단어 → Alignment. 대본이 음성과 전혀 맞지 않으면 ValueError.
     speech: 말소리 구간 [(시작 ms, 끝 ms)](VAD). 인식이 놓친 대본 줄을 무음이 아니라 말소리에 놓는 데 쓴다."""
-    lines = script_lines(text)
-    if not lines:
+    parsed = parse_script(text)
+    if not parsed:
         raise ValueError('The script has no lines to place')
+    if all(line.aside for line in parsed):
+        parsed = [replace(line, aside=False) for line in parsed]     # 대사가 하나도 없으면 쓴 그대로 맞춘다
     heard = _heard(words)
-    tokens = [_tokens(line, spaced) for line in lines]
+    labels = [_tokens(line.label, spaced) if line.label else [] for line in parsed]
+    tokens = [label + _tokens(line.text, spaced) for label, line in zip(labels, parsed)]
     token_keys = [[_key(token) for token in line] for line in tokens]
     line_keys = [[char for keys in line for char in keys] for line in token_keys]
-    found = _match(line_keys, heard)
-    if not found:
+    # 먼저 대사만 맞춘다. 시나리오의 긴 지문을 함께 맞추면 묶음 대부분이 음성에 없는 글이라 그 묶음의
+    # 대사까지 못 찾는다(실측: Brick & Steel 대사 23줄 중 9줄). 이름표·말하지 않을 수 있는 줄은 그다음
+    # 앞뒤 대사 사이의 남은 음성에서 찾는다: 실제로 들리는지는 음성이 정한다.
+    skip = [len(line_keys[index]) if line.aside else sum(len(keys) for keys in token_keys[index][:len(labels[index])])
+            for index, line in enumerate(parsed)]
+    spoken = _match([keys[cut:] for keys, cut in zip(line_keys, skip)], heard)
+    if not spoken:
         raise ValueError('The script does not match the speech in this file')
+    found = {(line, offset + skip[line]): position for (line, offset), position in spoken.items()}
+    _match_asides(found, line_keys, skip, heard)
 
-    # 낱말마다: 맞은 글자의 시각(없으면 None), 비교 글자 수
-    items, coverage = [], []
+    # 낱말마다: [줄, 글, 맞은 글자의 시각(없으면 None), 비교 글자 수(1 이상), 맞았나, 맞은 인식 글자 위치,
+    #           비교 글자 수]
+    per_line = []
     for line_index, line in enumerate(token_keys):
-        offset, matched = 0, 0
+        offset, row = 0, []
         for token_index, keys in enumerate(line):
             hits = [found[(line_index, offset + i)] for i in range(len(keys)) if (line_index, offset + i) in found]
-            matched += len(hits)
             span = (heard[hits[0]][1], heard[hits[-1]][2]) if hits else None
-            items.append([line_index, tokens[line_index][token_index], span, max(1, len(keys)), bool(hits)])
+            row.append([line_index, tokens[line_index][token_index], span, max(1, len(keys)), bool(hits), hits,
+                        len(keys)])
             offset += len(keys)
-        coverage.append(matched / len(line_keys[line_index]) if line_keys[line_index] else 1.0)
+        per_line.append(row)
+
+    def heard_share(row):
+        """낱말들의 글자 가운데 음성에서 찾은 비율(비교할 글자가 없으면 1)."""
+        size = sum(item[6] for item in row)
+        return sum(len(item[5]) for item in row) / size if size else 1.0
+
+    # 음성에서 들리지 않는 이름표·말하지 않을 수 있는 줄은 자막에서 뺀다. 모두 빠지면 대본 그대로 쓴다.
+    dropped = {index for index, line in enumerate(parsed) if line.aside and heard_share(per_line[index]) < FOUND}
+    unread = 0
+    kept, lines, coverage, continued = [], [], [], []
+    for index, line in enumerate(parsed):
+        if index in dropped:
+            continue
+        row = per_line[index]
+        count = len(labels[index])
+        shown = line.label + line.text
+        if count and heard_share(row[:count]) < FOUND and len(row) > count:
+            row, shown = row[count:], line.text
+            unread += 1
+        if line.continues and kept and kept[-1] == index - 1:
+            continued.append(len(lines))
+        kept.append(index)
+        lines.append(shown)
+        coverage.append(heard_share(row))
+        per_line[index] = row
+    items = []
+    for number, index in enumerate(kept):
+        items += [[number, *item[1:5]] for item in per_line[index]]
     rate = _rate([(span[0], span[1], size) for _line, _text, span, size, hit in items if hit])
     # 말소리가 있던 시간: VAD 구간 + 대본과 맞지 않은 인식 단어(인식은 했지만 글이 틀린 곳)
-    used = set(found.values())
+    used = {position for index in kept for item in per_line[index] for position in item[5]}
     voiced = list(speech or ()) + [(start, end) for index, (_char, start, end) in enumerate(heard)
                                    if index not in used]
     _fill(items, rate, _merge_spans(voiced))
@@ -243,8 +424,11 @@ def align(text, words, *, spaced=True, speech=()):
             previous = line_index
         start, end = span
         out.append(Word(start, max(end, start + 1), text_, 1.0 if hit else GUESSED_PROB))
-    return Alignment(tuple(out), tuple(starts[1:]), tuple(lines), tuple(coverage), tuple(starts),
-                     _unscripted(words, used, out))
+    joined = set(continued)
+    opening = [start for number, start in enumerate(starts) if number and number not in joined]
+    return Alignment(tuple(out), tuple(opening), tuple(lines), tuple(coverage), tuple(starts),
+                     _unscripted(words, used, out), tuple(continued),
+                     tuple(parsed[index].text for index in sorted(dropped)), unread)
 
 
 UNSCRIPTED_MIN_MS = 700    # 이보다 짧은 대본 밖 말(맞장구 한 마디·잡음)은 자막으로 만들지 않는다
@@ -283,7 +467,7 @@ def with_unscripted(placed):
     (단어, 끊을 위치, 언제나 지킬 경계(대본 글 ↔ 인식 글), 대본 밖 묶음의 시간 구간).
     대본 밖 묶음과 대본 줄은 서로 다른 큐에서 시작하고 한 큐로 합치지 않는다."""
     items = [(word.start, 0, index, word) for index, word in enumerate(placed.words)]
-    line_start = set(placed.line_starts)
+    line_start = set(placed.boundaries) | set(placed.line_starts[:1])     # 이어지는 줄은 새 큐를 열지 않는다
     for number, run in enumerate(placed.unscripted):
         items += [(word.start, 1, (number, position), word) for position, word in enumerate(run)]
     items.sort(key=lambda item: (item[0], item[1]))

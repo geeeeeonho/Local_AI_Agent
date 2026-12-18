@@ -96,6 +96,8 @@ class Result:
     translation_error: str = ''     # 번역만 실패(원어 자막은 만들었음). 다시 실행하면 번역만 다시 한다.
     script: str = ''                # 글을 가져온 대본 파일(없으면 인식한 글)
     script_missed: tuple = ()       # 음성에서 찾지 못해 시각을 추정한 대본 줄 번호(대본 기준, 1부터)
+    script_asides: tuple = ()       # 음성에 없어 자막에서 뺀 장면 제목·인물 이름 줄의 글
+    script_labels: int = 0          # 음성에 없어 자막에서 뺀 화자 이름표('BOB: ') 수
     set_aside: tuple = ()           # 대본 자막에 이름을 내주고 '이름.<언어>.확장자'로 보관한 기존 자막
     renamed_from: Path | None = None    # 이름을 번역한 사본을 만들었으면 원본 경로(source가 사본, 원본은 그대로)
     untranslated: tuple = ()        # 번역 자막에서 원문으로 남은 큐 ((큐 번호, 시작 ms, 원문), …)
@@ -1119,6 +1121,8 @@ class SubtitleService:
                         review_note=review_note,
                         script=str(options.script) if placed is not None else '',
                         script_missed=placed.missed if placed is not None else (),
+                        script_asides=placed.asides if placed is not None else (),
+                        script_labels=placed.unread_labels if placed is not None else 0,
                         set_aside=tuple(aside), renamed_from=media if renamed is not None else None,
                         relistened=relistened, unscripted=unscripted if placed is not None else (),
                         fixes=tuple(fixes))
