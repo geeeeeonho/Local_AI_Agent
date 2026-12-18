@@ -42,6 +42,7 @@ def _variables(w):
     w.subtitle_gpu = tk.BooleanVar(master=root, value=True)
     w.subtitle_sensitive = tk.BooleanVar(master=root, value=False)
     w.subtitle_auto_review = tk.BooleanVar(master=root, value=True)
+    w.subtitle_restore = tk.BooleanVar(master=root, value=True)
     w.subtitle_auto_term_review = tk.BooleanVar(master=root, value=False)
     w.subtitle_lines = tk.StringVar(master=root, value=tuple(LINES)[0])
     w.subtitle_chars = tk.StringVar(master=root, value='자동')
@@ -238,6 +239,10 @@ def build(parent, w, toolbar=None):
     _check(options, '만든 뒤 자동 검수', w.subtitle_auto_review,
            '자막을 만들자마자 문장 중간에서 잘린 조각 합치기, 어색한 끊김 옮기기, 줄 나눔·겹침 고치기를 하고, 번역은 '
            '고친 자막으로 합니다. 고친 곳은 [검토 · 정리 내역]에 적습니다.')
+    _check(options, 'AI 인식 교정 (대본·용어집 근거)', w.subtitle_restore,
+           '대본이나 [파일 번역]의 용어집이 있으면, 번역 모델이 그것을 근거로 잘못 들은 이름·낱말을 찾아 확실한 것만 '
+           '고칩니다. 애매한 곳은 고치지 않고 [검토 · 정리 내역]에 적습니다. 대본이 있으면 대본에 없는 말만 봅니다. '
+           '근거가 없으면 하지 않습니다.')
     _check(options, 'GPU 사용', w.subtitle_gpu,
            'NVIDIA GPU 빌드가 있으면 사용하고, 실패하면 자동으로 CPU로 다시 실행합니다.')
     hint = folds.add(advanced, 'hint', '용어 힌트').body

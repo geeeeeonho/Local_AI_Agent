@@ -20,6 +20,7 @@ from core.tools.translation import (verify_codes, code_changes, LATIN_TARGET, ke
                                     render, restore, speaker_prefix, split_masked,
                                     continuations)
 from integrations.ollama.client import ModelServerError, OllamaClient, OutputLimitError, local_model_name
+from core.tools import restoration
 from collections import Counter
 from .translation_memory import (Checkpoint, TranslationMemory, default_protector, initial_memory, name_counts,
                                  job_key, json_object, prune, strip_reasoning, update_rolling, ROLLING_PAIRS,
@@ -97,6 +98,7 @@ TRANSPORT_RETRIES = 2
 # 검증에 걸려 다시 물을 때는 시도마다 바꾼다: 같은 seed·같은 프롬프트는 같은 답(같은 실패)을 되풀이한다.
 SEED = 7
 SERVER_RETRIES = 3        # 모델 서버 오류(실행기 종료·서버 바쁨·응답 끊김)를 다시 묻는 횟수
+RESTORE_PREDICT = 2048     # 원문 복원 지적 목록(JSON)에 주는 출력 토큰(평가 도구와 같은 값)
 SERVER_RETRY_DELAY = 5    # 초. 다시 물을 때마다 늘린다(5·10·15초): 실행기가 다시 뜰 시간
 READY_WAIT = 15.0      # Ollama가 막 켜졌을 때 모델 목록을 기다리는 최대 초
 
@@ -2374,6 +2376,27 @@ class TranslationService:
             return found
         finally:
             point.close()
+
+    def review_source(self,model,requests,*,language='',cancelled=None,progress=None):
+        """원문 복원(core.tools.restoration) 요청들 → 요청마다 Finding 목록. 답 형식이 깨진 요청은 빈 목록
+        (원문을 그대로 둔다). 자막 만들기가 인식 결과를 검수할 때 쓴다. progress(끝낸 수, 전체)."""
+        model=local_model_name(model)
+        client=_CountedClient(self.client_factory(self._ready(model)),cancelled,self._contexts)
+        found=[]
+        for number,shown in enumerate(requests):
+            if cancelled and cancelled():
+                raise InterruptedError('Cancelled')
+            messages=restoration.messages(shown,language)
+            size=sum(len(item['content']) for item in messages)
+            answer=client.chat(model,messages,temperature=.2,format=restoration.REVIEW_SCHEMA,think=False,
+                               num_ctx=max(8192,size//2+4096),num_predict=RESTORE_PREDICT)
+            try:
+                found.append(restoration.parse(answer,[item['id'] for item in shown['segments']]))
+            except ValueError:
+                found.append([])
+            if progress:
+                progress(number+1,len(requests))
+        return found
 
     def translated_names(self,paths,model,target,*,terms=None,cancelled=None):
         """{경로: 번역된 이름(확장자 제외) 또는 None}. 처음 정한 이름은 작업 기록 폴더에 (Windows에서는

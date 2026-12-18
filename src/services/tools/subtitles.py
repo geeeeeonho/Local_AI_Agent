@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -25,7 +26,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
-from core.tools import asr_review, script_align, speech, subtitle_sync, subtitles
+from core.tools import asr_review, restoration, script_align, speech, subtitle_sync, subtitles
 from core.tools.translation import read_source
 from integrations.speech.engine import EngineMissing, SpeechEngine
 from services.tools.languages import LANGUAGES, detect_language
@@ -53,6 +54,11 @@ class Options:
     sensitive_vad: bool = False     # 작은 목소리 우선(누락 줄이기). 깨끗한 녹음은 오히려 나빠질 수 있다.
     script: str = ''                # 대본 파일(선택). 주면 자막 글은 대본 그대로, 시각만 인식에서 가져온다.
     auto_review: bool = True        # 만든 뒤 바로 검수(조각 합치기·어색한 끊김·줄 나눔·겹침)하고 번역한다
+    # 용어집('원문 = 번역' 줄). 원문 표기를 인식 힌트·이름 교정·AI 원문 복원의 근거로 쓴다.
+    glossary: str = ''
+    # AI 원문 복원에 쓸 Ollama 모델. 비우면 하지 않는다. 대본이나 용어집이 있을 때만 묻는다(근거 없는
+    # 추측 교정은 평가에서 지어낸 교정이 나왔다).
+    restore_model: str = ''
 
 
 @dataclass(frozen=True)
@@ -98,6 +104,10 @@ class Result:
     script_missed: tuple = ()       # 음성에서 찾지 못해 시각을 추정한 대본 줄 번호(대본 기준, 1부터)
     script_asides: tuple = ()       # 음성에 없어 자막에서 뺀 장면 제목·인물 이름 줄의 글
     script_labels: int = 0          # 음성에 없어 자막에서 뺀 화자 이름표('BOB: ') 수
+    names_fixed: tuple = ()         # 용어집·대본 표기로 맞춘 이름 ((시작 ms, 전, 후), …)
+    restored: tuple = ()            # AI 원문 복원으로 고친 곳 ((시작 ms, 전, 후, 유형), …)
+    restore_flags: tuple = ()       # AI가 확인을 권한 곳(고치지 않음) ((시작 ms, 전, 후, 판정), …)
+    restore_note: str = ''          # AI 원문 복원을 하지 못한 이유
     set_aside: tuple = ()           # 대본 자막에 이름을 내주고 '이름.<언어>.확장자'로 보관한 기존 자막
     renamed_from: Path | None = None    # 이름을 번역한 사본을 만들었으면 원본 경로(source가 사본, 원본은 그대로)
     untranslated: tuple = ()        # 번역 자막에서 원문으로 남은 큐 ((큐 번호, 시작 ms, 원문), …)
@@ -471,6 +481,98 @@ def _language_name(code):
     found = next((item for item in LANGUAGES if item.code == code), None) or \
         next((item for item in LANGUAGES if item.code.split('-')[0] == base), None)
     return found.name if found else ''
+
+
+_HANGUL = re.compile(r'[\uac00-\ud7a3]')
+_KANA = re.compile(r'[\u3040-\u30ff]')
+_HAN = re.compile(r'[\u3400-\u9fff\uf900-\ufaff]')
+
+
+def fits_language(term, code):
+    """용어집 원문 표기가 이 언어의 음성에 나올 법한 글자인가. 모르는 언어('auto')면 쓰지 않는다.
+    라틴 문자 이름은 어느 언어에서나 나올 수 있다(한국어 방송의 'iPhone'). 한글·가나·한자는 그 언어만."""
+    base = str(code or '').split('-')[0]
+    if not base or base == 'auto':
+        return False
+    if _HANGUL.search(term):
+        return base == 'ko'
+    if _KANA.search(term):
+        return base == 'ja'
+    if _HAN.search(term):
+        return base in ('zh', 'ja', 'yue')
+    return any(char.isalpha() for char in term)
+
+
+def trusted_terms(glossary_text, script):
+    """(용어집 원문 표기들, 대본의 인물 이름·고유명사들). 둘 다 그 영상에서 실제로 쓰는 철자다."""
+    try:
+        glossary = list(parse_glossary(glossary_text)) if glossary_text else []
+    except ValueError:
+        glossary = []
+    characters = []
+    if script is not None:
+        parsed = script_align.parse_script(script)
+        characters = asr_review.script_names([line.text for line in parsed if not line.aside],
+                                             [line.speaker for line in parsed if line.speaker])
+    return glossary, characters
+
+
+def _overlapping(segments, runs):
+    """대본에 없는 말 묶음(단어들)과 시간이 겹치는 인식 구간 번호."""
+    spans = [(run[0].start, run[-1].end) for run in runs]
+    return [index for index, segment in enumerate(segments)
+            if any(start < segment.end and segment.start < end for start, end in spans)]
+
+
+RESTORE_BATCH = 20          # AI 원문 복원 한 요청의 최대 구간 수(앞뒤 문맥이 되도록 이어진 구간끼리)
+RESTORE_CHARS = 900         # 한 요청의 구간 글 길이 상한. 짧은 구간이 많으면 한 요청에 더 담아 요청 수를 줄인다
+RESTORE_SCRIPT_MS = 20000   # 대본에 없는 말 앞뒤로 근거로 보여 줄 대본 줄의 시간 범위
+RESTORE_SCRIPT_LINES = 10
+
+
+def _grounded(finding):
+    """근거 없이 '확정'한 교정은 보류로 낮춘다: 자막은 사람이 말한 그대로가 기본이다. 모의 검증에서 작은
+    모델이 구어 '그쵸'를 근거 없이(evidence 'none') '그렇죠'로 고쳤다. 근거는 용어집·대본·요약·다른 구간."""
+    if finding.verdict == 'confirmed' and finding.evidence.strip().lower() in ('', 'none', 'reading'):
+        return replace(finding, verdict='hold')
+    return finding
+
+
+def restoration_requests(segments, targets, *, glossary=(), characters=(), placed=None):
+    """AI 원문 복원 요청들과 요청마다의 {구간 ID: 구간 번호}. 이어진 구간끼리 묶어 앞뒤 문맥을 함께 보인다.
+    대본이 있으면(placed) 그 구간 근처 대본 줄을 'script' 근거로 붙인다."""
+    groups, current, size, previous = [], [], 0, None
+    for index in targets:
+        text = segments[index].text
+        follows, previous = previous is not None and index == previous + 1, index
+        if not any(char.isalpha() for char in text):
+            continue                  # 글자가 없는 구간(숫자·♪)은 고칠 말이 없다(이어진 흐름은 끊지 않는다)
+        if current and (not follows or len(current) >= RESTORE_BATCH or size + len(text) > RESTORE_CHARS):
+            groups.append(current)
+            current, size = [], 0
+        current.append(index)
+        size += len(text)
+    if current:
+        groups.append(current)
+    starts = []
+    if placed is not None:
+        starts = [(placed.words[start].start, line) for start, line in zip(placed.line_starts, placed.lines)]
+    requests = []
+    for group in groups:
+        ids = {'s%d' % index: index for index in group}
+        shown = {'segments': [{'id': key, 'text': segments[index].text} for key, index in ids.items()]}
+        if glossary:
+            shown['glossary'] = [{'term': term} for term in list(glossary)[:80]]
+        if characters:
+            shown['characters'] = list(characters)[:40]
+        if starts:
+            low = segments[group[0]].start - RESTORE_SCRIPT_MS
+            high = segments[group[-1]].end + RESTORE_SCRIPT_MS
+            near = [line for start, line in starts if low <= start <= high][:RESTORE_SCRIPT_LINES]
+            if near:
+                shown['script'] = near
+        requests.append((shown, ids))
+    return requests
 
 
 def _segment_dict(segment):
@@ -951,6 +1053,54 @@ class SubtitleService:
                                     ensure_ascii=False), encoding='utf-8')
         return segments, tuple(done)
 
+    def _restore(self, work, segments, targets, model, code, glossary, characters, placed, report, cancelled):
+        """AI 원문 복원(core.tools.restoration): 확정 교정만 단어 시각을 지켜 반영하고, 재추출·보류는 확인 목록에
+        남긴다. 모델을 쓸 수 없으면 원래 구간 그대로와 이유. 답은 작업 폴더에 보관해 다시 묻지 않는다.
+        → (구간들, ((시작, 전, 후, 유형), …), ((시작, 전, 후, 판정), …), 하지 못한 이유)."""
+        requests = restoration_requests(segments, targets, glossary=glossary, characters=characters, placed=placed)
+        review_source = getattr(self.translator, 'review_source', None)
+        if not requests:
+            return segments, (), (), ''
+        if review_source is None:
+            return segments, (), (), 'AI review is not available'
+        key = hashlib.sha256(json.dumps([model, [shown for shown, _ids in requests]], ensure_ascii=False,
+                                        sort_keys=True).encode('utf-8')).hexdigest()
+        cache = work / ('restore-%s.json' % key[:16])
+        found = None
+        if cache.is_file():
+            try:
+                found = [[restoration.Finding(**item) for item in row]
+                         for row in json.loads(cache.read_text(encoding='utf-8'))]
+            except (OSError, ValueError, TypeError):
+                cache.unlink(missing_ok=True)
+        if found is None or len(found) != len(requests):
+            report('review', 0.0, 'AI 원문 검수')
+            try:
+                found = review_source(model, [shown for shown, _ids in requests], language=_language_name(code),
+                                      cancelled=cancelled,
+                                      progress=lambda done, total: report('review', done / total,
+                                                                          'AI 원문 검수 %d/%d' % (done, total)))
+            except InterruptedError:
+                raise
+            except Exception as exc:                # 모델이 없거나 서버 오류: 자막은 인식 글 그대로 만든다
+                return segments, (), (), str(exc) or exc.__class__.__name__
+            cache.write_text(json.dumps([[restoration.record(item) for item in row] for row in found],
+                                        ensure_ascii=False), encoding='utf-8')
+        segments, applied, flagged = list(segments), [], []
+        for (shown, ids), findings in zip(requests, found):
+            findings = [_grounded(finding) for finding in findings if finding.before.strip() != finding.after.strip()]
+            result = restoration.apply({key: segments[index].text for key, index in ids.items()}, findings)
+            for finding in result.applied:
+                index = ids[finding.segment]
+                applied.append((segments[index].start, finding.before, finding.after, finding.type))
+            for key, index in ids.items():
+                if result.segments[key] != segments[index].text:
+                    segments[index] = asr_review.retext(segments[index], result.segments[key])
+            for finding in result.flagged:
+                flagged.append((segments[ids[finding.segment]].start, finding.before, finding.after,
+                                finding.verdict))
+        return segments, tuple(applied), tuple(flagged), ''
+
     def _recognize_snippets(self, snippets, languages, model, options, work, report, cancelled, quality='best'):
         """재인식 구간들을 언어별로 묶어 whisper-cli 한 번에 인식한다(모델을 구간마다 다시 올리지 않는다).
         묶음이 실패하면 그 묶음만 구간별로 다시 시도해, 한 구간의 문제가 다른 구간을 막지 않게 한다.
@@ -1019,6 +1169,13 @@ class SubtitleService:
         script = read_source(Path(options.script))[0] if options.script else None
         if script is not None and not script_align.script_lines(script):
             raise ValueError('The script has no lines to place')
+        glossary, characters = trusted_terms(options.glossary, script)
+        typed = options.prompt               # 사용자가 적은 힌트(대본 줄 다시 듣기는 이름 대신 대본 글을 힌트로 쓴다)
+        hint = asr_review.recognition_hint(characters + [term for term in glossary
+                                                         if fits_language(term, language_code(options.language))])
+        if hint:
+            # 용어집·대본의 이름을 인식 힌트로 준다(언어를 고른 경우만 용어집을 쓴다: 다른 언어 용어집은 방해된다)
+            options = replace(options, prompt=(options.prompt + ' ' + hint).strip())
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self._prune()
         work = self.work_dir / self._key(media, options)
@@ -1041,19 +1198,37 @@ class SubtitleService:
                 data.get(speech.VAD_MAP_KEY) or ())
             if script is not None:
                 # 대본 줄을 음성에서 찾지 못한 구간만, 그 줄 글을 힌트로 다시 듣는다(오디오가 남아 있을 때).
-                segments, relistened = self._script_relisten(media, options, work, segments, script, code,
-                                                             rules, duration, voiced, report, cancelled)
+                # 엔진은 힌트를 600자에서 자르므로, 이름 힌트를 빼야 대본 줄 힌트가 잘리지 않는다(대본 글에 이름이 있다)
+                segments, relistened = self._script_relisten(media, replace(options, prompt=typed), work, segments,
+                                                             script, code, rules, duration, voiced, report, cancelled)
         finally:
             for name in ('audio.wav',) + tuple('input' + suffix for suffix in sorted(speech.NATIVE_AUDIO)):
                 (work / name).unlink(missing_ok=True)       # 큰 임시 오디오는 끝나면 지운다
-        report('write', 0.0, '')
         cleaned = speech.clean(segments, keep_sounds=options.keep_sounds)
+        trusted = characters + [term for term in glossary if fits_language(term, code)]
+        cleaned.segments, names_fixed = asr_review.correct_names(cleaned.segments, trusted)
         placed, unscripted = None, ()
-        if script is not None:
+
+        def place():
             # 대본이 있으면 글은 대본 그대로, 시각만 인식 결과에서. 대본 한 줄은 새 큐에서 시작한다.
             # VAD가 찾은 말소리 구간(원래 시간)을 함께 넘겨, 인식이 놓친 줄을 무음이 아닌 말소리에 놓는다.
-            placed = script_align.align(script, speech.words_of(cleaned.segments), spaced=rules.spaced,
-                                        speech=voiced)
+            return script_align.align(script, speech.words_of(cleaned.segments), spaced=rules.spaced,
+                                      speech=voiced)
+
+        if script is not None:
+            placed = place()
+        restored, restore_flags, restore_note = (), (), ''
+        if options.restore_model and (script is not None or trusted):
+            # AI 원문 복원: 대본이 있으면 대본에 없는 말(인식 글이 자막에 남는 곳)만, 없으면 전체를 묻는다.
+            targets = (_overlapping(cleaned.segments, placed.unscripted) if placed is not None
+                       else range(len(cleaned.segments)))
+            cleaned.segments, restored, restore_flags, restore_note = self._restore(
+                work, cleaned.segments, tuple(targets), options.restore_model, code,
+                [term for term in glossary if fits_language(term, code)], characters, placed, report, cancelled)
+            if placed is not None and restored:
+                placed = place()
+        report('write', 0.0, '')
+        if script is not None:
             # 대본에 없는 말(애드리브 등)은 인식한 글로 채운다(검토 목록에 알린다).
             merged, boundaries, strict, unscripted = script_align.with_unscripted(placed)
             cues = subtitles.build_cues(merged, rules, boundaries=boundaries, strict=strict)
@@ -1078,6 +1253,7 @@ class SubtitleService:
                          for line in placed.missed)
                    + tuple((start, '', 'not in script') for start, _end in unscripted)
                    if placed is not None else cleaned.flagged)
+        flagged += tuple((start, '', 'AI suggests a check') for start, *_rest in restore_flags)
         for start, text, reason in flagged:
             number = next((i for i, cue in enumerate(cues, 1) if cue.end > start), len(cues))
             review.append(subtitles.Review(number, reason))
@@ -1123,6 +1299,8 @@ class SubtitleService:
                         script_missed=placed.missed if placed is not None else (),
                         script_asides=placed.asides if placed is not None else (),
                         script_labels=placed.unread_labels if placed is not None else 0,
+                        names_fixed=names_fixed, restored=restored, restore_flags=restore_flags,
+                        restore_note=restore_note,
                         set_aside=tuple(aside), renamed_from=media if renamed is not None else None,
                         relistened=relistened, unscripted=unscripted if placed is not None else (),
                         fixes=tuple(fixes))
