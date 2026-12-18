@@ -85,6 +85,7 @@ class ScriptLine:
     label: str = ''
     aside: bool = False         # 장면 제목·인물 이름·화면 전환처럼 말하지 않을 수 있는 줄
     continues: bool = False     # 앞 줄의 문장이 이 줄로 이어진다(새 큐를 강제하지 않는다)
+    speaker: str = ''           # 인물 이름 줄이면 그 이름, 이름표가 있으면 이름표의 이름
 
 
 def _kind(line, before_blank, next_line):
@@ -103,7 +104,8 @@ def _kind(line, before_blank, next_line):
 
 
 def _blocks_of(text):
-    """대본 글 → (줄 묶음 [[(줄, 말하지 않을 수 있음), …], …], 자막 파일인가). 빈 줄·지문 줄·말하지 않을 수
+    """대본 글 → (줄 묶음 [[(줄, 종류), …], …], 자막 파일인가). 종류는 ''(대사) 또는 말하지 않을 수 있는
+    줄의 'mark'·'cue'·'action'. 빈 줄·지문 줄·말하지 않을 수
     있는 줄이 묶음을 나눈다(그 너머로는 문장이 이어진다고 보지 않는다). SRT·WebVTT는 큐 하나가 한 묶음.
 
     인물 이름 줄이 여럿인 시나리오 형식(Fountain 등)이면 대사는 인물 이름 줄 바로 밑의 묶음뿐이다.
@@ -111,7 +113,7 @@ def _blocks_of(text):
     cues = subtitles.parse(text) if '-->' in text else []
     if cues:
         joined = (' '.join(line.strip() for line in cue.lines if line.strip()) for cue in cues)
-        return [[(line, False)] for line in joined if line], True
+        return [[(line, '')] for line in joined if line], True
     raw = [' '.join(_NOTE.sub(' ', line).split()) for line in text.splitlines()]
     kinds, blank = [], True
     for index, line in enumerate(raw):
@@ -133,10 +135,10 @@ def _blocks_of(text):
         if kind or (screenplay and not speaking):
             if current:
                 blocks.append(current)
-            blocks.append([(line, True)])
+            blocks.append([(line, kind or 'action')])
             current, speaking = [], kind == 'cue'
             continue
-        current.append((_EMPHASIS.sub('', line) if screenplay else line, False))
+        current.append((_EMPHASIS.sub('', line) if screenplay else line, ''))
     if current:
         blocks.append(current)
     return blocks, False
@@ -154,9 +156,10 @@ def parse_script(text):
     previous = None                     # 이어질 수 있는 앞 줄(큐 사이면 묶음이 달라도)
     for block in blocks:
         weak = not cued and translation.closes_sentence(block[-1][0])
-        for position, (line, aside) in enumerate(block):
-            if aside:
-                lines.append(ScriptLine(line, aside=True))
+        for position, (line, kind) in enumerate(block):
+            if kind:
+                name = _CUE_EXTENSION.sub('', line).lstrip('@').rstrip('^ ').strip() if kind == 'cue' else ''
+                lines.append(ScriptLine(line, aside=True, speaker=name))
                 previous = None
                 continue
             speaker = translation.speaker_prefix(line)
@@ -167,7 +170,7 @@ def parse_script(text):
                 continue
             joined = (previous is not None and not label and (position > 0 or cued)
                       and translation.runs_on(previous, spoken, weak and position > 0))
-            lines.append(ScriptLine(spoken, label, continues=joined))
+            lines.append(ScriptLine(spoken, label, continues=joined, speaker=speaker.group(1).strip() if speaker else ''))
             previous = spoken
         if not cued:
             previous = None             # 빈 줄·지문 너머로는 잇지 않는다

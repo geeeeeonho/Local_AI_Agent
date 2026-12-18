@@ -56,7 +56,8 @@ _REASONS = {'low confidence': '인식 확신도 낮음', 'fast reading speed': '
             'language mismatch': '다른 언어로 인식된 듯함', 'possible missing speech': '말소리가 있는데 자막 없음',
             'script line not heard': '대본 줄을 음성에서 찾지 못해 시각을 추정함',
             'kept in source language': '번역 자막에 원문이 남음(번역 실패)',
-            'not in script': '대본에 없는 말 — 인식한 글로 채움'}
+            'not in script': '대본에 없는 말 — 인식한 글로 채움',
+            'AI suggests a check': 'AI가 확인을 권함(고치지 않음)'}
 _WHY = {'recovered missing speech': '누락된 발언을 찾아 넣음', 'clearly higher confidence': '확신도가 명확히 높아 교체',
         'same text': '다시 인식해도 같음', 'not clearly better; kept original': '명확히 낫지 않아 원래 결과 유지',
         'no candidate text': '다시 인식해도 말소리 없음', 'candidate confidence too low': '확신도가 낮아 넣지 않음'}
@@ -65,6 +66,32 @@ _WHY = {'recovered missing speech': '누락된 발언을 찾아 넣음', 'clearl
 def _clock(ms):
     seconds = int(ms // 1000)
     return '%02d:%02d:%02d' % (seconds // 3600, seconds // 60 % 60, seconds % 60)
+
+
+_FINDING_TYPES = {'typo': '오타', 'ocr_confusable': '비슷한 글자', 'homophone': '같은 소리 다른 말',
+                  'proper_noun': '고유명사', 'loanword': '외래어', 'word_omission': '빠진 낱말',
+                  'sentence_omission': '빠진 문장', 'meaning_order': '어순·뜻'}
+
+
+def correction_lines(result):
+    """인식 교정 내역: 용어집·대본 표기로 맞춘 이름, AI 원문 복원으로 고친 곳·확인을 권한 곳."""
+    lines = []
+    fixed = getattr(result, 'names_fixed', ())
+    if fixed:
+        lines.append('용어집·대본 표기로 맞춘 이름 %d곳: %s' % (len(fixed), ', '.join(
+            '%s → %s' % (before, after) for _start, before, after in fixed[:10]) + (' …' if len(fixed) > 10 else '')))
+    restored = getattr(result, 'restored', ())
+    if restored:
+        lines.append('AI 인식 교정 %d곳: %s' % (len(restored), ', '.join(
+            '%s %s → %s(%s)' % (_clock(start), before or '…', after, _FINDING_TYPES.get(kind, kind))
+            for start, before, after, kind in restored[:10]) + (' …' if len(restored) > 10 else '')))
+    flags = getattr(result, 'restore_flags', ())
+    if flags:
+        lines.append('AI가 확인을 권한 곳 %d곳(고치지 않음): %s' % (len(flags), ', '.join(
+            '%s %s' % (_clock(start), before or after or '') for start, before, after, _verdict in flags[:10])))
+    if getattr(result, 'restore_note', ''):
+        lines.append('AI 인식 교정을 하지 못함: ' + result.restore_note)
+    return lines
 
 
 def report_text(result):
@@ -92,6 +119,7 @@ def report_text(result):
         if unscripted:
             lines.append('대본에 없는 말 %d곳은 인식한 글로 채움: %s' % (
                 len(unscripted), ', '.join(_clock(start) for start, _end in unscripted[:20])))
+    lines += correction_lines(result)
     if getattr(result, 'renamed_from', None):
         lines.append('파일 이름 번역(원본은 그대로): %s → 사본 %s' % (result.renamed_from.name, result.source.name))
     for kept in getattr(result, 'set_aside', ()):
@@ -235,6 +263,7 @@ class SubtitleController:
                 'quality': self.subtitle_quality, 'vad': self.subtitle_vad,
                 'keep_sounds': self.subtitle_keep_sounds, 'gpu': self.subtitle_gpu,
                 'sensitive_vad': self.subtitle_sensitive, 'auto_review': self.subtitle_auto_review,
+                'restore': self.subtitle_restore,
                 'mode': self.subtitle_mode, 'auto_term_review': self.subtitle_auto_term_review,
                 'remember_terms': self.subtitle_terms_editor.remember}
 
@@ -828,6 +857,9 @@ class SubtitleController:
                                             '여러 파일은 [대본 폴더…]를 고르세요(같은 이름의 대본을 찾아 씁니다).')
                 return
             options = replace(options, script=script)
+        # 인식 교정 근거: [파일 번역]의 고정 용어집(원문 표기)과 대본. AI 원문 복원은 번역 모델로 한다.
+        options = replace(options, glossary=self.services.settings.translation_preferences().get('glossary', ''),
+                          restore_model=self.subtitle_llm.get() if self.subtitle_restore.get() else '')
         translate = None
         if self.subtitle_translate.get():
             if not self.subtitle_llm.get():

@@ -129,6 +129,11 @@ def messages(shown, language=''):
     if shown.get('reading'):
         lines.append('Second extraction of the same source (independent, may have its own errors): '
                      + json.dumps(shown['reading'], ensure_ascii=False))
+    if shown.get('script'):
+        # 자막 만들기: 같은 녹음의 대본(말하려던 글). 이름·용어의 강한 근거지만 애드리브는 오류가 아니다.
+        lines.append('Script of this recording near these segments (the intended wording, use it as evidence '
+                     '"script" for names, terms and misheard words; speakers may ad-lib, skip or reword lines, '
+                     'which is NOT an error): ' + json.dumps(shown['script'], ensure_ascii=False))
     lines.append('Segments to review:\n' + json.dumps(shown['segments'], ensure_ascii=False, indent=0))
     return [{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': '\n\n'.join(lines)}]
 

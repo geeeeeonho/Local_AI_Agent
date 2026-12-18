@@ -229,3 +229,144 @@ def similar_names(segments, *, threshold=0.8, limit=20):
             if SequenceMatcher(None, first.lower(), second.lower()).ratio() >= threshold:
                 pairs.append((first, counts[first], second, counts[second]))
     return pairs[:limit]
+
+
+def _name_counts(texts):
+    """글들에서 고유명사 후보와 횟수. 문장 첫 낱말은 고유명사로 보지 않는다."""
+    counts = {}
+    for text in texts:
+        text = text.strip()
+        for match in _LATIN_NAME.finditer(text):
+            before = text[:match.start()].rstrip()
+            if not before or before[-1] in '.?!"':
+                continue
+            counts[match.group(1)] = counts.get(match.group(1), 0) + 1
+        for match in _KATAKANA_NAME.finditer(text):
+            counts[match.group()] = counts.get(match.group(), 0) + 1
+    return counts
+
+
+# ── 믿을 만한 표기(용어집·대본)로 인식 돕기 ──
+# 용어집의 원어 표기와 대본의 인물 이름·고유명사는 그 영상에서 실제로 쓰는 철자다. 인식 전에는 힌트로
+# 주고(whisper --prompt), 인식 뒤에는 철자가 아주 비슷하게 틀린 이름만 그 표기로 맞춘다.
+HINT_CHARS = 220            # 힌트 프롬프트 길이(길면 whisper가 힌트 글을 지어내기도 한다)
+NAME_MATCH = 0.84           # 이름 교정에 필요한 철자 유사도
+_TOKEN = re.compile(r'^(\W*)([\w\'\-]+|[ァ-ヺー]+)(\W*)$', re.UNICODE)
+
+
+def script_names(lines, labels=()):
+    """대본에서 인물 이름·고유명사: 화자 이름표·인물 이름 줄(대문자면 첫 글자만 대문자로)과 문장 속 고유명사."""
+    names = []
+    for label in labels:
+        name = label.strip().rstrip(':：').strip()
+        if name:
+            names.append(name.title() if name.isupper() else name)
+    counts = _name_counts(lines)
+    names += sorted(counts, key=lambda name: (-counts[name], name))
+    seen, out = set(), []
+    for name in names:
+        if name.lower() not in seen:
+            seen.add(name.lower())
+            out.append(name)
+    return out
+
+
+def recognition_hint(terms, limit=HINT_CHARS):
+    """whisper 힌트: 표기 목록을 한 줄로(앞의 것부터, limit 글자 안에서)."""
+    picked, size = [], 0
+    for term in terms:
+        term = ' '.join(str(term).split())
+        if not term or size + len(term) + 2 > limit:
+            continue
+        picked.append(term)
+        size += len(term) + 2
+    return ', '.join(picked) + '.' if picked else ''
+
+
+def _closest(core, terms):
+    """core와 철자가 아주 비슷한 표기 하나(Katherine → Catherine). 길이가 2자 넘게 다르거나, 둘 이상이
+    똑같이 비슷하면 고르지 않는다."""
+    best, score, tie = None, 0.0, False
+    for term in terms:
+        if term == core or abs(len(term) - len(core)) > 2:
+            continue
+        ratio = SequenceMatcher(None, term.lower(), core.lower()).ratio()
+        if ratio > score + 1e-9:
+            best, score, tie = term, ratio, False
+        elif abs(ratio - score) <= 1e-9:
+            tie = True
+    return best if best is not None and score >= NAME_MATCH and not tie else None
+
+
+def correct_names(segments, terms):
+    """인식한 이름 가운데 믿을 만한 표기와 철자가 아주 비슷하게 다른 것만 그 표기로 바꾼다(단어 시각 그대로).
+    한 낱말짜리 표기(라틴 문자 4자 이상·가타카나 3자 이상)만 쓴다. → (구간들, ((시작 ms, 전, 후), …))."""
+    single = [term for term in dict.fromkeys(terms) if _TOKEN.match(term)
+              and (len(term) >= 4 if term[0].isascii() else len(term) >= 3)]
+    if not single:
+        return list(segments), ()
+    exact = {term.lower() for term in single}
+    out, changes = [], []
+    for segment in segments:
+        words, changed = [], False
+        for word in segment.words:
+            match = _TOKEN.match(word.text.strip())
+            core = match.group(2) if match else ''
+            ok = core and core.lower() not in exact and (core[:1].isupper() or not core[:1].isascii())
+            term = _closest(core, single) if ok else None
+            if term:
+                lead = word.text[:len(word.text) - len(word.text.lstrip())]
+                words.append(speech.Word(word.start, word.end, lead + match.group(1) + term + match.group(3),
+                                         word.prob))
+                changes.append((word.start, core, term))
+                changed = True
+            else:
+                words.append(word)
+        out.append(speech.Segment(segment.start, segment.end, ''.join(w.text for w in words).strip(),
+                                  tuple(words), segment.prob) if changed else segment)
+    return out, tuple(changes)
+
+
+def retext(segment, text):
+    """구간 글을 text로 바꾸면서 단어 시각을 지킨다: 그대로인 글자는 원래 단어에, 바뀐 글자는 그 자리 단어에
+    붙인다(덧붙인 글은 앞 단어에). 단어 안에 공백이 생기면 그 단어의 시간을 글자 수대로 나눈다."""
+    words = segment.words
+    old = ''.join(word.text for word in words)
+    if not words or not text.strip():
+        return segment
+    new = old[:len(old) - len(old.lstrip())] + text.strip()
+    owner = [index for index, word in enumerate(words) for _char in word.text]
+    parts, ends, last = [''] * len(words), [word.end for word in words], 0
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+        if tag == 'equal':
+            for step in range(i2 - i1):
+                last = owner[i1 + step]
+                parts[last] += new[j1 + step]
+        elif tag == 'replace':
+            last = owner[i1]
+            parts[last] += new[j1:j2]
+            ends[last] = max(ends[last], words[owner[i2 - 1]].end)
+        elif tag == 'insert':
+            parts[last] += new[j1:j2]
+    out = []
+    for index, word in enumerate(words):
+        if not parts[index].strip():
+            continue
+        if out and not any(char.isalnum() for char in parts[index]):
+            last_word = out[-1]                          # 문장부호만 남은 단어는 앞 단어에 붙인다
+            out[-1] = speech.Word(last_word.start, last_word.end, last_word.text + parts[index].strip(),
+                                  last_word.prob)
+            continue
+        pieces = re.findall(r'\s*\S+', parts[index]) if ' ' in parts[index].strip() else [parts[index]]
+        start, end = word.start, max(ends[index], word.start + 1)
+        total = sum(len(piece.strip()) for piece in pieces) or 1
+        cursor = start
+        for piece in pieces:
+            length = (end - start) * len(piece.strip()) // total
+            out.append(speech.Word(cursor, max(cursor + max(1, length), cursor + 1), piece, word.prob))
+            cursor += max(1, length)
+    for index in range(len(out) - 1):                     # 넓힌 단어가 다음 단어와 겹치지 않게
+        if out[index].end > out[index + 1].start:
+            out[index] = speech.Word(out[index].start, max(out[index].start + 1, out[index + 1].start),
+                                     out[index].text, out[index].prob)
+    return speech.Segment(out[0].start, max(word.end for word in out), new.strip(), tuple(out), segment.prob)
