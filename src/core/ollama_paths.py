@@ -4,7 +4,7 @@ Fresh Windows installs keep the broker and its model library inside the one
 machine-wide LocalAI root::
 
     C:\\LocalAI\\ollama
-    C:\\LocalAI\\models
+    C:\\LLM_Models
 
 The launcher always supplies OLLAMA_MODELS to the broker it starts, so Ollama's
 per-user default does not split the model library across Windows accounts.
@@ -30,7 +30,7 @@ WINDOWS_DEFAULT_INSTALL = r'%LOCALAPPDATA%\Programs\Ollama'
 PROJECT_INSTALL_DIR = runtime_root.WINDOWS_ROOT / 'ollama'
 # The store, beside the install and directly under the drive: short, ASCII,
 # space-free, one copy for every account, and exactly where Ollama looks.
-SHARED_MODELS_DIR = runtime_root.WINDOWS_ROOT / runtime_root.MODELS
+SHARED_MODELS_DIR = runtime_root.WINDOWS_MODELS_DIR
 
 def _expanded(value: str) -> Path:
     return Path(os.path.expandvars(os.path.expanduser(value)))
@@ -54,7 +54,7 @@ def _ollama_var(value):
     """Read a variable the way Ollama reads it.
 
     Ollama's envconfig.Var trims whitespace and then strips surrounding quotes,
-    so OLLAMA_MODELS="C:\\LocalAI\\models" - quotes and all, which is easy to end up
+    so OLLAMA_MODELS="C:\\LLM_Models" - quotes and all, which is easy to end up
     with from a Windows dialog or a batch file - resolves to the bare path.
     Keeping the quotes would send this project looking in a directory that does
     not exist while Ollama serves happily from the real one.
@@ -122,12 +122,13 @@ def store_candidates(environ=None):
     treating the two as one is what made an ordinary machine unusable: install
     Ollama the official way, never set OLLAMA_MODELS, and its models sit in
     ``<home>/.ollama/models`` while this project resolves the shared
-    ``C:\\LocalAI\\models``. The two disagree, and the disagreement was read as
+    ``C:\\LLM_Models``. The two disagree, and the disagreement was read as
     "that server is pointed somewhere else" - which it is, at its own default.
     """
     environ = os.environ if environ is None else environ
     seen, out = set(), []
     for candidate in (configured_models_dir(environ), SHARED_MODELS_DIR,
+                      runtime_root.WINDOWS_ROOT / runtime_root.MODELS,
                       user_default_models_dir(environ)):
         if candidate is None:
             continue
@@ -192,6 +193,6 @@ def setup_command(installer: Path, target: Path) -> list:
     """Silent install of the official Ollama into ``target``.
 
     /DIR only moves the program files. LocalAI separately injects
-    ``OLLAMA_MODELS=C:\\LocalAI\\models`` into the managed broker.
+    ``OLLAMA_MODELS=C:\\LLM_Models`` into the managed broker.
     """
     return [str(installer), '/DIR=' + str(target), '/VERYSILENT', '/NORESTART']

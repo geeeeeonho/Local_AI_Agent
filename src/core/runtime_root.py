@@ -7,7 +7,7 @@ A Windows machine has one shared runtime root::
         machine.json         who administers LocalAI, who may use it
         environment\\          shared managed runtimes/tools
         ollama\\               shared LocalAI-managed Ollama broker
-        models\\               shared local model library
+        models\\               compatibility alias to C:\\LLM_Models (if present)
         users\\<account>\\
             user_data\\        private settings/projects/chat/traces
             logs\\             private session/runtime logs
@@ -37,6 +37,7 @@ CHECKOUT_ROOT = Path(__file__).resolve().parents[2]
 #: ASCII, space-free and stable - Docker Desktop bind mounts, Inno Setup /DIR
 #: arguments and ``cmd`` quoting all get simpler the moment that is true.
 WINDOWS_ROOT = Path(r'C:\LocalAI')
+WINDOWS_MODELS_DIR = Path(r'C:\LLM_Models')
 
 #: Set by a deployment that wants the root elsewhere (a second drive, a test).
 ROOT_VARIABLE = 'LOCAL_AI_ROOT'
@@ -84,7 +85,10 @@ def root(environ=None, windows=None, fallback: Path | None = None) -> Path:
 
 def models_dir(environ=None, windows=None, fallback: Path | None = None) -> Path:
     """Shared model store for every Windows account on the machine."""
-    return root(environ, windows, fallback) / MODELS
+    base = root(environ, windows, fallback)
+    if _windows(windows) and base == WINDOWS_ROOT:
+        return WINDOWS_MODELS_DIR
+    return base / MODELS
 
 
 def ollama_dir(environ=None, windows=None, fallback: Path | None = None) -> Path:
@@ -124,7 +128,7 @@ def layout(environ=None, windows=None, fallback: Path | None = None) -> dict:
     account = account_dir(environ, windows, fallback)
     return {
         'root': base,
-        'models': base / MODELS,
+        'models': models_dir(environ, windows, fallback),
         'ollama': base / OLLAMA,
         'env': base / ENVIRONMENT,
         'accounts': base / USERS,
@@ -151,7 +155,7 @@ def is_inside(path, environ=None, windows=None, fallback: Path | None = None) ->
 
 
 __all__ = [
-    'CHECKOUT_ROOT', 'WINDOWS_ROOT', 'ROOT_VARIABLE', 'PORTABLE_VARIABLE',
+    'CHECKOUT_ROOT', 'WINDOWS_ROOT', 'WINDOWS_MODELS_DIR', 'ROOT_VARIABLE', 'PORTABLE_VARIABLE',
     'MODELS', 'OLLAMA', 'ENVIRONMENT', 'USERS', 'USER_DATA', 'LOGS', 'WORKSPACE',
     'SHARED', 'PRIVATE',
     'root', 'models_dir', 'ollama_dir', 'env_dir', 'accounts_dir', 'account_dir',

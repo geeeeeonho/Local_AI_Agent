@@ -196,7 +196,7 @@ def bootstrap_first_run(root, app_dir, project_root, env) -> bool:
     # Make the private user folder + shared runtime skeleton before launching
     # Studio, so a new user may open the main UI without --install.
     from installer.core.filesystem import create_environment
-    create_environment(Path(env), manage_shared=True)
+    create_environment(Path(env), manage_shared=True, publish_model_environment=False)
     return True
 
 

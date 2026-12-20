@@ -134,7 +134,10 @@ def publish_machine_variable(model_dir: Path, *, windows=None) -> bool:
     if not acl.on_windows(windows):
         return True
     result = _run(['setx', VARIABLE, str(model_dir), '/M'])
-    return result is not None and result.returncode == 0
+    ok = result is not None and result.returncode == 0
+    if ok:
+        _announce_environment_change()
+    return ok
 
 
 def publish_user_variable(model_dir: Path, *, windows=None) -> bool:
@@ -142,7 +145,10 @@ def publish_user_variable(model_dir: Path, *, windows=None) -> bool:
     if not acl.on_windows(windows):
         return True
     result = _run(['setx', VARIABLE, str(model_dir)])
-    return result is not None and result.returncode == 0
+    ok = result is not None and result.returncode == 0
+    if ok:
+        _announce_environment_change()
+    return ok
 
 
 def publish_variable(model_dir: Path, *, windows=None) -> str:
@@ -409,40 +415,37 @@ def external_store_settings(model_dir=None, *, windows=None) -> dict:
 
 
 def connect_external_store(model_dir=None, *, windows=None) -> dict:
-    """Explicit opt-in to connect future standalone Ollama CLI/tray downloads.
+    """Repair machine and current-user settings independently.
 
-    Never terminate any external process or move files automatically.
+    ok describes this account; machine_ok describes the machine default.
+    Neither proves the inherited environment of an already running server.
     """
     from core import ollama_paths
     path = Path(model_dir) if model_dir is not None else ollama_paths.SHARED_MODELS_DIR
     before = external_store_settings(path, windows=windows)
     if not before['supported']:
-        return {'ok': False, 'scope': '', 'before': before, 'after': before,
-                'message': 'Windows 환경변수 상태를 확인할 수 없습니다.'}
-    if before['connected'] is True:
-        return {'ok': True, 'scope': 'existing', 'before': before, 'after': before,
-                'message': '일반 Ollama의 모델 경로가 이미 공용 저장소와 일치합니다.'}
-    scope = ''
-    if publish_machine_variable(path, windows=windows):
+        return {'ok': False, 'machine_ok': False, 'scope': '', 'before': before,
+                'after': before, 'message': 'Windows 환경변수 상태를 확인할 수 없습니다.'}
+    same = ollama_paths._same_windows_path
+    machine_ok = bool(before['machine'] and same(before['machine'], path))
+    scope = 'existing' if before['connected'] is True else ''
+    if not machine_ok and publish_machine_variable(path, windows=windows):
         scope = 'machine'
-        # Current-user overrides win over a successful machine setting.
-        if before['user_conflict'] and not publish_user_variable(path, windows=windows):
-            after = external_store_settings(path, windows=windows)
-            return {'ok': False, 'scope': scope, 'before': before, 'after': after,
-                    'message': '시스템 경로를 저장했지만 현재 사용자 경로를 고치지 못했습니다.'}
-    elif publish_user_variable(path, windows=windows):
-        scope = 'user'
+    current = external_store_settings(path, windows=windows)
+    if current['connected'] is not True or current['user_conflict']:
+        if publish_user_variable(path, windows=windows):
+            scope = 'user' if scope != 'machine' else scope
     after = external_store_settings(path, windows=windows)
-    ok = bool(scope) and after['connected'] is True
-    if not scope:
-        msg = '환경변수를 저장하지 못했습니다. Windows 권한을 확인하세요.'
-    elif not ok:
-        msg = '설정을 저장했지만 Windows 등록값을 검증하지 못했습니다.'
+    machine_ok = bool(after['machine'] and same(after['machine'], path))
+    ok = after['connected'] is True
+    if not ok:
+        msg = '현재 계정의 Ollama 공용 경로를 저장하거나 검증하지 못했습니다.'
+    elif not machine_ok:
+        msg = '현재 계정은 연결됐지만 시스템 환경변수는 아직 교정되지 않았습니다.'
     else:
-        msg = ('공용 경로 연결 완료 · 새로운 터미널과 일반 Ollama를 '
-               '다시 시작하면 적용됩니다.')
-    return {'ok': ok, 'scope': scope, 'before': before, 'after': after,
-            'message': msg}
+        msg = '공용 경로 연결 완료 · 기존 터미널/Ollama는 다시 시작해야 적용됩니다.'
+    return {'ok': ok, 'machine_ok': machine_ok, 'scope': scope,
+            'before': before, 'after': after, 'message': msg}
 
 
 # Sentences for the screen, keyed by what the policy found.

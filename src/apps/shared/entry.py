@@ -61,7 +61,7 @@ def main(app='studio',argv=None):
     if notice and sys.stderr is not None:print(notice,file=sys.stderr)
     from services.system.bootstrap import (run_module_entry, initialize_language,
                                            install_exit_hooks, bootstrap_first_run,
-                                           connect_account_to_shared_ollama)
+                                           reconcile_shared_ollama)
     installer_flags=[]
     for flag in ('install','skip_model','skip_sandbox','skip_build','skip_search'):
         if getattr(args,flag):installer_flags.append('--'+flag.replace('_','-'))
@@ -84,9 +84,15 @@ def main(app='studio',argv=None):
             # account automatically. No separate admin-login command; Windows
             # UAC is still required to secure the shared executable files.
             bootstrap_first_run(RUNTIME_ROOT, APP_DIR, PROJECT_ROOT, ENV_DIR)
-            # This account's ~/.ollama/models -> the shared store, when it
-            # holds nothing of its own. A junction needs no administrator.
-            connect_account_to_shared_ollama()
+            # Keep Setup available for repair; don't start inference on a
+            # half-migrated library.
+            diagnostic = reconcile_shared_ollama(start=args.app != 'setup',
+                                                 strict=args.app != 'setup')
+            if diagnostic:
+                if sys.stderr is not None:
+                    print(diagnostic, file=sys.stderr)
+                # Surface repair blockers even when launched with pythonw.
+                _report_startup_error(diagnostic)
         services=create_services()
         initialize_language(services.project_root,args.lang)
         window=DesktopWindow(args.app,services)

@@ -24,8 +24,9 @@ chat, traces, logs - and the machine's other accounts are locked out of it,
 because sharing those between two signed-in users does not merely leak, it
 corrupts.
 
-Shared machine assets are all below the runtime root:
-``environment``, ``ollama`` and ``models``. Ollama's own per-user default is
+Shared machine assets use ``environment`` and ``ollama`` under the runtime
+root, and ``C:\\LLM_Models`` for the default Windows model library.
+Ollama's own per-user default is
 not used for the managed broker; LocalAI starts it with the shared model path.
 Only LocalAI's explicit deployment override may move the managed model store.
 
@@ -113,7 +114,7 @@ def model_dir() -> Path:
     value = os.environ.get("LLM_MODEL_DIR")
     if value:
         return Path(value).expanduser().resolve()
-    return runtime_dir() / runtime_root.MODELS
+    return runtime_root.models_dir(fallback=CHECKOUT_ROOT)
 
 
 def speech_engine_dir(env=None) -> Path:
@@ -174,7 +175,7 @@ WORKSPACE_DIR = workspace_dir()
 
 # One shared model library and one shared control plane per machine. An explicit
 # LocalAI deployment override still wins, but ordinary installs resolve to
-# <runtime root>\models and keep every model-management record below it.
+# C:\LLM_Models on Windows and keep every model-management record below it.
 MODEL_STORAGE_DIR = model_dir()
 MODEL_CONTROL_DIR = model_control_dir(MODEL_STORAGE_DIR)
 MODEL_REGISTRY_PATH = model_registry_path(MODEL_STORAGE_DIR)

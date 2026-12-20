@@ -113,10 +113,18 @@ def _run_install(args) -> int:
         # launch a shared installer, and never write the shared model store.
         paths = utils.create_environment(ENV, manage_shared=False)
         _prepare_account_sandbox(paths, profile, args)
+        from integrations.ollama.startup import reconcile
+        diagnostic = reconcile(MODEL_STORAGE_DIR, lock_held=args.embedded, start=False)
+        if diagnostic:
+            utils.warn(diagnostic)
         utils.info("일반 사용자 설정 완료: 공용 프로그램·모델 저장소는 변경하지 않았습니다. "
                    "모델 설치·삭제와 검색/WARP 구성요소는 LocalAI 관리자 Setup에서 진행합니다.")
         return 0
 
+    from integrations.ollama.startup import reconcile
+    diagnostic = reconcile(MODEL_STORAGE_DIR, lock_held=args.embedded, start=False, strict=True)
+    if diagnostic:
+        utils.warn(diagnostic)
     ollama.prepare_install(ENV, MODEL_STORAGE_DIR)
     paths = utils.create_environment(ENV, manage_shared=True)
     components = []
@@ -125,6 +133,9 @@ def _run_install(args) -> int:
     utils.write_install_manifest(paths, HERE, "installing", components)
 
     ollama.install(paths)
+    diagnostic = reconcile(MODEL_STORAGE_DIR, lock_held=args.embedded, start=False)
+    if diagnostic:
+        utils.warn(diagnostic)
     ollama.start_service(paths)
     components.append("ollama")
 

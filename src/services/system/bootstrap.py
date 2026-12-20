@@ -30,6 +30,12 @@ def connect_account_to_shared_ollama(model_dir=None):
         return ''
 
 
+def reconcile_shared_ollama(*, lock_held=False, start=True, strict=False):
+    from project_paths import MODEL_STORAGE_DIR
+    from integrations.ollama.startup import reconcile
+    return reconcile(MODEL_STORAGE_DIR, lock_held=lock_held, start=start, strict=strict)
+
+
 def install_exit_hooks(project_root):
     """Install the process-wide shutdown hooks used by managed runtimes.
 
@@ -88,6 +94,15 @@ def run_module_entry(module, arguments):
     previous=sys.argv
     try:
         sys.argv=[module,*arguments]
+        if module == 'launcher':
+            try:
+                diagnostic = reconcile_shared_ollama(lock_held=True, strict=True)
+            except (OSError, RuntimeError, ValueError) as exc:
+                if sys.stderr is not None:
+                    print(str(exc), file=sys.stderr)
+                return 3
+            if diagnostic and sys.stderr is not None:
+                print(diagnostic, file=sys.stderr)
         try:
             runpy.run_module(module,run_name='__main__')
         except SystemExit as exc:

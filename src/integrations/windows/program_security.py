@@ -44,7 +44,34 @@ def _valid_sids(values):
     return tuple(dict.fromkeys(sid for sid in values if machine.is_sid(sid)))
 
 
-def protection_lines(root, admin_sids, principal, *, group_variable=None):
+def external_model_store(root):
+    """Only the product's fixed default external store is an ACL target.
+
+    Never elevate against an arbitrary environment-supplied model directory.
+    Portable/custom deployments keep the previous protection boundary.
+    """
+    from core import runtime_root
+    from project_paths import model_dir
+    if (Path(root) == runtime_root.WINDOWS_ROOT and
+            model_dir() == runtime_root.WINDOWS_MODELS_DIR):
+        return runtime_root.WINDOWS_MODELS_DIR
+    return None
+
+
+def legacy_model_alias(root):
+    """Only the deliberate old-models -> canonical-models link is allowed."""
+    store = external_model_store(root)
+    if store is None:
+        return False
+    from integrations.ollama.migration import points_to
+    try:
+        return points_to(Path(root) / "models", store)
+    except OSError:
+        return False
+
+
+def protection_lines(root, admin_sids, principal, *, group_variable=None,
+                     _model_only=False):
     """PowerShell instructions for atomic root DACL replacement + tree repair.
 
     Requires a previously approved LocalAI-specific root and an elevated
@@ -55,14 +82,22 @@ def protection_lines(root, admin_sids, principal, *, group_variable=None):
         raise ValueError("Invalid program read/execute principal")
     root = Path(root)
     admin_sids = _valid_sids(admin_sids)
+    external = None if _model_only else external_model_store(root)
     lines = [
         "$localaiRoot = " + _quote(root),
         "$localaiProtected = @(" + ", ".join(
-            _quote(root / name) for name in _PROTECTED) + ")",
+            _quote(root / name) for name in (() if _model_only else _PROTECTED)) + ")",
         # Scoped: lines after this block (shortcuts) keep their own handling.
         "$localaiPreviousPreference = $ErrorActionPreference",
         "$ErrorActionPreference = 'Stop'",
         "try {",
+    ]
+    if _model_only:
+        lines += [
+            "  if (-not (Test-Path -LiteralPath $localaiRoot)) { "
+            "[void](New-Item -ItemType Directory -Path $localaiRoot) }",
+        ]
+    lines += [
         "  $rootNode = Get-Item -LiteralPath $localaiRoot -Force",
         "  if (-not $rootNode.PSIsContainer -or ($rootNode.Attributes -band "
         "[System.IO.FileAttributes]::ReparsePoint)) { throw 'LocalAI root is a link' }",
@@ -99,11 +134,55 @@ def protection_lines(root, admin_sids, principal, *, group_variable=None):
         "  $dacl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new("
         "$reader, $read, $flags, $propagation, $allow))",
         "  Set-Acl -LiteralPath $localaiRoot -AclObject $dacl",
+    ]
+    if _model_only:
+        # Enumerate explicitly, refusing every reparse point before recursive
+        # ACL operations. Never follow an account-controlled external link.
+        lines += [
+            "  $queue = New-Object 'System.Collections.Generic.Queue[string]'",
+            "  $queue.Enqueue($localaiRoot)",
+            "  while ($queue.Count -gt 0) {",
+            "    $dir = $queue.Dequeue()",
+            "    foreach ($entry in (Get-ChildItem -LiteralPath $dir -Force)) {",
+            "      if ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) "
+            "{ throw 'Model store contains a reparse point: ' + $entry.FullName }",
+            "      if ($entry.PSIsContainer) { $queue.Enqueue($entry.FullName) }",
+            "    }",
+            "  }",
+            "  $localaiProtected = @(Get-ChildItem -LiteralPath $localaiRoot -Force "
+            "| ForEach-Object { $_.FullName })",
+        ]
+    lines += [
         "  foreach ($folder in $localaiProtected) {",
         "    if (-not (Test-Path -LiteralPath $folder)) { continue }",
         "    $node = Get-Item -LiteralPath $folder -Force",
-        "    if (-not $node.PSIsContainer -or ($node.Attributes -band "
-        "[System.IO.FileAttributes]::ReparsePoint)) { throw 'Protected path is a link: ' + $folder }",
+    ]
+    if external is not None:
+        lines += [
+            "    if (($folder -eq (Join-Path $localaiRoot 'models')) -and "
+            "($node.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {",
+            "      $targets = @($node.Target)",
+            "      if ($targets.Count -eq 1 -and $targets[0] -and "
+            "$node.LinkType -eq 'Junction') {",
+            "        $linkTarget = [string]$targets[0]",
+            "        if ($linkTarget.StartsWith('\\?\\') -or $linkTarget.StartsWith('\\\\?\\')) "
+            "{ $linkTarget = $linkTarget.Substring($linkTarget.IndexOf('?') + 2) }",
+            "        if ($linkTarget -eq " + _quote(external) + ") {",
+            "          & icacls.exe $folder /setowner " + _quote("*" + _ADMINISTRATORS) + " /Q /L 2>&1 | Out-Null",
+            "          if ($LASTEXITCODE -ne 0) { throw 'Unable to protect legacy alias owner' }",
+            "          & icacls.exe $folder /reset /Q /L 2>&1 | Out-Null",
+            "          if ($LASTEXITCODE -ne 0) { throw 'Unable to protect legacy alias ACL' }",
+            "          continue",
+            "        }",
+            "      }",
+            "      throw 'Unexpected legacy model link: ' + $folder",
+            "    }",
+        ]
+    lines += [
+        ("    if ($node.Attributes -band [System.IO.FileAttributes]::ReparsePoint) "
+         "{ throw 'Protected path is a link: ' + $folder }" if _model_only else
+         "    if (-not $node.PSIsContainer -or ($node.Attributes -band "
+         "[System.IO.FileAttributes]::ReparsePoint)) { throw 'Protected path is a link: ' + $folder }"),
         # Existing child files can belong to an old user and deny admin DACL
         # updates. Take ownership before resetting permissions, not after.
         "    & icacls.exe $folder /setowner " + _quote("*" + _ADMINISTRATORS) +
@@ -112,6 +191,9 @@ def protection_lines(root, admin_sids, principal, *, group_variable=None):
         "    & icacls.exe $folder /reset /T /C /Q /L 2>&1 | Out-Null",
         "    if ($LASTEXITCODE -ne 0) { throw 'Unable to reset ACLs: ' + $folder }",
         "  }",
+    ]
+    if not _model_only:
+        lines += [
         # The machine-wide role policy must not retain a writable old ACL.
         "  $policyFile = Join-Path $localaiRoot 'machine.json'",
         "  if (Test-Path -LiteralPath $policyFile -PathType Leaf) {",
@@ -127,6 +209,8 @@ def protection_lines(root, admin_sids, principal, *, group_variable=None):
         _quote("*" + principal + ":(R,W)") + " /Q 2>&1 | Out-Null",
         "    if ($LASTEXITCODE -ne 0) { throw 'Unable to restore runtime lock access' }",
         "  }",
+        ]
+    lines += [
         # Write-Error under ErrorActionPreference=Stop is itself terminating:
         # it used to skip the caller's diagnostic report and produce only exit 1.
         "  } catch {",
@@ -137,6 +221,10 @@ def protection_lines(root, admin_sids, principal, *, group_variable=None):
         "  }",
         "  finally { $ErrorActionPreference = $localaiPreviousPreference }",
     ]
+    if not _model_only:
+        if external is not None:
+            lines += protection_lines(external, admin_sids, principal,
+                                      group_variable=group_variable, _model_only=True)
     return lines
 
 
@@ -222,15 +310,26 @@ def verify(root, policy: machine.Policy):
                     root / "models" / ".localai" / "registry.json",
                     root / "models" / "manifests",
                     root / "models" / "blobs"))
+    external = external_model_store(root)
+    if external is not None and legacy_model_alias(root):
+        legacy = root / "models"
+        targets = [path for path in targets if path != legacy and legacy not in path.parents]
+    if external is not None:
+        targets.extend((external, external / ".localai",
+                        external / ".localai" / "registry.json",
+                        external / "manifests", external / "blobs", external / "speech"))
+    required = {root}
+    if external is not None:
+        required.add(external)
     reasons = []
     for path in targets:
         if not path.exists() and not path.is_symlink():
-            if path == root:
-                reasons.append("공용 루트가 없습니다")
+            if path in required:
+                reasons.append("공용 루트가 없습니다: " + str(path))
             continue
         try:
-            if path.is_symlink() or (
-                    hasattr(path, "is_junction") and path.is_junction()):
+            if (path.is_symlink() or
+                    getattr(path.lstat(), "st_file_attributes", 0) & 0x400):
                 reasons.append("연결된 외부 경로는 보호할 수 없음: " + str(path))
                 continue
         except OSError:
@@ -240,7 +339,7 @@ def verify(root, policy: machine.Policy):
         if not _owner_allowed(owner, policy):
             reasons.append("프로그램 소유자 불일치: " + str(path))
         descriptor = acl.saved_sddl(path)
-        if not _acl_is_safe(descriptor, policy, require_protected=path == root):
+        if not _acl_is_safe(descriptor, policy, require_protected=path in required):
             reasons.append("보호되지 않은 쓰기 권한 또는 ACL 확인 실패: " + str(path))
     return reasons
 

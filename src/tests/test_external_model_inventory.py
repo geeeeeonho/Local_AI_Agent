@@ -111,3 +111,26 @@ def test_model_service_rejects_external_broker_for_download(tmp_path):
     with pytest.raises(RuntimeError, match='externally owned'):
         service.install_model('test:latest')
     assert calls == []
+
+
+
+def test_correct_user_setting_does_not_hide_wrong_machine_setting(monkeypatch):
+    from integrations.ollama import sharing
+    target = Path("C:/LLM_Models")
+    state = {"machine": "C:/LocalAI/models", "user": str(target)}
+    writes = []
+    def status(path, **kwargs):
+        effective = state["user"] or state["machine"]
+        return dict(supported=True, connected=effective == str(path),
+                    user_conflict=False, effective=effective, **state)
+    def machine(path, **kwargs):
+        writes.append("machine")
+        state["machine"] = str(path)
+        return True
+    monkeypatch.setattr(sharing, "external_store_settings", status)
+    monkeypatch.setattr(sharing, "publish_machine_variable", machine)
+    monkeypatch.setattr(sharing, "publish_user_variable",
+                        lambda *a, **k: writes.append("user"))
+    result = sharing.connect_external_store(target, windows=True)
+    assert result["ok"] and result["machine_ok"]
+    assert writes == ["machine"]

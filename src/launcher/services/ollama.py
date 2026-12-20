@@ -824,7 +824,7 @@ class OllamaService:
         process = subprocess.Popen([str(self.exe), "serve"], **kwargs)
         return int(process.pid)
 
-    def ensure_running(self, boot_timeout: Optional[int] = None) -> bool:
+    def ensure_running(self, boot_timeout: Optional[int] = None, *, allow_restart=True) -> bool:
         """공용 모델 경로를 쓰는 관리형 Ollama만 재사용/기동한다."""
         self.last_error = ""
         if self.is_running():
@@ -878,6 +878,8 @@ class OllamaService:
             # 이전 버전이 같은 포터블 exe를 다른 OLLAMA_MODELS 값으로 실행했을 수
             # 있다. 환경변수는 실행 중 프로세스에 소급 적용되지 않으므로 한 번
             # 재시작해 현재 저장소를 확실히 적용한다.
+            if not allow_restart:
+                return self._managed_store_usable()
             self._warn("관리형 Ollama의 모델 저장소 설정을 갱신하기 위해 재시작합니다.")
             if not self._terminate_listener(pid):
                 return False

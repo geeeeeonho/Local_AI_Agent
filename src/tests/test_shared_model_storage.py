@@ -13,7 +13,7 @@ from installer.core.filesystem import (
 from launcher.services.ollama import OllamaService
 
 
-def test_default_windows_layout_keeps_models_under_localai(monkeypatch):
+def test_default_windows_layout_keeps_models_in_common_library(monkeypatch):
     from core import ollama_paths, runtime_root
     import project_paths
 
@@ -22,7 +22,9 @@ def test_default_windows_layout_keeps_models_under_localai(monkeypatch):
     monkeypatch.delenv("LOCAL_AI_ROOT", raising=False)
     monkeypatch.delenv("LLM_PROJECT_ROOT", raising=False)
 
-    assert ollama_paths.SHARED_MODELS_DIR == runtime_root.WINDOWS_ROOT / "models"
+    assert ollama_paths.SHARED_MODELS_DIR == runtime_root.WINDOWS_MODELS_DIR
+    assert runtime_root.models_dir({}, windows=True) == runtime_root.WINDOWS_MODELS_DIR
+    assert runtime_root.layout({}, windows=True)["models"] == runtime_root.WINDOWS_MODELS_DIR
     assert ollama_paths.PROJECT_INSTALL_DIR == runtime_root.WINDOWS_ROOT / "ollama"
 
 
