@@ -38,14 +38,18 @@ def _hash(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _publish(source, dest, digest):
+def _publish(source, dest, digest, *, staging, replace_empty=False):
+    _regular(source)
     _directory(dest.parent)
+    existing = None
     if dest.exists() or dest.is_symlink():
-        if _hash(dest) != digest:
+        existing = _hash(dest)
+        if existing == digest:
+            return
+        if not replace_empty or existing != hashlib.sha256(b"{}\n").hexdigest():
             raise RuntimeError("Conflicting file: " + str(dest))
-        return
     # No hardlinks from user-controlled files into the protected store.
-    fd, name = tempfile.mkstemp(prefix=".localai-import-", dir=dest.parent)
+    fd, name = tempfile.mkstemp(prefix="import-", dir=staging)
     temp = Path(name)
     try:
         check = hashlib.sha256()
@@ -57,7 +61,11 @@ def _publish(source, dest, digest):
             os.fsync(target.fileno())
         if check.hexdigest() != digest:
             raise RuntimeError("Source changed during import: " + str(source))
-        if dest.exists():
+        if existing is not None:
+            if _hash(dest) != existing:
+                raise RuntimeError("Registry changed during import: " + str(dest))
+            os.replace(temp, dest)
+        elif dest.exists() or dest.is_symlink():
             if _hash(dest) != digest:
                 raise RuntimeError("Conflicting file: " + str(dest))
         elif os.name == "nt":
@@ -95,7 +103,11 @@ def import_store(source, target, *, legacy=False):
     _regular(target, directory=True)
     if source.resolve() == target.resolve():
         return
+    staging = target / ".localai" / "import-staging"
+    _safe_parents(target, staging / "file")
     manifests = source / "manifests"
+    if os.path.lexists(manifests):
+        _regular(manifests, directory=True)
     problems = []
     records = model_index._manifest_records(source, problems) if manifests.exists() else []
     if problems:
@@ -105,8 +117,8 @@ def import_store(source, target, *, legacy=False):
         rel = Path(record["manifest"])
         src, dst = source / rel, target / rel
         digest = _hash(src)
+        _safe_parents(target, dst)
         if dst.exists() or dst.is_symlink():
-            _safe_parents(target, dst)
             if _hash(dst) != digest:
                 raise RuntimeError("Conflicting model tag: " + record["name"])
         metadata[rel] = digest
@@ -126,57 +138,37 @@ def import_store(source, target, *, legacy=False):
         src, dst = source / "blobs" / name, target / "blobs" / name
         if _regular(src).st_size != size:
             raise RuntimeError("Incomplete blob: " + name)
-        _publish(src, dst, name[7:])
+        _publish(src, dst, name[7:], staging=staging)
         if dst.stat().st_size != size:
             raise RuntimeError("Unexpected blob size: " + name)
     if legacy:
         # Speech weights and role registry are also machine-wide; preserve
         # their contents. Derived indexes and locks can be rebuilt.
         speech = source / "speech"
-        extra = list(_tree_files(speech)) if speech.exists() else []
+        extra = list(_tree_files(speech)) if os.path.lexists(speech) else []
         registry = source / ".localai" / "registry.json"
-        if registry.exists():
+        if os.path.lexists(registry):
             _regular(registry.parent, directory=True)
             extra.append(registry)
         for src in extra:
             dst = target / src.relative_to(source)
             _safe_parents(target, dst)
-            if src == registry and dst.exists() and _hash(dst) == hashlib.sha256(b"{}\n").hexdigest():
-                # Preserve the empty generated registry in the inactive
-                # legacy backup; never replace a nonempty new registry.
-                dst.unlink()
-            _publish(src, dst, _hash(src))
+            _publish(src, dst, _hash(src), staging=staging,
+                     replace_empty=(src == registry))
     for rel, digest in metadata.items():
         dst = target / rel
         _safe_parents(target, dst)
-        _publish(source / rel, dst, digest)
+        _publish(source / rel, dst, digest, staging=staging)
 
 
-def migrate_profile(home, target, *, legacy_store=None):
-    """Retire a verified private store, then make its default path a junction."""
-    home, target = Path(home), Path(target)
-    source = home / ".ollama" / "models"
-    if sharing._is_link(source):
-        linked = sharing._link_target(source)
-        if sharing._same_folder(linked, target):
-            return sharing.ALREADY_LINKED
-        if legacy_store is None or not sharing._same_folder(linked, legacy_store):
-            return sharing.OTHER_LINK
-        # Only retarget our previous managed-store junction.
-        if os.name == "nt" and not source.is_symlink():
-            source.rmdir()
-        else:
-            source.unlink()
-        try:
-            sharing._make_link(source, target)
-        except OSError:
-            sharing._make_link(source, Path(legacy_store))
-            raise
-        return sharing.LINKED
-    status = sharing.link_profile_store(home, target)
-    if status != sharing.HOLDS_MODELS:
-        return status
-    import_store(source, target)
+def points_to(source, target):
+    """Accept only a link to the exact intended store, not an arbitrary chain."""
+    return (sharing._is_link(Path(source)) and
+            sharing._same_folder(sharing._link_target(Path(source)), target))
+
+
+def _retire_and_link(source, target):
+    """Rename originals, install the alias, roll back if link creation fails."""
     backup = source.with_name("models.localai-backup-" + uuid4().hex[:12])
     source.rename(backup)
     try:
@@ -184,4 +176,52 @@ def migrate_profile(home, target, *, legacy_store=None):
     except OSError:
         backup.rename(source)
         raise
+
+
+def migrate_legacy(source, target):
+    """Keep the old machine path as a compatibility junction for every account."""
+    source, target = Path(source), Path(target)
+    _regular(target, directory=True)
+    if sharing._is_link(source):
+        if points_to(source, target):
+            return sharing.ALREADY_LINKED
+        raise RuntimeError("Unexpected legacy store link: " + str(source))
+    if os.path.lexists(source):
+        import_store(source, target, legacy=True)
+        _retire_and_link(source, target)
+    else:
+        sharing._make_link(source, target)
     return sharing.LINKED
+
+
+def profile_needs_import(home):
+    """Do not mistake an unreadable or linked directory for an empty store."""
+    parent = Path(home) / ".ollama"
+    if os.path.lexists(parent):
+        _regular(parent, directory=True)
+    source = parent / "models"
+    if sharing._is_link(source) or not os.path.lexists(source):
+        return False
+    return next(iter(_tree_files(source)), None) is not None
+
+
+def migrate_profile(home, target, *, legacy_store=None):
+    """Retire a verified private store, then make its default path a junction."""
+    home, target = Path(home), Path(target)
+    source = home / ".ollama" / "models"
+    if os.path.lexists(source.parent):
+        _regular(source.parent, directory=True)
+    if sharing._is_link(source):
+        if points_to(source, target):
+            return sharing.ALREADY_LINKED
+        # The old machine path now forwards to the canonical directory, so
+        # every profile linked to it keeps working without changing its ACL.
+        if (legacy_store is not None and points_to(source, legacy_store)
+                and points_to(legacy_store, target)):
+            return sharing.ALREADY_LINKED
+        return sharing.OTHER_LINK
+    if profile_needs_import(home):
+        import_store(source, target)
+        _retire_and_link(source, target)
+        return sharing.LINKED
+    return sharing.link_profile_store(home, target)

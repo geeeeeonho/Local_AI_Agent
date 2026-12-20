@@ -463,13 +463,15 @@ def access_commands(root: Path, policy: machine.Policy, previous: str) -> List[L
     if changed:
         commands.append(remove_grants_command(root, previous))
     commands.append(lock_root_command(root, policy))
+    from .program_security import external_model_store, legacy_model_alias
     for name, rights in (('models', '(OI)(CI)(RX)'), ('environment', '(OI)(CI)(RX)'),
                          ('ollama', '(OI)(CI)(RX)')):
         path = root / name
+        if name == 'models' and legacy_model_alias(root):
+            continue
         if changed:
             commands.append(remove_grants_command(path, previous, tree=True))
         commands.append(['icacls', str(path), '/grant', '*%s:%s' % (new, rights), '/T', '/C', '/Q'])
-    from .program_security import external_model_store
     external = external_model_store(root)
     if external is not None and external.exists():
         if changed:

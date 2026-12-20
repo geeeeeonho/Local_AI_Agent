@@ -7,6 +7,53 @@ from pathlib import Path
 from . import migration, sharing
 
 
+def _machine_configuration(target, executable, result):
+    """Use one UAC prompt only for a missing machine setting/PATH entry.
+
+    Called only for the fixed protected deployment, never a user override.
+    """
+    from integrations.windows import machine
+    executable = Path(executable)
+    path_ok = not executable.is_file() or sharing.publish_machine_path(executable.parent)
+    if result["machine_ok"] and path_ok:
+        return result, True
+    lines = ["$ErrorActionPreference = 'Stop'"]
+    if not result["machine_ok"]:
+        lines.append("[Environment]::SetEnvironmentVariable('OLLAMA_MODELS', "
+                     + machine.quote(target) + ", 'Machine')")
+    if not path_ok:
+        lines += [
+            "$folder = " + machine.quote(executable.parent),
+            "$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("
+            + machine.quote(sharing.MACHINE_ENVIRONMENT_KEY) + ", $true)",
+            "try {",
+            "  $old = [string]$key.GetValue('Path', '', "
+            "[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)",
+            "  $kind = $key.GetValueKind('Path')",
+            "  $entries = @($old.Split(';') | Where-Object { "
+            "$_.Trim() -and $_.Trim().TrimEnd('\\') -ine $folder.TrimEnd('\\') })",
+            "  $key.SetValue('Path', (@($folder) + $entries -join ';'), $kind)",
+            "} finally { $key.Close() }",
+        ]
+    if machine.run_as_admin("\n".join(lines)):
+        sharing._announce_environment_change()
+    result = sharing.connect_external_store(target)
+    path_ok = not executable.is_file() or sharing.publish_machine_path(executable.parent)
+    return result, path_ok
+
+
+def _initialize_control(target):
+    control = target / ".localai"
+    migration._directory(control)
+    for name, data in (("registry.json", b"{}\n"), ("model-mutation.lock", b"\0")):
+        path = control / name
+        try:
+            with path.open("xb") as stream:
+                stream.write(data)
+        except FileExistsError:
+            migration._regular(path)
+
+
 def reconcile(model_dir, *, lock_held=False, start=True):
     """Return a diagnostic on partial repair; never terminate external servers."""
     if os.name != "nt":
@@ -24,59 +71,80 @@ def reconcile(model_dir, *, lock_held=False, start=True):
         return ""
     legacy = RUNTIME_ROOT / runtime_root.MODELS
     home = ollama_paths.home()
-    private = home / ".ollama" / "models"
     role = machine_step.current_role(RUNTIME_ROOT)
     policy = machine.load_trusted_policy(RUNTIME_ROOT)
     if policy is None:
-        return "LocalAI administrator setup is required before model repair."
+        return "LocalAI 관리자 설정 후 공용 모델 저장소를 연결하세요."
     svc = OllamaService(ENV_DIR, model_dir=target)
     owner = None
+    warnings = []
+
+    def acquire():
+        nonlocal owner
+        if not lock_held and owner is None:
+            candidate = RuntimeOwner(RUNTIME_LOCK_PATH)
+            candidate.acquire()
+            owner = candidate
+
     try:
-        # No privileged ACL repair against arbitrary paths.
+        # Only the fixed canonical store is a privileged ACL repair target.
         if program_security.verify(RUNTIME_ROOT, policy):
             if role != "admin":
-                return "Run LocalAI once from the LocalAI administrator account to repair the shared store."
+                return "LocalAI 관리자 계정에서 공용 모델 저장소를 먼저 복구하세요."
+            acquire()
             program_security.ensure(RUNTIME_ROOT, policy)
 
-        # A previous personal override must not win over the machine setting.
-        result = sharing.connect_external_store(target)
-        os.environ["OLLAMA_MODELS"] = str(target)
-        if not result["ok"]:
-            return result["message"]
-        if role == "admin":
-            # Best effort; the explicit child environment is still canonical.
-            sharing.publish_machine_path(svc.exe.parent)
-        ollama.disable_login_autostart_everywhere([home])
-
-        legacy_pending = legacy.is_dir() and any(
-            (legacy / name).exists() for name in ("manifests", "blobs", "speech", ".localai"))
-        private_pending = (private.is_dir() and not sharing._is_link(private)
-                           and sharing._holds_files(private))
-        if legacy_pending or private_pending:
-            if role != "admin":
-                return "Existing models need migration by a LocalAI administrator; originals are preserved."
-            if not lock_held:
-                owner = RuntimeOwner(RUNTIME_LOCK_PATH)
-                owner.acquire()
-            # An external process can still be pulling even if /api/ps is empty.
-            # Refuse all listeners for offline migration; do not kill one.
+        migration._regular(target, directory=True)
+        legacy_pending = not migration.points_to(legacy, target)
+        if sharing._is_link(legacy) and legacy_pending:
+            return "이전 공용 모델 경로가 알 수 없는 위치를 가리킵니다. 원본을 유지합니다."
+        private_pending = migration.profile_needs_import(home)
+        if legacy_pending and os.path.lexists(legacy) and role != "admin":
+            return "관리자 계정에서 기존 공용 모델을 먼저 이전하세요."
+        if role == "admin" and (legacy_pending or private_pending):
+            acquire()
+            # An empty /api/ps cannot exclude an ongoing pull. Do not kill
+            # or switch a live server; the user can close it once and retry.
             if svc.is_running() or svc._listener_pid() is not None:
-                return "Close the running Ollama once, then reopen LocalAI to import existing models."
+                return "실행 중인 Ollama(트레이 포함)를 한 번 종료하고 LocalAI를 다시 열어 모델을 이전하세요."
             if legacy_pending:
-                migration.import_store(legacy, target, legacy=True)
-                # Keep old managed files as an inactive rollback backup.
-                from uuid import uuid4
-                legacy.rename(legacy.with_name("models.localai-backup-" + uuid4().hex[:12]))
-            status = migration.migrate_profile(home, target, legacy_store=legacy)
+                migration.migrate_legacy(legacy, target)
+            if private_pending:
+                status = migration.migrate_profile(home, target, legacy_store=legacy)
+                if status not in (sharing.LINKED, sharing.ALREADY_LINKED):
+                    return "기존 모델 폴더를 연결하지 못했습니다: " + status
+            _initialize_control(target)
+        if private_pending and role != "admin":
+            warnings.append("개인 모델 원본은 유지했습니다. 관리자 권한으로 이전해야 직접 폴더를 읽는 프로그램도 통합됩니다.")
         else:
             status = migration.migrate_profile(home, target, legacy_store=legacy)
-        if status not in (sharing.LINKED, sharing.ALREADY_LINKED):
-            return "Default Ollama model folder could not be linked: " + status
-        if start and svc.is_installed() and not svc.ensure_running():
-            return svc.last_error or "Ollama is not using the shared model store; restart the external Ollama."
-        return ""
+            if status not in (sharing.LINKED, sharing.ALREADY_LINKED):
+                warnings.append("기본 Ollama 모델 폴더 연결 실패: " + status)
+
+        # Publish only after the existing shared library is available.
+        result = sharing.connect_external_store(target)
+        os.environ["OLLAMA_MODELS"] = str(target)
+        if role == "admin":
+            fixed_exe = RUNTIME_ROOT / runtime_root.OLLAMA / "ollama.exe"
+            result, path_ok = _machine_configuration(target, fixed_exe, result)
+            if not path_ok:
+                warnings.append("공용 Ollama 시스템 PATH 교정 실패: 외부 자동 실행에 이전 환경이 사용될 수 있습니다.")
+        if not result["ok"] or not result["machine_ok"]:
+            warnings.append(result["message"])
+        ollama.disable_login_autostart_everywhere([home])
+
+        if start and (svc.is_installed() or svc.is_running()):
+            if not svc.is_running():
+                acquire()
+            if not svc.ensure_running(allow_restart=False):
+                warnings.append(svc.last_error or "일반 Ollama를 종료 후 다시 시작하세요.")
+            else:
+                situation, detail = svc.inspect_store()
+                if situation not in (svc.READY, svc.NOTHING_INSTALLED):
+                    warnings.append("실행 중인 Ollama와 공용 모델 목록이 일치하지 않습니다. 기존 서버를 다시 시작하세요.")
+        return "\n".join(warnings)
     except (OSError, RuntimeError, ValueError) as exc:
-        return "Shared model repair incomplete (originals retained): " + str(exc)
+        return "공용 모델 교정 미완료 (원본 유지): " + str(exc)
     finally:
         if owner is not None:
             owner.release()

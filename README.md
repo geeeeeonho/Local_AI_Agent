@@ -108,7 +108,7 @@ LocalAI는 Ollama를 `C:\LocalAI\ollama`에서 직접 관리하고 시작할 때
 피합니다. 다른 Windows 계정이 이미 공용 Ollama 중계기를 실행 중이면 그 프로세스를
 임의로 종료하거나 재시작하지 않고 그대로 재사용합니다.
 
-Windows 기본 모델 저장소는 `C:\LLM_Models`입니다. 일반 실행과 Setup은 관리자 권한을 확인하고 기존 `C:\LocalAI\models` 및 현재 계정의 `.ollama\models`를 검증하여 통합합니다. 기존 원본은 비활성 `models.localai-backup-*` 폴더로 보존하며 충돌한 모델 태그는 덮어쓰지 않습니다. 실행 중인 Ollama가 있으면 한 번 종료한 뒤 다시 실행해야 이전할 수 있습니다. 개인 계정의 환경변수도 공용 경로로 교정하며 정상 연결 후 일반 Ollama는 새 프로세스에서 같은 모델을 읽습니다.
+Windows 기본 모델 저장소는 `C:\LLM_Models`입니다. 일반 실행과 Setup은 관리자 권한을 확인하고 기존 `C:\LocalAI\models` 및 현재 계정의 `.ollama\models`를 검증하여 통합합니다. 기존 원본은 비활성 `models.localai-backup-*` 폴더로 보존하며 충돌한 모델 태그는 덮어쓰지 않습니다. 이전 공용 경로 자체도 새 저장소의 junction으로 남기므로 다른 계정의 기존 연결이 끊어지지 않습니다. 일반 계정의 비어 있지 않은 개인 저장소는 관리자 권한 없이 병합하지 않습니다. 실행 중인 Ollama가 있으면 한 번 종료한 뒤 다시 실행해야 이전할 수 있습니다. 개인 계정의 환경변수도 공용 경로로 교정하며 정상 연결 후 일반 Ollama는 새 프로세스에서 같은 모델을 읽습니다.
 
 ### LLMfit (선택형 GPU 적합도 분석)
 
@@ -1367,3 +1367,10 @@ python -m pytest -q src/tests/test_translation_simple.py
 ```
 
 이 구현은 번역 MCP 서버와 독립적이며, 추후 필요한 경우 선택적 MCP 어댑터로 확장할 수 있습니다.
+
+
+### 일반 Ollama 프로그램 호환 확인
+
+- Windows 기본 `OLLAMA_MODELS`는 `C:\LLM_Models`입니다. 시스템 설정과 현재 계정 설정을 각각 검증합니다. 다른 계정의 명시적인 사용자 설정은 해당 계정에서 LocalAI를 열 때 교정합니다.
+- 외부 프로그램은 `http://127.0.0.1:11434`의 `/api/tags` 또는 `/v1/models`를 사용합니다. 이미 실행된 서버나 터미널은 환경변수를 다시 상속받지 않으므로, 최초 이전/교정 시 필요한 경우 트레이와 서버를 한 번 종료해야 합니다.
+- LocalAI는 외부 Ollama를 강제 종료하지 않습니다. 외부 API에서의 pull/delete는 서버 프로세스의 Windows 권한으로 수행됩니다. 공유 API에는 Windows 사용자별 인증이 없으므로 관리자 권한으로 실행한 서버의 API 접근 권한까지 ACL만으로 통제할 수는 없습니다.

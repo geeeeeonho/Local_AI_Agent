@@ -7,7 +7,7 @@ A Windows machine has one shared runtime root::
         machine.json         who administers LocalAI, who may use it
         environment\\          shared managed runtimes/tools
         ollama\\               shared LocalAI-managed Ollama broker
-        models\\               shared local model library
+        models\\               compatibility alias to C:\\LLM_Models (if present)
         users\\<account>\\
             user_data\\        private settings/projects/chat/traces
             logs\\             private session/runtime logs

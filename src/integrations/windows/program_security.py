@@ -58,6 +58,18 @@ def external_model_store(root):
     return None
 
 
+def legacy_model_alias(root):
+    """Only the deliberate old-models -> canonical-models link is allowed."""
+    store = external_model_store(root)
+    if store is None:
+        return False
+    from integrations.ollama.migration import points_to
+    try:
+        return points_to(Path(root) / "models", store)
+    except OSError:
+        return False
+
+
 def protection_lines(root, admin_sids, principal, *, group_variable=None,
                      _model_only=False):
     """PowerShell instructions for atomic root DACL replacement + tree repair.
@@ -70,6 +82,7 @@ def protection_lines(root, admin_sids, principal, *, group_variable=None,
         raise ValueError("Invalid program read/execute principal")
     root = Path(root)
     admin_sids = _valid_sids(admin_sids)
+    external = None if _model_only else external_model_store(root)
     lines = [
         "$localaiRoot = " + _quote(root),
         "$localaiProtected = @(" + ", ".join(
@@ -143,6 +156,23 @@ def protection_lines(root, admin_sids, principal, *, group_variable=None,
         "  foreach ($folder in $localaiProtected) {",
         "    if (-not (Test-Path -LiteralPath $folder)) { continue }",
         "    $node = Get-Item -LiteralPath $folder -Force",
+    ]
+    if external is not None:
+        lines += [
+            "    if (($folder -eq (Join-Path $localaiRoot 'models')) -and "
+            "($node.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {",
+            "      $targets = @($node.Target)",
+            "      if ($targets.Count -eq 1 -and $targets[0] -and "
+            "$node.LinkType -eq 'Junction') {",
+            "        $linkTarget = [string]$targets[0]",
+            "        if ($linkTarget.StartsWith('\\?\\') -or $linkTarget.StartsWith('\\\\?\\')) "
+            "{ $linkTarget = $linkTarget.Substring($linkTarget.IndexOf('?') + 2) }",
+            "        if ($linkTarget -eq " + _quote(external) + ") { continue }",
+            "      }",
+            "      throw 'Unexpected legacy model link: ' + $folder",
+            "    }",
+        ]
+    lines += [
         ("    if ($node.Attributes -band [System.IO.FileAttributes]::ReparsePoint) "
          "{ throw 'Protected path is a link: ' + $folder }" if _model_only else
          "    if (-not $node.PSIsContainer -or ($node.Attributes -band "
@@ -174,10 +204,6 @@ def protection_lines(root, admin_sids, principal, *, group_variable=None,
         "    if ($LASTEXITCODE -ne 0) { throw 'Unable to restore runtime lock access' }",
         "  }",
         ]
-    else:
-        lines += [
-            "  [Environment]::SetEnvironmentVariable('OLLAMA_MODELS', $localaiRoot, 'Machine')",
-        ]
     lines += [
         # Write-Error under ErrorActionPreference=Stop is itself terminating:
         # it used to skip the caller's diagnostic report and produce only exit 1.
@@ -190,9 +216,8 @@ def protection_lines(root, admin_sids, principal, *, group_variable=None,
         "  finally { $ErrorActionPreference = $localaiPreviousPreference }",
     ]
     if not _model_only:
-        store = external_model_store(root)
-        if store is not None:
-            lines += protection_lines(store, admin_sids, principal,
+        if external is not None:
+            lines += protection_lines(external, admin_sids, principal,
                                       group_variable=group_variable, _model_only=True)
     return lines
 
@@ -280,6 +305,9 @@ def verify(root, policy: machine.Policy):
                     root / "models" / "manifests",
                     root / "models" / "blobs"))
     external = external_model_store(root)
+    if external is not None and legacy_model_alias(root):
+        legacy = root / "models"
+        targets = [path for path in targets if path != legacy and legacy not in path.parents]
     if external is not None:
         targets.extend((external, external / ".localai",
                         external / ".localai" / "registry.json",
@@ -294,8 +322,8 @@ def verify(root, policy: machine.Policy):
                 reasons.append("공용 루트가 없습니다: " + str(path))
             continue
         try:
-            if path.is_symlink() or (
-                    hasattr(path, "is_junction") and path.is_junction()):
+            if (path.is_symlink() or
+                    getattr(path.lstat(), "st_file_attributes", 0) & 0x400):
                 reasons.append("연결된 외부 경로는 보호할 수 없음: " + str(path))
                 continue
         except OSError:

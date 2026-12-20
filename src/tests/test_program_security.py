@@ -167,7 +167,8 @@ def test_external_model_root_is_protected_separately(monkeypatch, tmp_path):
     script = security.protection_script(root, POLICY)
     assert str(store) in script
     assert "Model store contains a reparse point" in script
-    assert "SetEnvironmentVariable('OLLAMA_MODELS', $localaiRoot, 'Machine')" in script
+    assert "Unexpected legacy model link" in script
+    assert "SetEnvironmentVariable('OLLAMA_MODELS'" not in script
     assert script.count("Set-Acl -LiteralPath $localaiRoot") == 2
     root.mkdir()
     monkeypatch.setattr(acl, "owner_sid", lambda path: "BA")
@@ -175,3 +176,21 @@ def test_external_model_root_is_protected_separately(monkeypatch, tmp_path):
     assert any(str(store) in reason for reason in security.verify(root, POLICY))
     store.mkdir()
     assert security.verify(root, POLICY) == []
+
+
+
+def test_expected_legacy_alias_is_verified_at_canonical_path(monkeypatch, tmp_path):
+    root, store = tmp_path / "LocalAI", tmp_path / "LLM_Models"
+    root.mkdir()
+    store.mkdir()
+    (root / "models").symlink_to(store, target_is_directory=True)
+    monkeypatch.setattr(security, "external_model_store",
+                        lambda path: store if Path(path) == root else None)
+    monkeypatch.setattr(acl, "owner_sid", lambda path: "BA")
+    monkeypatch.setattr(acl, "saved_sddl", lambda path: ROOT_SDDL)
+    assert security.legacy_model_alias(root)
+    assert not security.verify(root, POLICY)
+    (root / "models").unlink()
+    (root / "models").symlink_to(tmp_path, target_is_directory=True)
+    assert not security.legacy_model_alias(root)
+    assert security.verify(root, POLICY)

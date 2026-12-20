@@ -24,8 +24,9 @@ chat, traces, logs - and the machine's other accounts are locked out of it,
 because sharing those between two signed-in users does not merely leak, it
 corrupts.
 
-Shared machine assets are all below the runtime root:
-``environment``, ``ollama`` and ``models``. Ollama's own per-user default is
+Shared machine assets use ``environment`` and ``ollama`` under the runtime
+root, and ``C:\\LLM_Models`` for the default Windows model library.
+Ollama's own per-user default is
 not used for the managed broker; LocalAI starts it with the shared model path.
 Only LocalAI's explicit deployment override may move the managed model store.
 

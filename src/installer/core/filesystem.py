@@ -113,8 +113,8 @@ def create_environment(env: Path, model_dir: Optional[Path] = None,
                        manage_shared: bool = True) -> Dict[str, Path]:
     """새 설치용 공용 런타임과 이 계정의 개인 폴더를 생성한다.
 
-    새 설치는 이전 경로를 검색하거나 옮기지 않는다. 공용 구성은 runtime root
-    아래 environment/ollama/models 세 곳이고, 사용 기록은 users/<account> 아래다.
+    공용 런타임은 environment/ollama, 모델은 Windows 기본 C:\\LLM_Models,
+    사용 기록은 users/<account> 아래다. 기존 모델 이전은 별도 시작 교정이 담당한다.
     """
     try:
         from ..i18n import t
@@ -383,7 +383,7 @@ def name_the_account(account: Path) -> None:
         marker.write_text(
             "%s\n\n이 폴더는 위 Windows 계정 전용입니다.\n"
             "설정·프로젝트·대화·추적 기록·세션 로그가 들어 있고, 이 PC 의 다른\n"
-            "계정은 읽을 수 없습니다. 모델은 공용이라 ..\\..\\models 에 한 벌만\n"
+            "계정은 읽을 수 없습니다. 모델은 공용 저장소에 한 벌만\n"
             "있습니다 — 계정마다 다시 받지 않습니다.\n" % accounts.current_name(),
             encoding="utf-8")
     except OSError:
@@ -444,7 +444,7 @@ def write_install_manifest(
         "model_storage": str(paths["models"].resolve()),
         "account_path": str(paths["account"].resolve()),
         "model_storage_access": (
-            "builtin-users-modify-requested; existing-acl-preserved"
+            "shared-read-only; administrators-manage"
         ),
         "components": list(components),
         "failed_components": list(failed_components),
