@@ -124,3 +124,16 @@ def test_linked_manifest_parent_is_refused(tmp_path):
     with pytest.raises(RuntimeError, match="Unsafe model path"):
         migration.import_store(source, target)
     assert not list(elsewhere.iterdir())
+
+
+
+def test_newer_manifest_format_is_not_silently_retired(tmp_path, monkeypatch):
+    source, target = tmp_path / "old", tmp_path / "shared"
+    target.mkdir()
+    newer = source / "manifests-v2" / "ollama.com" / "library" / "model" / "latest"
+    newer.parent.mkdir(parents=True)
+    newer.write_text("{}", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="manifests-v2"):
+        migration.migrate_legacy(source, target)
+    assert newer.is_file()
+    assert not source.is_symlink()

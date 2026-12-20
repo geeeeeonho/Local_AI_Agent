@@ -122,9 +122,9 @@ def _run_install(args) -> int:
         return 0
 
     from integrations.ollama.startup import reconcile
-    diagnostic = reconcile(MODEL_STORAGE_DIR, lock_held=args.embedded, start=False)
+    diagnostic = reconcile(MODEL_STORAGE_DIR, lock_held=args.embedded, start=False, strict=True)
     if diagnostic:
-        raise RuntimeError(diagnostic)
+        utils.warn(diagnostic)
     ollama.prepare_install(ENV, MODEL_STORAGE_DIR)
     paths = utils.create_environment(ENV, manage_shared=True)
     components = []
@@ -133,6 +133,9 @@ def _run_install(args) -> int:
     utils.write_install_manifest(paths, HERE, "installing", components)
 
     ollama.install(paths)
+    diagnostic = reconcile(MODEL_STORAGE_DIR, lock_held=args.embedded, start=False)
+    if diagnostic:
+        utils.warn(diagnostic)
     ollama.start_service(paths)
     components.append("ollama")
 

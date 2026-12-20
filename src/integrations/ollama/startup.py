@@ -32,7 +32,7 @@ def _machine_configuration(target, executable, result):
             "  $kind = $key.GetValueKind('Path')",
             "  $entries = @($old.Split(';') | Where-Object { "
             "$_.Trim() -and $_.Trim().TrimEnd('\\') -ine $folder.TrimEnd('\\') })",
-            "  $key.SetValue('Path', (@($folder) + $entries -join ';'), $kind)",
+            "  $key.SetValue('Path', ((@($folder) + $entries) -join ';'), $kind)",
             "} finally { $key.Close() }",
         ]
     if machine.run_as_admin("\n".join(lines)):
@@ -54,9 +54,10 @@ def _initialize_control(target):
             migration._regular(path)
 
 
-def reconcile(model_dir, *, lock_held=False, start=True):
-    """Return a diagnostic on partial repair; never terminate external servers."""
-    if os.name != "nt":
+def reconcile(model_dir, *, lock_held=False, start=True, strict=False):
+    """Return warnings; strict setup raises on an incomplete store migration."""
+    from integrations.windows import acl
+    if not acl.on_windows():
         return ""
     from core import runtime_root, ollama_paths
     from project_paths import RUNTIME_ROOT, ENV_DIR, RUNTIME_LOCK_PATH
@@ -79,6 +80,11 @@ def reconcile(model_dir, *, lock_held=False, start=True):
     owner = None
     warnings = []
 
+    def blocked(message):
+        if strict:
+            raise RuntimeError(message)
+        return message
+
     def acquire():
         nonlocal owner
         if not lock_held and owner is None:
@@ -90,30 +96,45 @@ def reconcile(model_dir, *, lock_held=False, start=True):
         # Only the fixed canonical store is a privileged ACL repair target.
         if program_security.verify(RUNTIME_ROOT, policy):
             if role != "admin":
-                return "LocalAI 관리자 계정에서 공용 모델 저장소를 먼저 복구하세요."
+                return blocked("LocalAI 관리자 계정에서 공용 모델 저장소를 먼저 복구하세요.")
             acquire()
+            if svc.is_running() or svc._listener_pid() is not None:
+                return blocked("공용 저장소 권한 교정 전에 실행 중인 Ollama를 종료하세요.")
             program_security.ensure(RUNTIME_ROOT, policy)
 
         migration._regular(target, directory=True)
-        legacy_pending = not migration.points_to(legacy, target)
+        legacy_exists = os.path.lexists(legacy)
+        legacy_pending = legacy_exists and not migration.points_to(legacy, target)
         if sharing._is_link(legacy) and legacy_pending:
-            return "이전 공용 모델 경로가 알 수 없는 위치를 가리킵니다. 원본을 유지합니다."
+            return blocked("이전 공용 모델 경로가 알 수 없는 위치를 가리킵니다. 원본을 유지합니다.")
         private_pending = migration.profile_needs_import(home)
-        if legacy_pending and os.path.lexists(legacy) and role != "admin":
-            return "관리자 계정에서 기존 공용 모델을 먼저 이전하세요."
+        if legacy_pending and role != "admin":
+            return blocked("관리자 계정에서 기존 공용 모델을 먼저 이전하세요.")
         if role == "admin" and (legacy_pending or private_pending):
             acquire()
             # An empty /api/ps cannot exclude an ongoing pull. Do not kill
             # or switch a live server; the user can close it once and retry.
             if svc.is_running() or svc._listener_pid() is not None:
-                return "실행 중인 Ollama(트레이 포함)를 한 번 종료하고 LocalAI를 다시 열어 모델을 이전하세요."
+                return blocked("실행 중인 Ollama(트레이 포함)를 한 번 종료하고 LocalAI를 다시 열어 모델을 이전하세요.")
             if legacy_pending:
                 migration.migrate_legacy(legacy, target)
             if private_pending:
                 status = migration.migrate_profile(home, target, legacy_store=legacy)
                 if status not in (sharing.LINKED, sharing.ALREADY_LINKED):
-                    return "기존 모델 폴더를 연결하지 못했습니다: " + status
-            _initialize_control(target)
+                    return blocked("기존 모델 폴더를 연결하지 못했습니다: " + status)
+        if role == "admin":
+            if not legacy_exists and not legacy_pending:
+                acquire()
+                # Creating a missing alias does not mutate a live model store.
+                if not os.path.lexists(legacy):
+                    sharing._make_link(legacy, target)
+                elif not migration.points_to(legacy, target):
+                    return blocked("이전 모델 경로가 동시 실행 중 생성됐습니다. 다시 실행하세요.")
+            control = target / ".localai"
+            if not all((control / name).is_file() for name in
+                       ("registry.json", "model-mutation.lock")):
+                acquire()
+                _initialize_control(target)
         if private_pending and role != "admin":
             warnings.append("개인 모델 원본은 유지했습니다. 관리자 권한으로 이전해야 직접 폴더를 읽는 프로그램도 통합됩니다.")
         else:
@@ -144,6 +165,8 @@ def reconcile(model_dir, *, lock_held=False, start=True):
                     warnings.append("실행 중인 Ollama와 공용 모델 목록이 일치하지 않습니다. 기존 서버를 다시 시작하세요.")
         return "\n".join(warnings)
     except (OSError, RuntimeError, ValueError) as exc:
+        if strict:
+            raise
         return "공용 모델 교정 미완료 (원본 유지): " + str(exc)
     finally:
         if owner is not None:

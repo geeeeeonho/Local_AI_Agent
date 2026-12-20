@@ -1374,3 +1374,5 @@ python -m pytest -q src/tests/test_translation_simple.py
 - Windows 기본 `OLLAMA_MODELS`는 `C:\LLM_Models`입니다. 시스템 설정과 현재 계정 설정을 각각 검증합니다. 다른 계정의 명시적인 사용자 설정은 해당 계정에서 LocalAI를 열 때 교정합니다.
 - 외부 프로그램은 `http://127.0.0.1:11434`의 `/api/tags` 또는 `/v1/models`를 사용합니다. 이미 실행된 서버나 터미널은 환경변수를 다시 상속받지 않으므로, 최초 이전/교정 시 필요한 경우 트레이와 서버를 한 번 종료해야 합니다.
 - LocalAI는 외부 Ollama를 강제 종료하지 않습니다. 외부 API에서의 pull/delete는 서버 프로세스의 Windows 권한으로 수행됩니다. 공유 API에는 Windows 사용자별 인증이 없으므로 관리자 권한으로 실행한 서버의 API 접근 권한까지 ACL만으로 통제할 수는 없습니다.
+
+- 기존 인덱스에서 해석할 수 없는 `manifests-v2` 저장소는 자동 이전하지 않습니다. 해당 원본 및 환경변수 전환을 보류하고 진단을 표시합니다.

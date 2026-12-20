@@ -6,6 +6,7 @@ and keep originals as inactive backups. No elevation or private record access.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -103,6 +104,11 @@ def import_store(source, target, *, legacy=False):
     _regular(target, directory=True)
     if source.resolve() == target.resolve():
         return
+    # The existing inventory understands Ollama's legacy named manifests.
+    # Do not silently hide a newer manifest tree behind a compatibility link.
+    v2 = source / "manifests-v2"
+    if os.path.lexists(v2) and next(iter(_tree_files(v2)), None) is not None:
+        raise RuntimeError("Newer Ollama manifests-v2 require a compatible migration; source preserved.")
     staging = target / ".localai" / "import-staging"
     _safe_parents(target, staging / "file")
     manifests = source / "manifests"
@@ -116,7 +122,15 @@ def import_store(source, target, *, legacy=False):
     for record in records:
         rel = Path(record["manifest"])
         src, dst = source / rel, target / rel
-        digest = _hash(src)
+        info = _regular(src)
+        payload = model_index._read_manifest(src, info)
+        if payload != record["data"]:
+            raise RuntimeError("Manifest changed during import: " + str(src))
+        # Bind the verified bytes to the layer references before publication.
+        raw = src.read_bytes()
+        if len(raw) > model_index._MAX_MANIFEST_BYTES or json.loads(raw) != payload:
+            raise RuntimeError("Manifest changed during import: " + str(src))
+        digest = hashlib.sha256(raw).hexdigest()
         _safe_parents(target, dst)
         if dst.exists() or dst.is_symlink():
             if _hash(dst) != digest:
@@ -153,7 +167,12 @@ def import_store(source, target, *, legacy=False):
         for src in extra:
             dst = target / src.relative_to(source)
             _safe_parents(target, dst)
-            _publish(src, dst, _hash(src), staging=staging,
+            digest = _hash(src)
+            if (src == registry and digest == hashlib.sha256(b"{}\n").hexdigest()
+                    and os.path.lexists(dst)):
+                _regular(dst)
+                continue
+            _publish(src, dst, digest, staging=staging,
                      replace_empty=(src == registry))
     for rel, digest in metadata.items():
         dst = target / rel
