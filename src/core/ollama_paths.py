@@ -30,7 +30,7 @@ WINDOWS_DEFAULT_INSTALL = r'%LOCALAPPDATA%\Programs\Ollama'
 PROJECT_INSTALL_DIR = runtime_root.WINDOWS_ROOT / 'ollama'
 # The store, beside the install and directly under the drive: short, ASCII,
 # space-free, one copy for every account, and exactly where Ollama looks.
-SHARED_MODELS_DIR = runtime_root.WINDOWS_ROOT / runtime_root.MODELS
+SHARED_MODELS_DIR = runtime_root.WINDOWS_MODELS_DIR
 
 def _expanded(value: str) -> Path:
     return Path(os.path.expandvars(os.path.expanduser(value)))
@@ -128,6 +128,7 @@ def store_candidates(environ=None):
     environ = os.environ if environ is None else environ
     seen, out = set(), []
     for candidate in (configured_models_dir(environ), SHARED_MODELS_DIR,
+                      runtime_root.WINDOWS_ROOT / runtime_root.MODELS,
                       user_default_models_dir(environ)):
         if candidate is None:
             continue

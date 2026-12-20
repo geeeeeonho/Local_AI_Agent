@@ -469,6 +469,13 @@ def access_commands(root: Path, policy: machine.Policy, previous: str) -> List[L
         if changed:
             commands.append(remove_grants_command(path, previous, tree=True))
         commands.append(['icacls', str(path), '/grant', '*%s:%s' % (new, rights), '/T', '/C', '/Q'])
+    from .program_security import external_model_store
+    external = external_model_store(root)
+    if external is not None and external.exists():
+        if changed:
+            commands.append(remove_grants_command(external, previous, tree=True))
+        commands.append(['icacls', str(external), '/grant',
+                         '*%s:(OI)(CI)(RX)' % new, '/T', '/C', '/Q'])
     users = root / 'users'
     if changed:
         commands.append(remove_grants_command(users, previous))
