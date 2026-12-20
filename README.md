@@ -14,7 +14,7 @@ C:\LocalAI\
 ├─ machine.json          공용 — LocalAI 관리자와 사용 범위 (관리자만 수정)
 ├─ environment\          공용 — 관리형 런타임 · 설치 템플릿 · 스크립트
 ├─ ollama\               공용 — LocalAI가 관리하는 Ollama 중계기 (원시 로그 미저장)
-├─ models\               공용 — 모든 계정이 사용, 설치·삭제는 LocalAI 관리자만
+├─ (모델은 C:\LLM_Models에 별도 보관) — 설치·삭제는 LocalAI 관리자만
 │  ├─ MODEL_FILES.csv
 │  └─ .localai\
 │     ├─ registry.json
@@ -103,14 +103,12 @@ Windows 관리자는 소유권을 가져와 어떤 폴더든 열 수 있습니�
 `users\<계정>` 아래에만 둡니다.
 
 LocalAI는 Ollama를 `C:\LocalAI\ollama`에서 직접 관리하고 시작할 때
-`OLLAMA_MODELS=C:\LocalAI\models`를 명시합니다. 따라서 Ollama의 사용자별
+`OLLAMA_MODELS=C:\LLM_Models`를 명시합니다. 따라서 Ollama의 사용자별
 기본값인 `%USERPROFILE%\.ollama\models`로 모델이 계정마다 갈라지는 것을
 피합니다. 다른 Windows 계정이 이미 공용 Ollama 중계기를 실행 중이면 그 프로세스를
 임의로 종료하거나 재시작하지 않고 그대로 재사용합니다.
 
-이번 설치 구조는 **새 설치 기준**입니다. `RUN.bat --install`은 이전 릴리스의
-`C:\Ollama`, `C:\LLM_Models`, `llm_environment` 등을 자동 검색·이동·병합하지
-않습니다.
+Windows 기본 모델 저장소는 `C:\LLM_Models`입니다. 일반 실행과 Setup은 관리자 권한을 확인하고 기존 `C:\LocalAI\models` 및 현재 계정의 `.ollama\models`를 검증하여 통합합니다. 기존 원본은 비활성 `models.localai-backup-*` 폴더로 보존하며 충돌한 모델 태그는 덮어쓰지 않습니다. 실행 중인 Ollama가 있으면 한 번 종료한 뒤 다시 실행해야 이전할 수 있습니다. 개인 계정의 환경변수도 공용 경로로 교정하며 정상 연결 후 일반 Ollama는 새 프로세스에서 같은 모델을 읽습니다.
 
 ### LLMfit (선택형 GPU 적합도 분석)
 
@@ -126,7 +124,7 @@ Tools → **자막 만들기**는 영상·MP3·WAV 등의 말소리를 이 PC에
 
 - 자막 규칙: 최대 2줄, 언어별 줄 길이(한국어·중국어 16, 일본어 13, 그 밖 42자), 표시 시간 5/6~7초, 큐 사이 2프레임, 읽기 속도. 자막은 원본 옆에 원본과 같은 이름(`영상.mp4` → `영상.srt`)으로 만들고 덮어쓰지 않습니다. 번역 자막을 함께 만들면 기본으로 번역 자막이 `영상.srt`, 원어 자막이 `영상.<원어>.srt`입니다(옵션으로 반대도 가능). 옆에 자막이 이미 있는 파일은 건너뛰고, 번역만 실패했던 파일은 다시 실행하면 번역만 합니다. [파일 번역]도 '번역본을 원본 이름으로 저장'(원본은 `이름.<원문 언어>.확장자`)을 고를 수 있습니다.
 - 반복·감탄사·비속어는 그 자체로 오류로 보지 않고, 근거(낮은 확신도·압축률·불가능한 발화 속도)가 겹칠 때만 지웁니다. 의심·누락 구간만 다시 인식해 명확히 나은 후보만 반영하고 판단 기록을 남깁니다.
-- 엔진(whisper.cpp·LGPL FFmpeg·Silero VAD)은 관리자 `RUN.bat --install`이 고정 버전·체크섬 검증으로 `C:\LocalAI\environment\speech`에 설치하고, 모델은 관리자가 **Models → 음성 인식 (자막)** 탭에서 골라 `C:\LocalAI\models\speech`에 받습니다(자막 화면에서 바로가기 제공). 설치 실패는 다른 기능에 영향이 없습니다.
+- 엔진(whisper.cpp·LGPL FFmpeg·Silero VAD)은 관리자 `RUN.bat --install`이 고정 버전·체크섬 검증으로 `C:\LocalAI\environment\speech`에 설치하고, 모델은 관리자가 **Models → 음성 인식 (자막)** 탭에서 골라 `C:\LLM_Models\speech`에 받습니다(자막 화면에서 바로가기 제공). 설치 실패는 다른 기능에 영향이 없습니다.
 - 폴더 단위: 자막 도구는 최상위 폴더를 고르면 하위 폴더의 각 영상·음성 옆에 만들고, [파일 번역]의 폴더 번역은 영상·음성을 복사하지 않고 자막을 만든 뒤 같은 폴더 메모리(인물·용어·줄거리)로 번역합니다.
 - 용어 사전 수정: 번역이 끝나면 [용어 사전 수정] 탭에서 용어를 고쳐 적용할 수 있습니다. 그 용어가 든 줄만 다시 번역해 결과 파일을 고쳐 쓰고, 원하면 고정 용어집에도 넣어 다음 번역부터 적용합니다.
 - 용어 AI 검토: [AI 검토 (고급 추론)]을 누르면 고른 모델이 추론(thinking) 모드로 각 용어를 실제 쓰인 문장과 함께 따져 고칠 용어만 제안합니다(파일은 바꾸지 않음). 제안을 받아들인 뒤 [바꾼 용어 적용]으로 반영합니다. 용어가 많으면 [큰 창으로 보기]와 [찾기]를 쓰세요.
@@ -146,11 +144,11 @@ Windows에서 새로 받은 LocalAI를 **평소처럼 `RUN.bat`으로 실행하�
 
 ## 공용 프로그램 파일 보호 (Windows)
 
-LocalAI는 하나의 `C:\\LocalAI\\app` 프로그램을 모든 Windows 계정이 실행하되, 일반 사용자에게는 **읽기·실행 권한만** 부여합니다. `C:\\LocalAI\\environment`, `C:\\LocalAI\\ollama`, `C:\\LocalAI\\models`도 같은 정책을 따릅니다. 프로그램을 설치·업데이트하고 모델을 설치·삭제할 수 있는 계정은 LocalAI 관리자 및 Windows 관리자뿐입니다.
+LocalAI는 하나의 `C:\\LocalAI\\app` 프로그램을 모든 Windows 계정이 실행하되, 일반 사용자에게는 **읽기·실행 권한만** 부여합니다. `C:\\LocalAI\\environment`, `C:\\LocalAI\\ollama`, `C:\\LLM_Models`도 같은 정책을 따릅니다. 프로그램을 설치·업데이트하고 모델을 설치·삭제할 수 있는 계정은 LocalAI 관리자 및 Windows 관리자뿐입니다.
 
 - 관리자 Setup은 프로그램을 복사하기 **전에** Windows UAC로 공용 루트의 상속 ACL을 차단하고, 남아 있는 **명시적 쓰기·삭제·권한 변경 허용 ACE**를 제거합니다. 보호 대상 하위 폴더는 재귀적으로 ACL과 소유권을 정리하고, 설치 프로그램이 파일을 추가한 뒤에도 다시 검증합니다.
 - **UAC 승인 취소·ACL 적용/검증 실패 시 설치/업데이트를 중단**합니다. 보안 적용 없이 설치에 성공했다고 표시하지 않습니다. 일반 사용자 Setup은 본인 기록/설정만 준비하며 공용 프로그램을 덮어쓰지 않습니다.
-- `C:\\LocalAI\\models`도 보호 대상입니다. 일반 계정이 manifest·blob·`registry.json`을 바꾸면 다른 계정이 실행하는 모델이 바뀌므로, 예전 설치가 남긴 `Users: 수정` 권한과 다른 계정 소유권을 관리자 Setup에서 제거합니다. `C:\\LocalAI\\users\\<계정>`에는 각 계정의 개인 권한이 유지됩니다. `environment\\desktop-runtime.lock` 파일에는 동시 실행 조정을 위한 최소 읽기/쓰기 권한만 예외로 부여합니다.
+- `C:\\LLM_Models`도 보호 대상입니다. 일반 계정이 manifest·blob·`registry.json`을 바꾸면 다른 계정이 실행하는 모델이 바뀌므로, 예전 설치가 남긴 `Users: 수정` 권한과 다른 계정 소유권을 관리자 Setup에서 제거합니다. `C:\\LocalAI\\users\\<계정>`에는 각 계정의 개인 권한이 유지됩니다. `environment\\desktop-runtime.lock` 파일에는 동시 실행 조정을 위한 최소 읽기/쓰기 권한만 예외로 부여합니다.
 - 공용 Ollama 중계기는 시작 시 모델 파일을 정리(prune)하지 않도록 `OLLAMA_NOPRUNE=1`로 실행합니다. 읽기 전용 저장소에서도 일반 계정이 중계기를 시작할 수 있고, 아무도 요청하지 않은 모델 삭제가 일어나지 않습니다.
 - 관리자 Setup은 시작할 때와 외부 설치 프로그램 실행 후에 한 번씩 보호를 다시 적용하므로 UAC 확인 창이 **두 번 이상** 뜰 수 있습니다. LocalAI 관리자가 Windows 관리자가 아니면 그때마다 Windows 관리자 자격 증명이 필요합니다.
 - LocalAI 관리자를 해제하거나 계정 사용 범위를 변경할 때도 프로그램 파일 권한을 다시 보호합니다. 단, Windows 자체 관리자 권한을 소유한 사용자는 UAC 승인 후 ACL을 변경할 수 있습니다.
@@ -183,7 +181,7 @@ icacls C:\LocalAI
 icacls C:\LocalAI\app
 icacls C:\LocalAI\environment
 icacls C:\LocalAI\ollama
-icacls C:\LocalAI\models
+icacls C:\LLM_Models
 ```
 
 `app`, `environment`, `ollama`, `models`의 일반 사용자 권한은 `(RX)`이어야 하며 `(M)`, `(F)`, `(W)`가 있으면 안전하지 않습니다. 관리자 Setup (`RUN.bat --install`) 또는 관리자 계정의 Models → **모델 저장소 권한 보호**를 실행해 승인·복구하십시오. 원본 Git checkout 폴더 자체의 ACL은 이 보호 범위에 포함되지 않으므로, 관리자 계정만 수정할 수 있는 신뢰된 원본에서 설치해야 합니다. 이 경우에도 위의 Git 연결 검사로 커밋되지 않은 변경과 추가 파일은 배포되지 않습니다.
@@ -284,7 +282,7 @@ PATH를 계정 PATH보다 앞에 두므로 모든 계정이 공용 실행 파일
 `setx`는 1024자에서 값을 자르므로 레지스트리 값을 직접 고칩니다.
 
 **계정 기본 모델 폴더** — Ollama의 기본 모델 폴더 `%USERPROFILE%\.ollama\models`를
-공용 `C:\LocalAI\models`로 연결(디렉터리 junction)합니다. 서버에 묻지 않고 이 폴더를
+공용 `C:\LLM_Models`로 연결(디렉터리 junction)합니다. 서버에 묻지 않고 이 폴더를
 직접 여는 프로그램(모델 가져오기, 다른 실행기로 blob 연결 등)도 공용 모델을 보게 하기
 위해서입니다. 비어 있을 때만 연결합니다(Ollama가 처음 켜질 때 만든 빈 `blobs`,
 `manifests`는 비어 있는 것으로 봅니다). 그 계정이 직접 받은 모델이 있거나 다른 곳으로
@@ -301,7 +299,7 @@ junction은 관리자 권한이 필요 없어서, **각 계정이 LocalAI를 실
 확인하며, 이미 되어 있으면 아무것도 바꾸지 않습니다. 나중에 만든 계정이나 나중에
 Ollama를 따로 설치한 계정도 LocalAI를 한 번 실행하면 맞춰집니다.
 
-**모델 위치** — `C:\LocalAI\models`. LocalAI가 띄우는 Ollama에는 항상
+**모델 위치** — `C:\LLM_Models`. LocalAI가 띄우는 Ollama에는 항상
 `OLLAMA_MODELS`를 이 경로로 넘깁니다. 설치 시에는 가능한 경우 시스템 범위
 `OLLAMA_MODELS`도 기록합니다. `environment`와 `ollama`는 계속
 `BUILTIN\Users` 읽기/실행만 허용하며, `models`도 같습니다. 다른 Windows 계정은
@@ -395,11 +393,11 @@ PROJECT_ROOT        -> <checkout>
 RUNTIME_ROOT        -> C:\LocalAI
 ENV_DIR             -> C:\LocalAI\environment
 OLLAMA_INSTALL_DIR  -> C:\LocalAI\ollama
-MODEL_STORAGE_DIR   -> C:\LocalAI\models
-MODEL_CONTROL_DIR   -> C:\LocalAI\models\.localai
-MODEL_REGISTRY_PATH -> C:\LocalAI\models\.localai\registry.json
-MODEL_MUTATION_LOCK -> C:\LocalAI\models\.localai\model-mutation.lock
-MODEL_FILES_PATH    -> C:\LocalAI\models\MODEL_FILES.csv
+MODEL_STORAGE_DIR   -> C:\LLM_Models
+MODEL_CONTROL_DIR   -> C:\LLM_Models\.localai
+MODEL_REGISTRY_PATH -> C:\LLM_Models\.localai\registry.json
+MODEL_MUTATION_LOCK -> C:\LLM_Models\.localai\model-mutation.lock
+MODEL_FILES_PATH    -> C:\LLM_Models\MODEL_FILES.csv
 
 ACCOUNT_ROOT        -> C:\LocalAI\users\<계정>
 USER_DATA_DIR       -> <ACCOUNT_ROOT>\user_data
@@ -438,7 +436,7 @@ UAC 확인 창을 한 번 띄워 폴더 소유권을 이 계정 SID로 되돌린
 
 공용 실행환경과 모델 저장소 권한은 의도적으로 **읽기/실행**입니다. 모델 설치·삭제,
 manifest/blob 변경, `MODEL_FILES.csv`, 공용 registry와 mutation lock은 모두
-`C:\LocalAI\models` 아래에서 한 벌로 관리하며 LocalAI 관리자만 바꿉니다. Models
+`C:\LLM_Models` 아래에서 한 벌로 관리하며 LocalAI 관리자만 바꿉니다. Models
 화면과 모델 관리 메뉴는 관리자가 아닌 계정의 변경 요청을 Ollama 시작·다운로드 전에
 거절합니다. `environment` 아래 공용 Open Interpreter 바이너리 등을 새로 설치·업데이트할
 때도 LocalAI 관리자 계정에서 Setup을 실행해야 합니다.
@@ -467,19 +465,19 @@ LocalAI가 관리하는 공용 Ollama의 정본은 **`C:\LocalAI\ollama\ollama.e
 - 공용 Ollama는 특정 Studio/Chat/Agent 창의 소유물이 아닙니다. 한 계정의 창을 닫아도
   다른 계정이 사용할 수 있으므로 **창 종료 cleanup으로 Ollama를 내리지 않습니다.**
   명시적인 관리 동작에서만 필요한 경우 중지·재시작합니다.
-- 모델 저장소는 `C:\LocalAI\models`이며, LocalAI가 시작하는 공용 Ollama에는
+- 모델 저장소는 `C:\LLM_Models`이며, LocalAI가 시작하는 공용 Ollama에는
   `OLLAMA_MODELS`를 이 경로로 넘깁니다.
 
 ### 모델 저장소 확인
 
-모델 목록은 Ollama 라우터가 실제로 제공하는 목록과 `C:\LocalAI\models`의 manifest를
+모델 목록은 Ollama 라우터가 실제로 제공하는 목록과 `C:\LLM_Models`의 manifest를
 함께 봅니다. 둘 다 비어 있으면 "설치된 로컬 모델 없음", 디스크에는 모델이 있는데
 라우터가 0개면 "저장소를 읽지 못함", 읽을 수 없는 manifest가 있으면 "확인 불가"로
 구분합니다. 이미 모델을 제공 중인 공용 서버를 단순 경로 추정만으로 재시작하지 않습니다.
 
 ### Windows 환경변수는 외부 Ollama 호환용입니다
 
-공용 Ollama 자식 프로세스에는 실행할 때마다 `OLLAMA_MODELS=C:\LocalAI\models`를
+공용 Ollama 자식 프로세스에는 실행할 때마다 `OLLAMA_MODELS=C:\LLM_Models`를
 직접 전달합니다. 따라서 LocalAI 계정 간 모델 공유는 사용자/시스템 환경변수에 의존하지
 않습니다. 설치와 명시적 Ollama 관리에서는 외부 `ollama` CLI나 Tray도 같은 경로를
 보기 쉽도록 Windows 환경변수 기록을 best-effort로 시도합니다.
@@ -769,7 +767,7 @@ Ollama 가 필요하면 자기 PC 에서 위 진단을 한 번 돌려 보세요.
 (임베더는 `kind="embed"` 로 표시하며 역할 사다리에서 제외됩니다.)
 
 모델 선택의 기본 정본은 `TIERS` 이고, 역할별 공용 재정의는
-`C:\LocalAI\models\.localai\registry.json` 의 `replace` / `add` 로 합니다.
+`C:\LLM_Models\.localai\registry.json` 의 `replace` / `add` 로 합니다.
 `ROLES[*].model / fallback` 은 화면 표시용이며 임포트 시점에 최종 TIERS의 1·2단계로
 덮어써집니다. 예전 `user_data\models\registry.json`은 자동 병합하지 않고 이전 데이터로 남겨 둡니다.
 
@@ -994,17 +992,17 @@ Ollama 가 돌려주는 이름과 대소문자만 달라도 그대로 비교하�
 
 ## 모델 파일 ↔ 이름 대응표
 
-Ollama 는 받은 모델을 내용 해시로만 저장합니다. `C:\LocalAI\models` 를 열면 이렇게 보입니다.
+Ollama 는 받은 모델을 내용 해시로만 저장합니다. `C:\LLM_Models` 를 열면 이렇게 보입니다.
 
 ```text
-C:\LocalAI\models\
+C:\LLM_Models\
   blobs\sha256-3f1c...          <- 15GB 짜리인데 어느 모델인지 알 수 없음
   manifests\registry.ollama.ai\
     library\gemma4\12b          <- 이 JSON 이 위 해시를 가리킴
 ```
 
 `src/launcher/models/model_files.py` 가 manifest 를 읽어 대응을 복원하고
-**`C:\LocalAI\models\MODEL_FILES.csv`** 로 저장합니다(저장소에 쓸 수 없으면
+**`C:\LLM_Models\MODEL_FILES.csv`** 로 저장합니다(저장소에 쓸 수 없으면
 `user_data/models/` 로). 모델 설치·삭제 후 자동으로 갱신되고, **모델 → 디스크 사용량**
 화면의 [인덱스 갱신] 으로도 다시 씁니다.
 
@@ -1177,7 +1175,7 @@ hook 을 설치하게 되면서 이 파일이 **창을 열 때마다** 쌓이게
 ```text
 C:\LocalAI\environment\          공용 실행환경
 C:\LocalAI\ollama\               공용 Ollama 중계기
-C:\LocalAI\models\               공용 모델
+C:\LLM_Models\               공용 모델
 C:\LocalAI\users\<계정>\
   user_data\                      개인 설정·대화·프로젝트·벡터 저장소
   logs\                           개인 로그

@@ -117,6 +117,10 @@ def _run_install(args) -> int:
                    "모델 설치·삭제와 검색/WARP 구성요소는 LocalAI 관리자 Setup에서 진행합니다.")
         return 0
 
+    from integrations.ollama.startup import reconcile
+    diagnostic = reconcile(MODEL_STORAGE_DIR, lock_held=True, start=False)
+    if diagnostic:
+        raise RuntimeError(diagnostic)
     ollama.prepare_install(ENV, MODEL_STORAGE_DIR)
     paths = utils.create_environment(ENV, manage_shared=True)
     components = []
