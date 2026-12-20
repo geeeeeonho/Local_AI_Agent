@@ -8,6 +8,7 @@ set "PYTHONPATH=%~dp0src;%PYTHONPATH%"
 cd /d "%~dp0"
 
 if /I "%~1"=="--records" goto RUN_RECORDS
+if /I "%~1"=="--migrate-models" goto RUN_MIGRATE_MODELS
 
 set "FORCE_CONSOLE="
 echo %* | findstr /I /C:"--tui" /C:"--help" >nul 2>&1 && set "FORCE_CONSOLE=1"
@@ -48,6 +49,19 @@ if not errorlevel 1 (
   goto CHECK
 )
 goto NOPY
+
+:RUN_MIGRATE_MODELS
+rem Explicit offline maintenance. No automatic file import on normal startup.
+where python.exe >nul 2>&1
+if not errorlevel 1 (
+  python -c "import sys; raise SystemExit(0 if sys.version_info >= (3,11) else 1)" >nul 2>&1
+  if not errorlevel 1 (
+    python -m tools.migrate_models %*
+    exit /b
+  )
+)
+py -3 -m tools.migrate_models %*
+exit /b
 
 :RUN_RECORDS
 rem Encrypted logs/traces of this Windows account, decrypted for reading.

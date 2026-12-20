@@ -224,8 +224,8 @@ def profile_needs_import(home):
     return next(iter(_tree_files(source)), None) is not None
 
 
-def migrate_profile(home, target, *, legacy_store=None):
-    """Retire a verified private store, then make its default path a junction."""
+def connect_profile_only(home, target, *, legacy_store=None):
+    """Connect a missing/empty folder; never copy or rename populated stores."""
     home, target = Path(home), Path(target)
     source = home / ".ollama" / "models"
     if os.path.lexists(source.parent):
@@ -233,14 +233,25 @@ def migrate_profile(home, target, *, legacy_store=None):
     if sharing._is_link(source):
         if points_to(source, target):
             return sharing.ALREADY_LINKED
-        # The old machine path now forwards to the canonical directory, so
-        # every profile linked to it keeps working without changing its ACL.
-        if (legacy_store is not None and points_to(source, legacy_store)
-                and points_to(legacy_store, target)):
-            return sharing.ALREADY_LINKED
+        if legacy_store is not None and points_to(source, legacy_store):
+            if points_to(legacy_store, target):
+                return sharing.ALREADY_LINKED
+            return sharing.HOLDS_MODELS
         return sharing.OTHER_LINK
     if profile_needs_import(home):
-        import_store(source, target)
-        _retire_and_link(source, target)
-        return sharing.LINKED
+        return sharing.HOLDS_MODELS
     return sharing.link_profile_store(home, target)
+
+
+def migrate_profile(home, target, *, legacy_store=None):
+    """Explicit offline import only. Preserve originals in an inactive backup."""
+    status = connect_profile_only(home, target, legacy_store=legacy_store)
+    if status != sharing.HOLDS_MODELS:
+        return status
+    source = Path(home) / ".ollama" / "models"
+    # A legacy junction is handled by migrate_legacy, never copied through.
+    if sharing._is_link(source):
+        return sharing.OTHER_LINK
+    import_store(source, target)
+    _retire_and_link(source, Path(target))
+    return sharing.LINKED

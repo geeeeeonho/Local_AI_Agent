@@ -55,7 +55,7 @@ def _initialize_control(target):
 
 
 def reconcile(model_dir, *, lock_held=False, start=True, strict=False):
-    """Return warnings; strict setup raises on an incomplete store migration."""
+    """Reconcile settings only. Existing model files are never imported here."""
     from integrations.windows import acl
     if not acl.on_windows():
         return ""
@@ -107,45 +107,25 @@ def reconcile(model_dir, *, lock_held=False, start=True, strict=False):
 
         migration._regular(target, directory=True)
         legacy_exists = os.path.lexists(legacy)
-        legacy_pending = legacy_exists and not migration.points_to(legacy, target)
-        if sharing._is_link(legacy) and legacy_pending:
-            return blocked("이전 공용 모델 경로가 알 수 없는 위치를 가리킵니다. 원본을 유지합니다.")
-        private_pending = migration.profile_needs_import(home)
-        if legacy_pending and role != "admin":
-            return blocked("관리자 계정에서 기존 공용 모델을 먼저 이전하세요.")
-        if role == "admin" and (legacy_pending or private_pending):
-            acquire()
-            # An empty /api/ps cannot exclude an ongoing pull. Do not kill
-            # or switch a live server; the user can close it once and retry.
-            if svc.is_running() or svc._listener_pid() is not None:
-                return blocked("실행 중인 Ollama(트레이 포함)를 한 번 종료하고 LocalAI를 다시 열어 모델을 이전하세요.")
-            if legacy_pending:
-                migration.migrate_legacy(legacy, target)
-            if private_pending:
-                status = migration.migrate_profile(home, target, legacy_store=legacy)
-                if status not in (sharing.LINKED, sharing.ALREADY_LINKED):
-                    return blocked("기존 모델 폴더를 연결하지 못했습니다: " + status)
+        if legacy_exists and not migration.points_to(legacy, target):
+            warnings.append("기존 공용 모델 폴더 유지: RUN.bat --migrate-models --check / --apply")
         if role == "admin":
-            if not legacy_exists and not legacy_pending:
+            if not legacy_exists:
                 acquire()
-                # Creating a missing alias does not mutate a live model store.
                 if not os.path.lexists(legacy):
                     sharing._make_link(legacy, target)
-                elif not migration.points_to(legacy, target):
-                    return blocked("이전 모델 경로가 동시 실행 중 생성됐습니다. 다시 실행하세요.")
             control = target / ".localai"
             if not all((control / name).is_file() for name in
                        ("registry.json", "model-mutation.lock")):
                 acquire()
                 _initialize_control(target)
-        if private_pending and role != "admin":
-            warnings.append("개인 모델 원본은 유지했습니다. 관리자 권한으로 이전해야 직접 폴더를 읽는 프로그램도 통합됩니다.")
-        else:
-            status = migration.migrate_profile(home, target, legacy_store=legacy)
-            if status not in (sharing.LINKED, sharing.ALREADY_LINKED):
-                warnings.append("기본 Ollama 모델 폴더 연결 실패: " + status)
+        status = migration.connect_profile_only(home, target, legacy_store=legacy)
+        if status == sharing.HOLDS_MODELS:
+            warnings.append("개인 모델 원본 유지: RUN.bat --migrate-models --check / --apply")
+        elif status not in (sharing.LINKED, sharing.ALREADY_LINKED):
+            warnings.append("기본 Ollama 모델 폴더 유지/연결 실패: " + status)
 
-        # Publish only after the existing shared library is available.
+        # Configuration is independent of the optional offline import.
         result = sharing.connect_external_store(target)
         os.environ["OLLAMA_MODELS"] = str(target)
         if role == "admin":

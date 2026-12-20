@@ -66,13 +66,33 @@ def test_missing_old_alias_is_safe_even_with_running_server(desktop):
     assert "publish" in desktop.calls
 
 
-def test_running_server_blocks_real_legacy_import_before_publication(desktop):
-    (desktop.root / "models").mkdir()
+def test_existing_legacy_store_does_not_block_configuration_or_import(desktop, monkeypatch):
+    legacy = desktop.root / "models"
+    legacy.mkdir()
+    (legacy / "original").write_text("original")
     desktop.running = True
-    assert "Ollama" in startup.reconcile(desktop.target)
-    assert "publish" not in desktop.calls
-    assert not (desktop.root / "models").is_symlink()
-    assert desktop.calls == ["lock", "release"]
+    from integrations.ollama import migration
+    monkeypatch.setattr(migration, "import_store",
+                        lambda *a, **k: pytest.fail("startup must not import models"))
+    message = startup.reconcile(desktop.target, strict=True)
+    assert "--migrate-models" in message
+    assert "publish" in desktop.calls and "ensure" in desktop.calls
+    assert not legacy.is_symlink()
+    assert (legacy / "original").read_text() == "original"
+    assert not (desktop.target / "original").exists()
+
+
+def test_admin_private_models_stay_in_place(desktop, monkeypatch):
+    private = desktop.home / ".ollama" / "models"
+    private.mkdir(parents=True)
+    (private / "original").write_text("personal")
+    from integrations.ollama import migration
+    monkeypatch.setattr(migration, "import_store",
+                        lambda *a, **k: pytest.fail("startup must not import models"))
+    assert "--migrate-models" in startup.reconcile(desktop.target)
+    assert (private / "original").read_text() == "personal"
+    assert not private.is_symlink()
+    assert "publish" in desktop.calls
 
 
 def test_second_launch_does_not_repeat_migration(desktop):
