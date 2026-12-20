@@ -69,6 +69,7 @@ def plan(legacy, home, target):
     existing = _records(target)
     tags, known_blobs, missing_blobs = {}, {}, {}
     conflicts = []
+    duplicate_tags = set()
     new_tags = set()
     for record in existing:
         rel = record["manifest"]
@@ -76,14 +77,17 @@ def plan(legacy, home, target):
     stores = []
     for path, managed in sources:
         records = _records(path)
-        stores.append((path, len(records)))
+        stores.append((path, [record['name'] for record in records]))
         for record in records:
             rel = record["manifest"]
             key = rel.casefold()
             digest = migration._hash(path / rel)
-            if key in tags and tags[key] != digest:
-                conflicts.append(rel)
-            elif key not in tags:
+            if key in tags:
+                if tags[key] != digest:
+                    conflicts.append(rel)
+                else:
+                    duplicate_tags.add(record["name"])
+            else:
                 new_tags.add(key)
             tags.setdefault(key, digest)
             for layer in record["layers"]:
@@ -97,8 +101,10 @@ def plan(legacy, home, target):
                     _blob_info(target, layer)
                 else:
                     missing_blobs[name] = size
-    return {"target_models": len(existing), "stores": stores, "sources": sources,
+    return {"target_models": len(existing), "target_tags": [r["name"] for r in existing],
+            "stores": stores, "sources": sources,
             "new_models": len(new_tags), "conflicts": sorted(set(conflicts)),
+            "duplicate_tags": sorted(duplicate_tags),
             "missing_bytes": sum(missing_blobs.values()),
             "reused_bytes": sum(size for name, size in known_blobs.items()
                                 if name not in missing_blobs)}
@@ -106,8 +112,12 @@ def plan(legacy, home, target):
 
 def _show(report, legacy, home, target):
     print("Target:", target, "| manifests:", report["target_models"])
-    for path, count in report["stores"]:
-        print("Source:", path, "| manifests:", count)
+    for tag in report["target_tags"]:
+        print("  ", tag)
+    for path, tags in report["stores"]:
+        print("Source:", path, "| manifests:", len(tags))
+        for tag in tags:
+            print("  ", tag)
     for path in (Path(legacy), Path(home) / ".ollama" / "models"):
         if sharing._is_link(path):
             print("Link (not a second physical store):", path, "->", sharing._link_target(path))
@@ -116,8 +126,12 @@ def _show(report, legacy, home, target):
                 if not sharing._is_link(backup):
                     print("Retained backup:", backup)
     print("New model tags:", report["new_models"])
-    print("Existing blob bytes reusable (hash verified on apply):", report["reused_bytes"])
-    print("Additional blob bytes needed (estimate):", report["missing_bytes"])
+    for tag in report["duplicate_tags"]:
+        print("Identical model manifest (duplicate tag):", tag)
+    print("Existing blob bytes reusable (hash verified on apply):",
+          report["reused_bytes"], "(%.2f GiB)" % (report["reused_bytes"] / 1024**3))
+    print("Additional blob bytes needed (estimate):",
+          report["missing_bytes"], "(%.2f GiB)" % (report["missing_bytes"] / 1024**3))
     for conflict in report["conflicts"]:
         print("Conflicting model tag:", conflict)
 
@@ -151,9 +165,10 @@ def _apply(legacy, home, target):
     if shutil.disk_usage(target).free < report["missing_bytes"]:
         raise RuntimeError("Insufficient free space for verified import.")
     _require_offline()
-    migration.migrate_legacy(legacy, target)
+    migration.migrate_legacy(legacy, target, before_retire=_require_offline)
     _require_offline()
-    status = migration.migrate_profile(home, target, legacy_store=legacy)
+    status = migration.migrate_profile(home, target, legacy_store=legacy,
+                                       before_retire=_require_offline)
     if status not in (sharing.LINKED, sharing.ALREADY_LINKED):
         raise RuntimeError("Current account folder not linked: " + status)
     _show(plan(legacy, home, target), legacy, home, target)

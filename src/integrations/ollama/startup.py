@@ -119,11 +119,18 @@ def reconcile(model_dir, *, lock_held=False, start=True, strict=False):
                        ("registry.json", "model-mutation.lock")):
                 acquire()
                 _initialize_control(target)
-        status = migration.connect_profile_only(home, target, legacy_store=legacy)
-        if status == sharing.HOLDS_MODELS:
-            warnings.append("개인 모델 원본 유지: RUN.bat --migrate-models --check / --apply")
-        elif status not in (sharing.LINKED, sharing.ALREADY_LINKED):
-            warnings.append("기본 Ollama 모델 폴더 유지/연결 실패: " + status)
+        try:
+            status = migration.connect_profile_only(home, target, legacy_store=legacy)
+            if status == sharing.HOLDS_MODELS:
+                private = Path(home) / ".ollama" / "models"
+                if not migration.points_to(private, legacy):
+                    warnings.append("개인 모델 원본 유지: RUN.bat --migrate-models --check / --apply")
+            elif status not in (sharing.LINKED, sharing.ALREADY_LINKED):
+                warnings.append("기본 Ollama 모델 폴더 유지/연결 실패: " + status)
+        except (OSError, RuntimeError) as exc:
+            # An unreadable private folder must not prevent the machine
+            # setting from being corrected; it is never imported here.
+            warnings.append("기본 Ollama 모델 폴더 유지: " + str(exc))
 
         # Configuration is independent of the optional offline import.
         result = sharing.connect_external_store(target)

@@ -197,7 +197,7 @@ def _retire_and_link(source, target):
         raise
 
 
-def migrate_legacy(source, target):
+def migrate_legacy(source, target, *, before_retire=None):
     """Keep the old machine path as a compatibility junction for every account."""
     source, target = Path(source), Path(target)
     _regular(target, directory=True)
@@ -207,6 +207,8 @@ def migrate_legacy(source, target):
         raise RuntimeError("Unexpected legacy store link: " + str(source))
     if os.path.lexists(source):
         import_store(source, target, legacy=True)
+        if before_retire is not None:
+            before_retire()
         _retire_and_link(source, target)
     else:
         sharing._make_link(source, target)
@@ -243,7 +245,7 @@ def connect_profile_only(home, target, *, legacy_store=None):
     return sharing.link_profile_store(home, target)
 
 
-def migrate_profile(home, target, *, legacy_store=None):
+def migrate_profile(home, target, *, legacy_store=None, before_retire=None):
     """Explicit offline import only. Preserve originals in an inactive backup."""
     status = connect_profile_only(home, target, legacy_store=legacy_store)
     if status != sharing.HOLDS_MODELS:
@@ -253,5 +255,7 @@ def migrate_profile(home, target, *, legacy_store=None):
     if sharing._is_link(source):
         return sharing.OTHER_LINK
     import_store(source, target)
+    if before_retire is not None:
+        before_retire()
     _retire_and_link(source, Path(target))
     return sharing.LINKED

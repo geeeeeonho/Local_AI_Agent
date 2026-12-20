@@ -1381,3 +1381,5 @@ python -m pytest -q src/tests/test_translation_simple.py
 ```
 
 기본/`--check`는 조회만 수행합니다. `--apply`는 기존 `C:\LocalAI\models` 및 현재 계정의 실제 `.ollama\models`를 공용 `C:\LLM_Models`로 검증하여 이전합니다. Junction은 중복 원본으로 취급하지 않습니다. 충돌한 모델 태그는 덮어쓰지 않으며 같은 해시의 기존 blob은 검증 후 재사용합니다. 원본은 `models.localai-backup-*` 폴더로 보존하고 기존 기본 경로는 junction으로 연결합니다. 정상 추론 및 백업 내용 확인 후에만 해당 실제 백업 폴더를 수동 정리하세요. 모델 관리 화면의 삭제 기능이나 `ollama rm`으로 백업을 정리하지 마세요.
+
+`--check`는 각 저장소의 모델 태그와 동일 manifest, 재사용 가능한 blob 용량 및 추가 필요 용량(추정치)을 표시합니다. `--apply`는 해시를 실제로 검증하며 서버가 다시 시작되면 기존 폴더를 바꾸기 전에 중단합니다.

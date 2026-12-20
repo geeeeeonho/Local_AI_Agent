@@ -111,3 +111,21 @@ def test_standard_account_personal_models_are_not_copied(desktop):
     assert "개인 모델" in message
     assert (private / "original").read_text() == "personal"
     assert "publish" in desktop.calls and "ensure" in desktop.calls
+
+
+
+def test_existing_profile_junction_is_not_a_second_source(desktop, monkeypatch):
+    legacy = desktop.root / "models"
+    legacy.mkdir()
+    (legacy / "original").write_text("original")
+    profile = desktop.home / ".ollama" / "models"
+    profile.parent.mkdir()
+    sharing._make_link(profile, legacy)
+    from integrations.ollama import migration
+    monkeypatch.setattr(migration, "import_store",
+                        lambda *a, **k: pytest.fail("startup must not import models"))
+    message = startup.reconcile(desktop.target, strict=True)
+    assert "기존 공용 모델" in message
+    assert "개인 모델 원본" not in message
+    assert profile.resolve() == legacy
+    assert "publish" in desktop.calls
