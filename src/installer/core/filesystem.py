@@ -110,7 +110,8 @@ def ensure_shared_runtime_lock_access(lock_path: Path, windows: Optional[bool] =
 
 def create_environment(env: Path, model_dir: Optional[Path] = None,
                        account_root: Optional[Path] = None,
-                       manage_shared: bool = True) -> Dict[str, Path]:
+                       manage_shared: bool = True,
+                       publish_model_environment: bool = True) -> Dict[str, Path]:
     """새 설치용 공용 런타임과 이 계정의 개인 폴더를 생성한다.
 
     공용 런타임은 environment/ollama, 모델은 Windows 기본 C:\\LLM_Models,
@@ -251,7 +252,7 @@ def create_environment(env: Path, model_dir: Optional[Path] = None,
         warn("공용 런타임 잠금 파일 준비 실패: %s (%s)" % (runtime_lock, exc))
     paths["runtime_lock"] = runtime_lock
 
-    if model_dir is None:
+    if model_dir is None and publish_model_environment:
         if manage_shared:
             publish_shared_model_dir(models)
         else:

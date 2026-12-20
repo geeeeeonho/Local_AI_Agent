@@ -85,11 +85,10 @@ def root(environ=None, windows=None, fallback: Path | None = None) -> Path:
 
 def models_dir(environ=None, windows=None, fallback: Path | None = None) -> Path:
     """Shared model store for every Windows account on the machine."""
-    environ = os.environ if environ is None else environ
-    if _windows(windows) and not any(environ.get(name) for name in
-                                    (ROOT_VARIABLE, PORTABLE_VARIABLE)):
+    base = root(environ, windows, fallback)
+    if _windows(windows) and base == WINDOWS_ROOT:
         return WINDOWS_MODELS_DIR
-    return root(environ, windows, fallback) / MODELS
+    return base / MODELS
 
 
 def ollama_dir(environ=None, windows=None, fallback: Path | None = None) -> Path:

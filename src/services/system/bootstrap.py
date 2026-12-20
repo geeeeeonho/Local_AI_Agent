@@ -30,10 +30,10 @@ def connect_account_to_shared_ollama(model_dir=None):
         return ''
 
 
-def reconcile_shared_ollama(*, lock_held=False, start=True):
+def reconcile_shared_ollama(*, lock_held=False, start=True, strict=False):
     from project_paths import MODEL_STORAGE_DIR
     from integrations.ollama.startup import reconcile
-    return reconcile(MODEL_STORAGE_DIR, lock_held=lock_held, start=start)
+    return reconcile(MODEL_STORAGE_DIR, lock_held=lock_held, start=start, strict=strict)
 
 
 def install_exit_hooks(project_root):
@@ -95,7 +95,12 @@ def run_module_entry(module, arguments):
     try:
         sys.argv=[module,*arguments]
         if module == 'launcher':
-            diagnostic = reconcile_shared_ollama(lock_held=True)
+            try:
+                diagnostic = reconcile_shared_ollama(lock_held=True, strict=True)
+            except (OSError, RuntimeError, ValueError) as exc:
+                if sys.stderr is not None:
+                    print(str(exc), file=sys.stderr)
+                return 3
             if diagnostic and sys.stderr is not None:
                 print(diagnostic, file=sys.stderr)
         try:

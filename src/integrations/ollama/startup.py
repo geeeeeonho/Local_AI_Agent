@@ -75,7 +75,10 @@ def reconcile(model_dir, *, lock_held=False, start=True, strict=False):
     role = machine_step.current_role(RUNTIME_ROOT)
     policy = machine.load_trusted_policy(RUNTIME_ROOT)
     if policy is None:
-        return "LocalAI 관리자 설정 후 공용 모델 저장소를 연결하세요."
+        message = "LocalAI 관리자 설정 후 공용 모델 저장소를 연결하세요."
+        if strict:
+            raise RuntimeError(message)
+        return message
     svc = OllamaService(ENV_DIR, model_dir=target)
     owner = None
     warnings = []

@@ -84,7 +84,10 @@ def main(app='studio',argv=None):
             # account automatically. No separate admin-login command; Windows
             # UAC is still required to secure the shared executable files.
             bootstrap_first_run(RUNTIME_ROOT, APP_DIR, PROJECT_ROOT, ENV_DIR)
-            diagnostic = reconcile_shared_ollama()
+            # Keep Setup available for repair; don't start inference on a
+            # half-migrated library.
+            diagnostic = reconcile_shared_ollama(start=args.app != 'setup',
+                                                 strict=args.app != 'setup')
             if diagnostic:
                 if sys.stderr is not None:
                     print(diagnostic, file=sys.stderr)
