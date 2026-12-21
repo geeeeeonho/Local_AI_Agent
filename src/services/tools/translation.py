@@ -1,6 +1,7 @@
 """로컬 Ollama 번역: 제한된 문서 메모리와 안전한 중단 후 재개."""
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 import inspect
 import json
 import os
@@ -314,14 +315,23 @@ def _chain(units, index):
     return chain
 
 
-def _dedupe_key(units, index):
+def _dedupe_key(units, index, groups=None, positions=None):
     """같은 문장을 한 번만 번역할 때의 열쇠. 이어지는 문장의 조각('and then')은 앞뒤 줄에 따라 번역이
     달라지므로 문장 전체를 열쇠에 넣는다."""
     unit = units[index]
     if not (unit.joins or unit.joined):
         return unit.text
+    if positions is not None and index in positions:
+        return positions[index]
     chain = _chain(units, index)
-    return (chain.index(index), tuple(units[i].text for i in chain))
+    text = tuple(units[i].text for i in chain)
+    if positions is None:
+        return (chain.index(index), text)
+    # Intern the tuple once per sentence. Rehashing the entire tuple per line is quadratic.
+    group = groups.setdefault(text, len(groups))
+    for pos, i in enumerate(chain):
+        positions[i] = (pos, group)
+    return positions[index]
 
 
 def _batch_ranges(units, max_items=MAX_BATCH_ITEMS, max_chars=MAX_BATCH_CHARS):
@@ -488,30 +498,10 @@ def _speaker(doc, unit):
     return match.group(1).strip() if match else ''
 
 
-# 절 제목: Markdown 제목, Chapter/Scene, 추출 텍스트의 '===== [BTL_001] 廃機関区 =====' 같은 구획 줄.
-# '◆第二章'은 제목이지만 RPG 이벤트 추출의 '◆顔グラフィック：…'·'◆文章：…'(명령 이름 + 쌍점)은 줄마다 붙는
-# 명령이라 절 제목이 아니다(예전에는 대사마다 바로 앞 명령 줄이 절 이름으로 들어갔다).
-_HEADING=re.compile(r'^\s*(?:#{1,6}\s+|={3,}|-{3,}\s*\S|◆(?![^\r\n:：]{1,24}[:：])|Chapter\s+\d+|Scene\s+\d+'
-                    r'|\[Scene\s+\d+\])',re.I)
 # 이벤트 명령 줄: '◆명령 이름：내용'(RPG Maker 이벤트 내보내기의 표기). 명령 이름으로 같은 종류인지 가린다.
 _COMMAND=re.compile(r'^\s*◆([^\r\n:：]{1,24})[:：]')
 SETUP_LINES = 2           # 대사 앞 설정 명령을 몇 줄까지 문맥으로 보낼지
 SETUP_CHARS = 160
-
-
-_TEXT_COMMANDS={}
-
-
-def _text_command(doc):
-    """문서에서 가장 많이 쓰인 이벤트 명령 이름(대사를 담는 명령, 예: 文章·Text). 설정 명령(얼굴 그림·주석)은
-    메시지마다 한두 번이라 대사 명령보다 적다. 문서마다 한 번만 센다."""
-    key=id(doc.source)
-    if key not in _TEXT_COMMANDS:
-        if len(_TEXT_COMMANDS)>64:
-            _TEXT_COMMANDS.clear()
-        counts=Counter(match.group(1) for match in re.finditer(r'(?m)^[ \t]*◆([^\r\n:：]{1,24})[:：]',doc.source))
-        _TEXT_COMMANDS[key]=(doc.source,counts.most_common(1)[0][0] if counts else None)
-    return _TEXT_COMMANDS[key][1]
 
 
 def _setup(doc, unit):
@@ -526,7 +516,7 @@ def _setup(doc, unit):
     start=source.rfind('\n',0,segment.start)+1
     line_end=source.find('\n',start)
     current=_COMMAND.match(source[start:line_end if line_end>=0 else len(source)])
-    if not current or current.group(1)!=_text_command(doc):
+    if not current or current.group(1)!=doc.text_command:
         return ''
     found=[]
     end=start-1
@@ -548,10 +538,13 @@ def _section(doc, unit):
     segment=doc.segments[unit.segment_index]
     if segment.section:
         return segment.section
-    nearby=doc.source[max(0,segment.start-5000):segment.start]
-    # 파일 맨 위의 '#' 설명 주석보다 가까운 구획 줄을 우선한다.
-    headings=[line.strip(' =-#\t') for line in nearby.splitlines() if _HEADING.match(line)]
-    return headings[-1][:120] if headings else ''
+    if not doc.source:
+        return ''
+    headings=doc.headings
+    pos=bisect_right(headings,segment.start,key=lambda item:item[0])-1
+    if pos>=0 and headings[pos][1]>=segment.start-5000:
+        return headings[pos][2]
+    return ''
 
 
 THINK_TOKENS = 6144        # 정밀 모드: 배치마다 추론에 더 주는 출력 토큰
@@ -782,7 +775,10 @@ def _length_median(units,complete,failures):
     return ratios[len(ratios)//2] if len(ratios)>=8 else None
 
 
-def _audit(units,complete,memory,failures,skip=(),only=None,median=None):
+_UNSET_MEDIAN = object()
+
+
+def _audit(units,complete,memory,failures,skip=(),only=None,median=_UNSET_MEDIAN):
     """마지막 원문 대조 검수. 모델 없이 계산만으로 줄마다 확인하고 {구간 번호: 사유}를 돌려준다.
     - 번역 안 됨: 번역문이 원문과 같다
     - 원문 문자 잔류·다른 언어 혼입: 번역 언어가 쓰지 않는 문자나 원문에 없던 외국어 단어
@@ -794,10 +790,17 @@ def _audit(units,complete,memory,failures,skip=(),only=None,median=None):
     target=getattr(memory,'target','')
     source_language=getattr(memory,'source_language','')
     allowed=' '.join(memory.terms.values())
-    scope=complete.keys() if only is None else {j for i in only for j in _chain(units,i)}
+    scope=complete.keys()
+    if only is not None:
+        scope=set()
+        for i in only:
+            if i not in scope:
+                scope.update(_chain(units,i))
+    lengths={}
+    numbers={}
     linked=[(i,units[i]) for i in scope if i not in failures and (units[i].joins or units[i].joined)]
     sentences=_sentence_pairs(linked,[complete.get(i,'') for i,_ in linked],memory)
-    if median is None:
+    if median is _UNSET_MEDIAN:
         median=_length_median(units,complete,failures)
     indexes=range(len(units)) if only is None else sorted(set(only))
     for index in indexes:
@@ -813,15 +816,18 @@ def _audit(units,complete,memory,failures,skip=(),only=None,median=None):
             continue
         if target:
             try:
-                check_output(unit.text,answer,source_language,target,allowed,sentence=sentences.get(index))
+                check_output(unit.text,answer,source_language,target,allowed,sentence=sentences.get(index),number_cache=numbers)
             except ReviewError as exc:
                 issues[index]=str(exc)
                 continue
         if unit.joins or unit.joined:
             # 여러 줄에 걸친 문장은 어순에 따라 내용이 줄 사이를 옮겨 가므로 문장 전체로 길이를 잰다.
-            chain=[i for i in _chain(units,index) if i in complete]
-            source_core=''.join(_core(units[i].text) for i in chain)
-            answer_core=''.join(_core(complete[i]) for i in chain)
+            if index not in lengths:
+                chain=[i for i in _chain(units,index) if i in complete]
+                pair=(''.join(_core(units[i].text) for i in chain),
+                      ''.join(_core(complete[i]) for i in chain))
+                lengths.update(dict.fromkeys(chain,pair))
+            source_core,answer_core=lengths[index]
         if median and len(source_core)>=20:
             ratio=len(answer_core)/len(source_core)
             if ratio<median*0.3:
@@ -2192,14 +2198,16 @@ class TranslationService:
             # 요청 수가 줄고, 반복되는 대사·메시지의 표기가 자동으로 통일된다.
             client.metrics.stage='translate'
             first_seen,alias,copies_by_origin={},{},{}
+            groups,positions={},{}
             for index,unit in enumerate(units):
-                key=_dedupe_key(units,index)
+                key=_dedupe_key(units,index,groups,positions)
                 if doc.selected in ('novel','script','subtitle') or doc.segments[unit.segment_index].speaker:
                     key=(key,_speaker(doc,unit),_section(doc,unit),_setup(doc,unit))
                 origin=first_seen.setdefault(key,index)
                 if origin!=index:
                     alias[index]=origin
                     copies_by_origin.setdefault(origin,[]).append(index)
+            del first_seen,groups,positions
             unique=[index for index in range(len(units)) if index not in alias]
             # 글자 없이 보호 토큰·숫자·기호만 있는 줄은 옮길 것이 없다: 모델에 보내지 않고 그대로 둔다
             # (요청 수와, 모델이 토큰을 망가뜨릴 위험이 줄어든다). 여러 줄에 걸친 문장의 일부는 그대로 묻는다.
@@ -2225,7 +2233,7 @@ class TranslationService:
             def save_accepted(pairs):
                 checkpoint.save_batch(pairs,memory=memory)
                 complete.update(pairs)
-            share()
+            share(force=True)  # reconcile copies restored from a partial checkpoint before auditing
             groups=_adaptive_groups([units[i] for i in unique],client.metrics)
             for group in groups:
                 if cancelled and cancelled():
@@ -2266,12 +2274,12 @@ class TranslationService:
                 raise InterruptedError('Translation cancelled; progress is saved')
             # 최종 검수: 원문과 줄 단위로 대조해 문제가 있는 줄만 반려하고 사유를 붙여 한 번 더 번역한다.
             # 다시 번역한 결과도 검수를 통과해야 채택하고, 아니면 기존 번역을 두고 보고서에 남긴다.
-            issues=_audit(units,complete,memory,failures,skip=alias) if memory.target else {}
+            median=_length_median(units,complete,failures) if memory.target else None
+            issues=_audit(units,complete,memory,failures,skip=alias,median=median) if memory.target else {}
             # 본 번역에서 재시도·분할·단일 요청을 모두 거치고도 검증에 걸려 '검토 필요'로 받은 줄. 남은 원어 조각
             # 때문이면 검수에서 추론 없이 또 물어도 같은 단계를 되풀이할 뿐이라(실측: 줄마다 요청 3번) 추론
             # 재번역과 조각 복구(_repair_leftovers)에 맡긴다. 이름 표기·길이 같은 다른 사유는 예전처럼 다시 묻는다.
             exhausted=set(review)
-            median=_length_median(units,complete,failures)
             fixed=0
             def settle(pending,before):
                 """다시 번역한 줄을 그 줄만 검수해 채택하거나 되돌린다. 고친 줄 번호들."""
@@ -2380,7 +2388,9 @@ class TranslationService:
                         complete[idx]=units[idx].text
                         failures.add(idx)
                     checkpoint.save_batch([(idx,complete[idx]) for idx in broken],failures=failures)
-            remaining=_audit(units,complete,memory,failures,skip=alias) if memory.target else {}
+            remaining=issues.copy()
+            if memory.target and (fixed or ask or broken):
+                remaining=_audit(units,complete,memory,failures,skip=alias)
             for copy,origin in alias.items():
                 if origin in remaining:
                     remaining[copy]=remaining[origin]
@@ -2412,12 +2422,14 @@ class TranslationService:
             success=True
             if partial:
                 partial_output(output).unlink(missing_ok=True)     # 지난번 중단 때 남긴 부분 번역
+            newlines=[m.start() for m in re.finditer('\n',doc.source)] if failures or remaining else []
+            def line_number(i):
+                return bisect_left(newlines,doc.segments[units[i].segment_index].start)+1
             def lines(indexes):
-                return tuple(sorted({doc.source.count('\n',0,doc.segments[units[i].segment_index].start)+1
-                                     for i in indexes if i<len(units)}))
+                return tuple(sorted({line_number(i) for i in indexes if i<len(units)}))
             kept=lines(failures)
             tail=tuple({'before':units[i].text[:170],'after':complete[i][:180]} for i in latest[-4:])
-            audit=tuple(sorted({(doc.source.count('\n',0,doc.segments[units[i].segment_index].start)+1,reason)
+            audit=tuple(sorted({(line_number(i),reason)
                                 for i,reason in remaining.items()}))
             revision={'doc':doc,'units':units,'prefixes':prefixes,'maps':maps,'complete':dict(complete),
                       'memory':memory,'names':names,'allow':allow,'cjk':cjk,'model':model,'target':target,
@@ -2778,7 +2790,8 @@ class TranslationService:
             raise ValueError('Output folder cannot be the source folder or one of its parents')
         files,others=scan_folder(folder,exclude=output)
         media_files=[path for path in others if media is not None and path.suffix.lower() in media.suffixes]
-        others=[path for path in others if path not in media_files]
+        media_set=set(media_files)
+        others=[path for path in others if path not in media_set]
         if not files and not media_files:
             raise ValueError('No translatable files (TXT/JSON/MD/SRT/VTT/CSV/TSV/XLSX) in the folder')
         if len(files)>MAX_FOLDER_FILES:
@@ -2800,10 +2813,16 @@ class TranslationService:
                                           cancelled=cancelled) if options.get('translate_name') and media_files else {}
         # 영상·음성: 자막을 먼저 모두 만든다(인식 결과가 폴더 메모리의 재료가 된다).
         # 여러 개면 오디오 추출·인식·재확인을 먼저 묶어서 한다(모델을 한 번만 올린다).
+        def media_copy(path):
+            return place(path.relative_to(folder))/((media_names.get(path) or path.stem)+path.suffix)
+
         if media is not None and len(media_files)>1 and hasattr(media,'warm'):
-            if on_file:
-                on_file(0,len(media_files),'음성 인식 · 영상·음성 %d개를 한 번에'%len(media_files))
-            media.warm(media_files,cancelled=cancelled)
+            finished=getattr(media,'finished',None)
+            pending=[p for p in media_files if not finished or not finished(media_copy(p),target)]
+            if len(pending)>1:
+                if on_file:
+                    on_file(0,len(pending),'음성 인식 · 영상·음성 %d개를 한 번에'%len(pending))
+                media.warm(pending,cancelled=cancelled)
         jobs={}
         for index,path in enumerate(media_files,1):
             if cancelled and cancelled():
@@ -2812,8 +2831,8 @@ class TranslationService:
             if on_file:
                 on_file(index,len(media_files),'자막 만들기 · '+str(rel))
             try:
-                stem=media_names.get(path) or path.stem
-                job=media.prepare(path,place(rel),target,cancelled=cancelled,name_as=place(rel)/(stem+path.suffix))
+                copy=media_copy(path)
+                job=media.prepare(path,copy.parent,target,cancelled=cancelled,name_as=copy)
             except InterruptedError:
                 raise
             except (OSError,ValueError,RuntimeError) as exc:

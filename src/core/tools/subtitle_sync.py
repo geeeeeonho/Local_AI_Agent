@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from itertools import accumulate
+from bisect import bisect_left
 from operator import add, sub
 
 from core.tools import script_align, subtitles
@@ -244,9 +245,12 @@ def review(cues, rules, words=()):
                 continue
         merged.append([cue, numbers])
     # 2) 어색한 경계(기대는 말 앞뒤)를 가까운 자연스러운 경계로
+    starts = [word.start for word in words]
+    if any(a>b for a,b in zip(starts,starts[1:])):
+        starts = None
     for index in range(len(merged) - 1):
         (left, _), (right, right_numbers) = merged[index], merged[index + 1]
-        moved = _better_boundary(left, right, rules, words=words)
+        moved = _better_boundary(left, right, rules, words=words, starts=starts)
         if moved is not None:
             merged[index][0], merged[index + 1][0] = moved
             fixes.append(Fix(right_numbers[0], 'moved an awkward break to a natural boundary'))
@@ -292,7 +296,7 @@ def _break_cost(lines, rules):
     return -sum(subtitles.boundary_score(lines[i], lines[i + 1], rules.spaced) for i in range(len(lines) - 1))
 
 
-def _better_boundary(left, right, rules, reach=3, words=()):
+def _better_boundary(left, right, rules, reach=3, words=(), starts=None):
     """두 큐 사이 경계가 어색하면(점수 차가 분명할 때만) 앞뒤 reach 조각 안에서 더 자연스러운 곳으로 옮긴다.
     시간은 두 큐를 합친 구간을 글자 수 비율로 다시 나눈다. → (새 왼쪽, 새 오른쪽) 또는 None."""
     left_text, right_text = _text(left, rules), _text(right, rules)
@@ -317,7 +321,7 @@ def _better_boundary(left, right, rules, reach=3, words=()):
     if where == current:
         return None
     head, tail = join(pieces[:where]), join(pieces[where:])
-    timed = _word_boundary(head, tail, left.start, right.end, words)
+    timed = _word_boundary(head, tail, left.start, right.end, words, starts=starts)
     if timed is not None:
         # 단어 시각이 있으면(새로 만든 자막·같은 언어 인식) 옮긴 경계의 실제 시각을 쓴다.
         # 옮겨서 한쪽이 너무 짧거나(읽을 수 없음) 너무 길어지면(최대 표시 시간 넘김) 옮기지 않는다.
@@ -335,7 +339,7 @@ def _better_boundary(left, right, rules, reach=3, words=()):
             replace(right, start=middle + gap - gap // 2, lines=_wrapped(tail, rules)))
 
 
-def _word_boundary(head, tail, start, end, words, slack=150):
+def _word_boundary(head, tail, start, end, words, slack=150, *, starts=None):
     """옮긴 경계의 실제 시각(앞 큐 끝 = 경계 앞 단어 끝, 뒤 큐 시작 = 경계 뒤 단어 시작). 두 큐 구간의
     인식 단어 글이 두 큐 글과 같을 때만(글자·숫자만 비교) 쓰고, 아니면 None(글자 수 비율로 나눈다)."""
     if not words:
@@ -343,11 +347,13 @@ def _word_boundary(head, tail, start, end, words, slack=150):
     want = ''.join(script_align._key(head + tail))
     want_head = len(script_align._key(head))
     # 앞 큐 시작 무렵부터 순서대로, 두 큐 글 길이만큼만 단어를 모은다(이웃 큐의 단어가 섞이지 않게)
-    first = next((index for index, word in enumerate(words) if word.start >= start - slack), None)
+    first = (bisect_left(starts, start-slack) if starts is not None else
+             next((index for index, word in enumerate(words) if word.start >= start - slack), None))
     if first is None:
         return None
     inside, size = [], 0
-    for word in words[first:]:
+    for pos in range(first, len(words)):
+        word = words[pos]
         if size >= len(want) or word.start > end + slack:
             break
         inside.append(word)

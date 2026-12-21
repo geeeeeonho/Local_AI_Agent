@@ -450,7 +450,7 @@ def leftover_fragments(source_text, answer, source_name, target_name, allowed=''
     return [(kind, fragment, script) for _start, kind, script, fragment in sorted(found)]
 
 
-def check_output(source_text, answer, source_name, target_name, allowed='', *, sentence=None):
+def check_output(source_text, answer, source_name, target_name, allowed='', *, sentence=None, number_cache=None):
     """번역문 한 구간을 검사한다. 의심되면 ReviewError."""
     target = BY_NAME.get(target_name)
     if target is None:
@@ -525,9 +525,22 @@ def check_output(source_text, answer, source_name, target_name, allowed='', *, s
 
     # 6) 원문의 수는 번역문에도 같은 값으로 있어야 한다. 쓰는 방식은 바뀔 수 있다
     #    (1,000 ↔ 1000 ↔ 1천, 300,000 ↔ 30만 ↔ 30万, 2 ↔ 두, 1st ↔ 처음). 단위 환산·값 변경·누락은 거절.
-    if sentence:
-        source_text, answer = sentence
-        source_plain = _TOKEN.sub(' ',source_text)
+    if sentence is None or number_cache is None:
+        return _check_numbers(*(sentence or (source_text,answer)))
+    # Local to one audit. Each linked line references the same immutable pair.
+    key=sentence
+    if key not in number_cache:
+        try:
+            _check_numbers(*sentence)
+            number_cache[key]=None
+        except ReviewError as exc:
+            number_cache[key]=str(exc)
+    if number_cache[key]:
+        raise ReviewError(number_cache[key])
+
+
+def _check_numbers(source_text,answer):
+    source_plain = _TOKEN.sub(' ',source_text)
     kept = quantities(answer)
     answer_groups = _numbers(answer)
     kept_values = [value for _digits, value in kept]

@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
+from itertools import accumulate
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 
@@ -66,15 +68,31 @@ def unrecognized_speech(segments, vad_map, *, min_ms=1000, coverage=0.3):
     실측: 소리 에너지로 찾으면 음량이 작은 화자는 놓치고 음악만 잡아, 다시 인식할 때 음악에서
     문장을 지어냈다. VAD(Silero)는 음악을 말소리로 보지 않으므로 그 판단을 근거로 쓴다.
     전형적인 원인은 다른 언어로 말한 구간을 Whisper가 건너뛰는 것이다(파일 언어로 고정됨)."""
+    if not vad_map:
+        return []
+    # Integral of the number of active words. Preserve overlapping word durations
+    # and handle VAD entries in any order, just like the original overlap sum.
+    events = []
+    for segment in segments:
+        for word in segment.words:
+            if word.end > word.start:
+                events.append((word.start, 1))
+                events.append((word.end, -1))
+    events.sort()
+    times = [at for at, _ in events]
+    rates = list(accumulate(delta for _, delta in events))
+    areas = list(accumulate(((b-a)*rate for a,b,rate in zip(times,times[1:],rates)), initial=0))
+
+    def area(at):
+        i = bisect_left(times, at) - 1
+        return areas[i] + (at-times[i])*rates[i] if i >= 0 else 0
+
     found = []
     for orig_start, orig_end, _vad_start, _vad_end in vad_map or ():
         length = orig_end - orig_start
         if length < min_ms:
             continue
-        heard = 0
-        for segment in segments:
-            for word in segment.words:
-                heard += max(0, min(word.end, orig_end) - max(word.start, orig_start))
+        heard = area(orig_end) - area(orig_start)
         if heard < length * coverage:
             found.append((orig_start, orig_end))
     return found
