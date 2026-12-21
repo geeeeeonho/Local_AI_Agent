@@ -341,18 +341,23 @@ class TranslationController:
         def progress(n,total):
             # 작업 스레드에서 호출된다. 화면 갱신은 이벤트로 Tk 스레드에 넘긴다.
             now=time.monotonic()
-            if 'start' not in clock:
-                clock['start'],clock['first']=now,n     # 이어하기로 이미 끝난 구간은 속도 계산에서 뺀다
-            eta=''
-            done_here=n-clock['first']
-            if done_here>0 and n<total:
-                eta='약 %s 남음'%_duration((now-clock['start'])/done_here*(total-n))
+            samples=clock.setdefault('samples',[])
+            if samples and n<samples[-1][0]:
+                samples.clear()
+            if not samples or n>samples[-1][0]:
+                samples.append((n,now))
+                del samples[:-6]
+            eta='계산 중' if n<total else ''
+            if len(samples)>=3 and n<total:
+                first,started=samples[0]
+                eta='본문 약 %s 남음'%_duration((now-started)/(n-first)*(total-n))
             snap=self._translation_steps.report('translate',n/total if total else 0.0,
                                                 current['file'] if folder_mode else '%d/%d 구간'%(n,total))
             self.services.events.emit('runtime.progress',{'service':'translator',
                 'done':n,'total':total,'eta':eta,'steps':snap.as_dict(),
                 'message':'%s번역 중: %d/%d 구간%s'%(current['file'] if folder_mode else '',n,total,
                                                      ' · '+eta if eta else '')})
+        progress.on_generation=self._generation_progress
         def on_file(index,count,name):
             current['file']='파일 %d/%d · %s'%(index,count,name)
             if name.startswith(('자막 만들기 · ','음성 인식 · ')):     # 폴더 안 영상·음성을 먼저 자막으로
@@ -652,6 +657,15 @@ class TranslationController:
                 self.translation_say('Failed','용어 적용 실패: '+friendly_error(exc),log=True,level='error')
         self.run_task('tools.translate',work,done,mutate=False,long=True,announce=False,error=failed)
 
+    def _generation_progress(self,channel,seconds,rate,requests):
+        label='추론 중' if channel=='thinking' else '답변 생성 중'
+        self.services.events.emit('runtime.progress',{'service':'translator',
+            'message':'%s · 이번 요청 %d초 · %.1f자/초 · HTTP 요청 %d회'%(label,seconds,rate,requests)})
+
+    def _unresolved_terms(self):
+        statuses=getattr(self.services.translator,'last_review_status',{})
+        return sum(status in ('failed','uncertain','deferred') for status in statuses.values())
+
     def _translation_phase(self,key,done,total):
         """(작업 스레드) 구간 번역 밖의 단계(번역 전 용어 검토·마무리 검수 등)를 상태 줄과 진행 막대 옆에 알린다."""
         label=TRANSLATE_PHASES.get(key,key)+(' %d/%d'%(done,total) if total else '')
@@ -659,7 +673,7 @@ class TranslationController:
         snap=steps.report(key,done/total if total else None,label) if steps is not None else None
         self.services.events.emit('runtime.progress',{'service':'translator','phase':label,
             **({'steps':snap.as_dict()} if snap is not None else {}),
-            'message':label+(' · 추론 모드라 줄마다 시간이 걸립니다' if key in ('pre_review','audit_think') else '')+'...'})
+            'message':label+(' · 추론 모드라 줄마다 시간이 걸립니다' if key=='audit_think' else '')+'...'})
 
     def _revise_translation(self,kind,result,changes,stop):
         """(작업 스레드) 번역 결과 종류별로 바뀐 용어가 든 구간만 다시 번역한 새 결과."""
@@ -708,33 +722,38 @@ class TranslationController:
             pre.update((advice.source,advice) for advice in getattr(item,'pre_review',()) or ())
         pre=tuple(pre.values())
         translations=[item for item in translations if getattr(item,'revision',None) is not None]
-        reviewed=set()
+        reviewed={}
+        protected=set()
         terms={}
         for item in translations:
             terms.update(item.glossary)
-            reviewed.update(item.revision.get('reviewed',()))
-        terms={source:value for source,value in terms.items() if source not in reviewed}
+            protected.update(item.revision.get('user_terms',{}))
+            if item.revision.get('model')==model:
+                reviewed.update({k:item.glossary.get(k) for k in item.revision.get('reviewed',())})
+        terms={source:value for source,value in terms.items() if source not in protected and reviewed.get(source)!=value}
         if not translations or not terms:
             return AutoReview(pre=pre)
         self._glossary_review_say=(key,say)
         events=self.services.events
         events.emit('runtime.progress',{'service':'glossary-review','key':key,
-                    'message':'번역 완료 · AI 용어 검토 중(용어 %d개, 추론 모드)...'%min(len(terms),AUTO_REVIEW_TERMS)})
-        stage('term_review',0.0,'용어 %d개 · 추론 모드'%min(len(terms),AUTO_REVIEW_TERMS))
+                    'message':'번역 완료 · AI 용어 검토 중(용어 %d개, 선별 추론)...'%min(len(terms),AUTO_REVIEW_TERMS)})
+        stage('term_review',0.0,'용어 %d개 · 선별 추론'%min(len(terms),AUTO_REVIEW_TERMS))
         def progress(done,total):
             stage('term_review',0.7*done/total if total else 0.0,'용어 %d/%d개'%(done,total))
             events.emit('runtime.progress',{'service':'glossary-review','key':key,
                         'message':'번역 완료 · AI 용어 검토 중 · %d/%d개...'%(done,total)})
+        progress.on_generation=self._generation_progress
         advice=()
         try:
             advice=self.services.translator.review_terms(translations,terms,model=model,progress=progress,
-                                                         cancelled=stop,limit=AUTO_REVIEW_TERMS)
+                                                         cancelled=stop,limit=AUTO_REVIEW_TERMS,automatic=True)
+            unresolved=self._unresolved_terms()
             if not advice:
-                return AutoReview(pre=pre)
+                return AutoReview(pre=pre,unresolved=unresolved)
             events.emit('runtime.progress',{'service':'glossary-review','key':key,
                         'message':'AI 제안 %d개 적용 중 · 그 용어가 든 줄만 다시 번역합니다...'%len(advice)})
             stage('term_apply',0.7,'제안 %d개 적용 · 그 용어가 든 줄만 다시 번역'%len(advice))
-            return AutoReview(revise({item.source:item.suggestion for item in advice}),tuple(advice),pre=pre)
+            return AutoReview(revise({item.source:item.suggestion for item in advice}),tuple(advice),pre=pre,unresolved=unresolved)
         except Exception as exc:          # 취소 포함: 번역 결과는 살린다
             return AutoReview(None,tuple(advice),exc,pre=pre)
 
@@ -774,6 +793,9 @@ class TranslationController:
         def done(advice):
             cancel_button.configure(state='disabled')
             editor.show_advice(advice)
+            if unresolved:=self._unresolved_terms():
+                say('Waiting','AI 제안 %d개 · 용어 %d개 검토 미완료'%(len(editor.advice),unresolved),log=True)
+                return
             say('Ready','AI 검토 완료: 제안 %d개'%len(editor.advice) if editor.advice else
                 'AI 검토 완료: 고칠 용어가 없습니다',log=True)
         def failed(exc):

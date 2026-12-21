@@ -117,7 +117,7 @@ def test_planned_terms_are_reviewed_before_translating_so_no_line_is_retranslate
     kinds = [kind for kind, _kwargs, _data in model.calls]
     assert kinds.index('review') < kinds.index('translate')
     _kind, kwargs, data = next(call for call in model.calls if call[0] == 'review')
-    assert kwargs['think'] is True
+    assert kwargs['think'] is False  # automatic review starts without reasoning
     assert data['review'][0]['examples'] == [{'source': 'Sato smiled.'}, {'source': 'Sato left.'}]
 
 
@@ -508,7 +508,8 @@ def test_a_model_whose_reasoning_never_ends_stops_getting_reasoning_requests(tmp
     result = service.translate_file(_story(tmp_path), model='m:1', target='한국어', kind='general',
                                     keep_failed=True, pre_review=True)
     overthinks = [kwargs for kind, kwargs, _data in model.calls if kind == 'overthink']
-    assert len(overthinks) == translation.OVERTHINK_STRIKES   # 연속 두 번 한도에 닿으면 이후는 추론 없이
+    assert len(overthinks) == 1  # only the difficult sentence needed reasoning
+    service.review_terms([result], {'Sato': '사또'})  # explicit deep review reaches second strike
     service.review_terms([result], {'Sato': '사또'})
     assert len([1 for kind, *_ in model.calls if kind == 'overthink']) == translation.OVERTHINK_STRIKES
 

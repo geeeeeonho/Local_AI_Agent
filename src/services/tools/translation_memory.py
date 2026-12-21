@@ -359,9 +359,21 @@ class Checkpoint:
                 for idx,translated in self.connection.execute('SELECT idx,text FROM units')}
 
     def save_units(self, pairs):
-        self.connection.executemany('INSERT OR REPLACE INTO units (idx,text) VALUES (?,?)',
-                                    [(idx,self._seal(text)) for idx,text in pairs])
-        self.connection.commit()
+        self.save_batch(pairs)
+
+    def save_batch(self, pairs, *, memory=None, failures=None, review=None, pre_review=None):
+        meta = {}
+        if memory is not None:
+            meta['memory'] = self._seal(memory.to_json())
+        if pre_review is not None:
+            meta['pre_review'] = self._seal(json.dumps(pre_review, ensure_ascii=False))
+        for key, indexes in (('failed', failures), ('review', review)):
+            if indexes is not None:
+                meta[key] = json.dumps(sorted(indexes))
+        with self.connection:
+            self.connection.executemany('INSERT OR REPLACE INTO units (idx,text) VALUES (?,?)',
+                                        [(idx,self._seal(text)) for idx,text in pairs])
+            self.connection.executemany('INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)',meta.items())
 
     def close(self,*,success=False):
         self.connection.close()

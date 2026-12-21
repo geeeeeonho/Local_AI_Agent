@@ -7,7 +7,7 @@
 from core.progress import Stage, StagePlan
 
 # 번역 중 구간 번역 밖에서 시간이 드는 단계(services.tools.translation.PHASES). 번역·자막 화면이 함께 쓴다.
-TRANSLATE_PHASES = {'pre_review': '번역 전 용어 검토(추론)', 'audit_think': '마무리 검수 · 문제 줄 추론 재번역',
+TRANSLATE_PHASES = {'pre_review': '번역 전 용어 검토(선별 추론)', 'audit_think': '마무리 검수 · 문제 줄 추론 재번역',
                     'audit': '마무리 검수 · 문제 줄 다시 번역', 'repair': '마무리 · 남은 원문 조각 고치기',
                     'verify': '저장 전 검사', 'prepare': '폴더 요약·용어 준비'}
 STAGES = {'audio': '오디오 추출', 'speech': '음성 인식', 'review': '의심 구간 재확인', 'write': '자막 쓰기',
