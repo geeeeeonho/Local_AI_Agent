@@ -50,11 +50,10 @@ def test_subtitle_sections_fold_and_are_remembered(ui, fake_engine):
     w.navigate('tools'); w.open_tool('subtitles')
     pump(w, lambda: w.subtitle_model.get() != '', timeout=5)
     folds = w.subtitle_folds
-    assert set(folds.sections) == {'source', 'script', 'resync', 'translate', 'rules', 'hint', 'preview'}
-    assert folds.sections['script'].expanded                     # 파일 구획 옆에 나란히 보인다
+    assert set(folds.sections) == {'source', 'script', 'check', 'translate', 'rules', 'hint', 'preview'}
+    assert folds.sections['script'].expanded and folds.sections['check'].expanded
     folds.sections['translate'].toggle(); pump(w)
-    pump(w, lambda: set(svc.settings.subtitle_preferences().get('folded', '').split(',')) ==
-         {'resync', 'translate'}, timeout=4)                       # '기존 자막 다시 맞추기'는 처음에 접혀 있다
+    pump(w, lambda: svc.settings.subtitle_preferences().get('folded', '') == 'translate', timeout=4)
 
 
 def test_a_chosen_script_reaches_the_subtitle_service(ui, tmp_path, fake_engine):
@@ -164,6 +163,7 @@ def test_media_and_script_sections_sit_side_by_side_and_stack_when_narrow(ui, fa
     w.root.wm_geometry('1300x900')
     w.navigate('tools'); w.open_tool('subtitles')
     pump(w, lambda: w.subtitle_model.get() != '', timeout=5)
+    w.choose_subtitle_source_kind('script')
     source, script = (w.subtitle_folds.sections[key].frame for key in ('source', 'script'))
     pump(w, lambda: source.winfo_width() > 1 and source.winfo_y() == script.winfo_y(), timeout=5)
     assert source.winfo_x() + source.winfo_width() <= script.winfo_x()        # 겹치지 않고 좌우로
@@ -179,17 +179,17 @@ def test_the_chosen_way_is_shown_on_its_own_button(ui, tmp_path, fake_engine, mo
     pump(w, lambda: w.subtitle_model.get() != '', timeout=5)
     styles = lambda: {key: str(button.cget('style')) for key, button in w.subtitle_mode_buttons.items()}
     assert styles() == {'home': 'Mode.TButton', 'split': 'Mode.TButton', 'file': 'TButton'}
-    assert '쓰지 않습니다' in w.subtitle_mode_label.cget('text')
+    assert '아직 고르지 않았습니다' in w.subtitle_mode_label.cget('text')
     home = tmp_path / 'season'; home.mkdir()
     _wav(home / 'ep1.wav'); (home / 'ep1.txt').write_text('Hello.\n', encoding='utf-8')
     _answers(monkeypatch, home)
     w.choose_subtitle_script_home()
     pump(w, lambda: styles()['home'] == 'Mode.Selected.TButton', timeout=5)
-    assert styles()['split'] == 'Mode.TButton' and '① 한 폴더' in w.subtitle_mode_label.cget('text')
+    assert styles()['split'] == 'Mode.TButton' and '한 폴더' in w.subtitle_mode_label.cget('text')
     other = tmp_path / 'scripts'; other.mkdir()
     w.subtitle_script.set(str(other)); pump(w)                  # 대본 폴더만 다른 곳 → ②
     assert styles()['split'] == 'Mode.Selected.TButton' and styles()['home'] == 'Mode.TButton'
-    assert '② 따로' in w.subtitle_mode_label.cget('text')
+    assert '따로' in w.subtitle_mode_label.cget('text')
     one = tmp_path / 'one.txt'; one.write_text('Hello.\n', encoding='utf-8')
     w.subtitle_script.set(str(one)); pump(w)
     assert styles()['file'] == 'Accent.TButton' and '파일 하나' in w.subtitle_mode_label.cget('text')
@@ -291,3 +291,54 @@ def test_a_folder_with_translation_goes_to_a_result_folder_from_the_screen(ui, t
     assert sorted(p.name for p in folder.iterdir()) == ['ep1.wav']            # 원본 폴더에는 아무것도 생기지 않는다
     assert {'ep1.srt', 'ep1.en.srt', 'ep1.wav'} <= {p.name for p in out.iterdir()}
     pump(w, lambda: '결과 폴더' in w.subtitle_report_text.get('1.0', 'end'), timeout=5)
+
+
+def test_step_one_offers_three_starting_points_and_shows_only_what_each_needs(ui, fake_engine):
+    """1단계 자막 원본은 셋 중 하나를 고르는 것이다. 고른 것에 맞는 구획과 2단계 검수 선택지만 보인다."""
+    w, svc, _ = ui
+    svc.subtitles.engine = fake_engine
+    w.root.wm_geometry('1300x900')
+    w.navigate('tools'); w.open_tool('subtitles')
+    pump(w, lambda: w.subtitle_model.get() != '', timeout=5)
+    styles = lambda: {key: str(button.cget('style')) for key, button in w.subtitle_mode_switch.items()}
+    script = w.subtitle_folds.sections['script'].frame
+    assert [str(w.subtitle_steps[n].winfo_children()[0].cget('text')) for n in (1, 2, 3)] == ['1', '2', '3']
+    assert w.subtitle_source_kind() == 'make' and styles()['make'] == 'Mode.Selected.TButton'
+    pump(w); assert not script.winfo_ismapped()                              # 대본 구획은 숨는다
+    assert w.subtitle_check_make.winfo_ismapped() and not w.subtitle_check_review.winfo_ismapped()
+
+    w.choose_subtitle_source_kind('script'); pump(w, lambda: script.winfo_ismapped(), timeout=5)
+    assert styles() == {'make': 'Mode.TButton', 'script': 'Mode.Selected.TButton', 'review': 'Mode.TButton'}
+    assert w.subtitle_mode.get() == 'make' and '대본 그대로' in w.subtitle_kind_hint.cget('text')
+
+    w.choose_subtitle_source_kind('review'); pump(w)
+    assert styles()['review'] == 'Mode.Selected.TButton' and w.subtitle_start_button.cget('text') == '검수 시작'
+    assert not script.winfo_ismapped()
+    assert w.subtitle_check_review.winfo_ismapped() and not w.subtitle_check_make.winfo_ismapped()
+    assert '다듬을 자막' in w.subtitle_status.get()
+
+
+def test_choosing_audio_only_drops_a_picked_script_and_typing_one_switches_back(ui, tmp_path, fake_engine):
+    w, svc, _ = ui
+    svc.subtitles.engine = fake_engine
+    w.navigate('tools'); w.open_tool('subtitles')
+    pump(w, lambda: w.subtitle_model.get() != '', timeout=5)
+    one = tmp_path / 'one.txt'; one.write_text('Hello.\n', encoding='utf-8')
+    w.subtitle_script.set(str(one)); pump(w)
+    assert w.subtitle_source_kind() == 'script'                             # 대본을 넣으면 따라간다
+    w.choose_subtitle_source_kind('make'); pump(w)
+    assert w.subtitle_script.get() == '' and w.subtitle_source_kind() == 'make'   # 숨긴 대본이 몰래 쓰이지 않는다
+
+
+def test_script_mode_without_a_script_asks_for_one(ui, tmp_path, fake_engine):
+    w, svc, _ = ui
+    svc.subtitles.engine = fake_engine
+    w.navigate('tools'); w.open_tool('subtitles')
+    pump(w, lambda: w.subtitle_model.get() != '', timeout=5)
+    media = _wav(tmp_path / 'scene.wav')
+    w.choose_subtitle_source_kind('script')
+    w.subtitle_path.set(str(media)); w.analyze_subtitle_input()
+    pump(w, lambda: str(w.subtitle_start_button['state']) == 'normal')
+    w.start_subtitles(); pump(w)
+    assert '대본 파일이나 폴더를 먼저 고르세요' in w.subtitle_status.get()
+    assert not w.runner.busy('tools.subtitles') and not (tmp_path / 'scene.srt').exists()

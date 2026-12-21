@@ -135,6 +135,21 @@ def heading(parent, title, description, kind=None):
     text.pack(anchor='w',pady=(0,9));wrap_to_parent(text)
 
 
+def step_heading(parent, number, title, hint='', *, pady=(10, 4)):
+    """차례로 이어지는 단계의 머리글: [1] 제목 — 한 줄 설명. 구획 여러 개가 한 단계일 때 그 앞에 둔다.
+
+    구획 제목만으로는 어느 것이 서로 고르는 것이고 어느 것이 다음 단계인지 보이지 않았다.
+    번호 칸으로 순서를, 설명으로 그 단계에서 할 일을 말한다. hint는 row.hint로 나중에 바꿀 수 있다.
+    """
+    row = ttk.Frame(parent)
+    row.pack(fill='x', pady=pady)
+    ttk.Label(row, text=str(number), style='Step.TLabel').pack(side='left')
+    ttk.Label(row, text=title, style='Section.TLabel').pack(side='left', padx=(8, 0))
+    row.hint = ttk.Label(row, text=hint, style='Muted.TLabel')
+    row.hint.pack(side='left', padx=(10, 0))
+    return row
+
+
 def note(parent, text, *, side='top'):
     label=ttk.Label(parent,text=text,style='Muted.TLabel',wraplength=780,justify='left')
     label.pack(anchor='w',pady=(3,7),side=side,fill='x')
@@ -440,7 +455,19 @@ class SideBySide:
         self.frame.columnconfigure(0, weight=1)
         self.min_width, self.gap = min_width, gap
         self.items, self.wide = [], None
+        self.hidden = set()
         self.frame.bind('<Configure>', lambda event: self.layout(event.width), add='+')
+
+    def show(self, widget, visible=True):
+        """구획 하나를 숨기거나 다시 보인다. 남은 구획이 폭을 나눠 쓴다(하나면 전체 폭)."""
+        if (widget not in self.hidden) == bool(visible):
+            return
+        if visible:
+            self.hidden.discard(widget)
+        else:
+            self.hidden.add(widget)
+            widget.place_forget(); widget.grid_forget()
+        self.layout(self.frame.winfo_width(), force=True)
 
     def add(self, widget):
         self.items.append(widget)
@@ -450,25 +477,29 @@ class SideBySide:
 
     def _fit_height(self):
         if self.wide:
-            height = max((widget.winfo_reqheight() for widget in self.items), default=1)
+            height = max((widget.winfo_reqheight() for widget in self._shown()), default=1)
             if int(self.frame.cget('height') or 0) != height:
                 self.frame.configure(height=height)
+
+    def _shown(self):
+        return [widget for widget in self.items if widget not in self.hidden]
 
     def layout(self, width, force=False):
         wide = width >= self.min_width
         if wide == self.wide and not force:
             return
         self.wide = wide
-        half = self.gap // 2
-        for index, widget in enumerate(self.items):
+        shown = self._shown()
+        half = self.gap // 2 if len(shown) > 1 else 0
+        for index, widget in enumerate(shown):
             if wide:
                 widget.grid_forget()
-                widget.place(in_=self.frame, relx=0.5 * index, x=half if index else 0, y=0,
-                             relwidth=1.0 / len(self.items), width=-half)
+                widget.place(in_=self.frame, relx=index / len(shown), x=half if index else 0, y=0,
+                             relwidth=1.0 / len(shown), width=-half)
             else:
                 widget.place_forget()
                 widget.grid(row=index, column=0, sticky='new',
-                            pady=(0, self.gap) if index + 1 < len(self.items) else 0)
+                            pady=(0, self.gap) if index + 1 < len(shown) else 0)
         if wide:
             self._fit_height()
 

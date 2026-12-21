@@ -276,6 +276,9 @@ class ThemeController:
                         darkcolor=p.chat, font=('Segoe UI', 10, 'bold'))
         style.map('Mode.Selected.TButton', background=[('active', p.chat_soft)], foreground=[('active', p.chat)])
         style.configure('Mode.TLabel', foreground=p.chat, font=('Segoe UI', 10, 'bold'))
+        # 여러 단계로 이어지는 화면의 단계 번호(widgets.step_heading): 채운 작은 칸에 숫자.
+        style.configure('Step.TLabel', background=p.chat, foreground=p.solid_ink, anchor='center',
+                        padding=(7, 1), font=('Segoe UI', 10, 'bold'))
         style.configure('TEntry', fieldbackground=p.input, foreground=p.fg,
                         insertcolor=p.fg, padding=7)
         style.configure('TCombobox', fieldbackground=p.input, background=p.surface, foreground=p.fg, padding=7)
