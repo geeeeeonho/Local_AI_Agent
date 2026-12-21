@@ -25,7 +25,14 @@ ROLLUP_RESET_THRESHOLD = 100000
 # 줄거리가 끝 몇 줄로 요약됐다. 한중일 글은 글자≈토큰이라 문맥 창(8K) 안에 들도록 짧게 자른다.
 ROLLING_PAIRS = 20
 # 계획·요약 요청: JSON 강제, 추론 끔, 충분한 문맥과 짧은 출력 상한
-PLANNING_OPTIONS = {'format':'json','think':False,'num_ctx':8192,'num_predict':1024}
+PLANNING_OPTIONS = {'think':False,'num_ctx':8192,'num_predict':1024}
+# 계획·요약 응답 형식은 키까지 문법으로 고정한다. 'json'(아무 객체)만 주면 일부 모델(abliterix 12B 실측)은
+# 코드 블록을 열려다 {"thought": "```json, { "} 같은 엉뚱한 객체로 끝내, 용어·화자 없이 번역이 시작됐다.
+_TEXT_MAP = {'type':'object','additionalProperties':{'type':'string'}}
+PLAN_SCHEMA = {'type':'object','properties':{'summary':{'type':'string'},'style':{'type':'string'},
+                                             'terms':_TEXT_MAP,'speakers':_TEXT_MAP},
+               'required':['summary','style','terms','speakers']}
+ROLLING_SCHEMA = {'type':'object','properties':{'summary':{'type':'string'}},'required':['summary']}
 
 
 @dataclass
@@ -228,7 +235,7 @@ def initial_memory(client, model, doc, target, style, *, cancelled=None, entitie
                        'distributed_samples':samples,'repeated_entities':entities},ensure_ascii=False)
     try:
         parsed = json_object(client.chat(model,[{'role':'system','content':system},
-                                                {'role':'user','content':user}],temperature=.1,
+                                                {'role':'user','content':user}],temperature=.1,format=PLAN_SCHEMA,
                                 **PLANNING_OPTIONS))
     except (ValueError, KeyError, TypeError, RuntimeError):
         return default
@@ -254,7 +261,7 @@ def update_rolling(client,model,memory, recent_pairs, *, cancelled=None):
                      'recent_translation':lines},ensure_ascii=False)
     try:
         new=json_object(client.chat(model,[{'role':'system','content':system},
-                                           {'role':'user','content':user}],temperature=.1,
+                                           {'role':'user','content':user}],temperature=.1,format=ROLLING_SCHEMA,
                                 **PLANNING_OPTIONS))
         value=_clip(new.get('summary'),MAX_ROLLING)
         if value:
