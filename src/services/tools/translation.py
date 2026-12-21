@@ -99,6 +99,8 @@ TRANSPORT_RETRIES = 2
 SEED = 7
 SERVER_RETRIES = 3        # 모델 서버 오류(실행기 종료·서버 바쁨·응답 끊김)를 다시 묻는 횟수
 RESTORE_PREDICT = 2048     # 원문 복원 지적 목록(JSON)에 주는 출력 토큰(평가 도구와 같은 값)
+# 추론(thinking)이 출력 한도에 연속 이만큼 닿으면 그 모델은 이후 요청에서 추론을 끈다(_CountedClient).
+OVERTHINK_STRIKES = 2
 SERVER_RETRY_DELAY = 5    # 초. 다시 물을 때마다 늘린다(5·10·15초): 실행기가 다시 뜰 시간
 READY_WAIT = 15.0      # Ollama가 막 켜졌을 때 모델 목록을 기다리는 최대 초
 
@@ -1317,11 +1319,17 @@ class _CountedClient:
     """호출 수를 세고, 확장 옵션을 모르는 단순 클라이언트(테스트용 등)에는 기본 인자만 넘긴다."""
     EXTRAS = ('format','think','num_ctx','num_predict','cancelled','keep_alive','seed')
 
-    def __init__(self, client, cancelled=None, contexts=None):
+    def __init__(self, client, cancelled=None, contexts=None, overthink=None):
         self.client = client
         self.calls = 0
         self.server_retries = 0
+        self.think_skipped = 0
         self.cancelled = cancelled
+        # 모델별로 추론(thinking)이 출력 한도까지 간 연속 횟수. OVERTHINK_STRIKES번 이어지면 그 모델은 이후
+        # 추론을 끄고 묻는다(서비스가 작업 사이에 공유한다). 일부 모델(특히 무검열 파생 모델)은 용어 하나를
+        # 두고도 'Wait, …'를 되풀이하며 수천 토큰을 추론하다 한도에 닿는다. 한도에 닿은 답은 버려지므로
+        # 요청마다 몇 분씩 아무 결과 없이 흘러가 번역이 끝난 뒤에도 한참 멈춘 것처럼 보였다.
+        self.overthink = overthink if overthink is not None else {}
         # 모델별 문맥 창 크기(num_ctx). Ollama는 num_ctx가 바뀌면 모델을 다시 올리므로(수 초~수십 초)
         # 한 번 커진 값을 줄이지 않고 계획·요약·번역 요청 모두에 같은 값을 쓴다.
         self.contexts = contexts if contexts is not None else {}
@@ -1342,6 +1350,10 @@ class _CountedClient:
             self.contexts[model] = kwargs['num_ctx'] = size
         kwargs.setdefault('keep_alive', '30m')   # 파일 사이·잠깐 쉬는 동안 모델이 내려가지 않게
         kwargs.setdefault('seed', SEED)          # 계획·요약·용어 검토도 같은 입력이면 같은 답
+        thinking = bool(kwargs.get('think'))
+        if thinking and self.overthink.get(model, 0) >= OVERTHINK_STRIKES:
+            kwargs['think'] = thinking = False       # 이 모델은 추론이 끝나지 않는다: 바로 답하게 한다
+            self.think_skipped += 1
         allowed = {key:value for key,value in kwargs.items()
                    if key == 'temperature' or key in self.accepts}
         # 모델 실행기가 답하다 죽거나(메모리 부족·드라이버 오류) 서버가 바쁘면 다음 요청에서 모델을 다시
@@ -1349,7 +1361,11 @@ class _CountedClient:
         # 용어 검토)에서 같은 방식으로 몇 번 다시 묻는다. 계속 실패하면 그 오류를 그대로 알린다.
         for attempt in range(SERVER_RETRIES + 1):
             try:
-                return self.client.chat(model, messages, **allowed)
+                answer = self.client.chat(model, messages, **allowed)
+            except OutputLimitError:
+                if thinking:
+                    self.overthink[model] = self.overthink.get(model, 0) + 1
+                raise
             except ModelServerError:
                 if attempt >= SERVER_RETRIES or (self.cancelled is not None and self.cancelled()):
                     raise
@@ -1359,6 +1375,10 @@ class _CountedClient:
                     if self.cancelled is not None and self.cancelled():
                         raise InterruptedError('Translation cancelled; progress is saved') from None
                     time.sleep(min(.25, max(0, end - time.monotonic())))
+                continue
+            if thinking:
+                self.overthink[model] = 0            # 추론을 한도 안에 끝냈다: 연속 횟수를 되돌린다
+            return answer
 
     def abort(self):
         abort = getattr(self.client, 'abort', None)
@@ -1608,7 +1628,15 @@ REVIEW_EXAMPLES = 2        # 용어마다 보내는 예문(원문 줄 → 번역
 # 올리지 않고, 폴더 메모리를 만든 직후(아직 작은 창)에도 검토 묶음이 너무 잘게 쪼개지지 않는다.
 REVIEW_MIN_CONTEXT = 12288
 REVIEW_THINK_TOKENS = 4096   # 용어 묶음 하나를 검토하는 추론 토큰(용어 판단에는 번역 배치만큼 길 필요가 없다)
+REVIEW_THINK_BASE = 1024     # 용어 검토 추론 토큰 = 기본 + 용어마다 REVIEW_THINK_PER_TERM (최대 REVIEW_THINK_TOKENS)
+REVIEW_THINK_PER_TERM = 128
 AUTO_REVIEW_TERMS = 40       # 번역 뒤 자동 검토가 보는 용어 수 상한(원문에 자주 나오는 것부터)
+
+
+def _review_think_tokens(count):
+    """용어 count개 묶음에 주는 추론 토큰. 용어 몇 개를 보는 데 25개 묶음과 같은 한도를 주면, 고민을
+    되풀이하는 모델이 그 한도를 다 쓰고서야 멈춘다(실측: 용어 1개에 2,500토큰 넘게)."""
+    return min(REVIEW_THINK_TOKENS,REVIEW_THINK_BASE+REVIEW_THINK_PER_TERM*max(1,count))
 
 
 @dataclass(frozen=True)
@@ -1677,16 +1705,18 @@ def _review_glossary(client,model,terms,examples,source_language,target,summary,
     known=dict(items[:REVIEW_TERM_LIST])
     queue=[items[start:start+REVIEW_BATCH] for start in range(0,len(items),REVIEW_BATCH)]
     done=0
+    plain=set()          # 추론이 한도에 닿아 추론 없이 다시 물을 묶음(첫 용어로 구분)
     while queue:
         if cancelled and cancelled():
             raise InterruptedError('Glossary review cancelled')
         part=queue.pop(0)
+        thinking=think and part[0][0] not in plain
         data={'source_language':source_language or 'auto','target_language':LANGUAGES.get(target,target),
               'document_summary':(summary or '')[:600],'all_terms':known,
               'review':[{'source':source,'translation':value,'examples':examples(source,value)}
                         for source,value in part]}
         user=json.dumps(data,ensure_ascii=False)
-        ctx,predict=_budget(len(REVIEW_SYSTEM)+len(user),len(part)*60,think,REVIEW_THINK_TOKENS)
+        ctx,predict=_budget(len(REVIEW_SYSTEM)+len(user),len(part)*60,thinking,_review_think_tokens(len(part)))
         if limit and ctx>limit:
             if len(part)>1:
                 queue[:0]=[part[:len(part)//2],part[len(part)//2:]]
@@ -1697,8 +1727,14 @@ def _review_glossary(client,model,terms,examples,source_language,target,summary,
                 continue
         try:
             response=client.chat(model,[{'role':'system','content':REVIEW_SYSTEM},{'role':'user','content':user}],
-                                 temperature=.1,format=REVIEW_SCHEMA,think=think,num_ctx=ctx,num_predict=predict)
+                                 temperature=.1,format=REVIEW_SCHEMA,think=thinking,num_ctx=ctx,num_predict=predict)
             advice.extend(_parse_review(response,dict(part)))
+        except OutputLimitError:
+            if thinking:
+                # 추론이 한도 안에 끝나지 않았다: 이 묶음을 버리지 않고 추론 없이 한 번 더 묻는다.
+                plain.add(part[0][0])
+                queue.insert(0,part)
+                continue
         except ValueError:
             # 추론이 길어져 출력 한도를 넘는 등: 이 묶음만 건너뛴다(앞서 받은 제안은 살린다).
             pass
@@ -1749,6 +1785,7 @@ class TranslationService:
         self._abort=threading.Event()
         self._measured=OrderedDict()
         self._contexts={}
+        self._overthink={}      # 모델별 추론 한도 초과 연속 횟수(_CountedClient.overthink)
         self._ready_cache=None
 
     recommend_model=staticmethod(recommend_model)
@@ -1805,6 +1842,10 @@ class TranslationService:
         while len(self._measured)>4096:
             self._measured.popitem(last=False)
         return value
+
+    def _counted(self,client,cancelled):
+        """작업용 클라이언트: 문맥 창 크기와 추론 한도 초과 기록을 작업 사이에 공유한다."""
+        return _CountedClient(client,cancelled,self._contexts,self._overthink)
 
     def _ready(self,model):
         """Ollama 준비·모델 확인. 폴더 번역 중 파일마다 반복하지 않도록 60초 동안 결과를 재사용한다."""
@@ -1889,7 +1930,7 @@ class TranslationService:
         if not units:
             raise ValueError('No translation units were found')
         endpoint=self._ready(model)
-        client=_CountedClient(self.client_factory(endpoint),cancelled,self._contexts)
+        client=self._counted(self.client_factory(endpoint),cancelled)
         floor=_job_context(units,think=precise,audit_think=self.audit_think)
         self._contexts[model]=max(self._contexts.get(model,0),floor)
         self._active=client
@@ -2232,7 +2273,7 @@ class TranslationService:
         targets=[index for index in affected if index not in alias]
         if targets:
             endpoint=self._ready(state['model'])
-            client=_CountedClient(self.client_factory(endpoint),cancelled,self._contexts)
+            client=self._counted(self.client_factory(endpoint),cancelled)
             self._active=client
             try:
                 done=0
@@ -2317,7 +2358,7 @@ class TranslationService:
         user_cancelled=cancelled
         cancelled=lambda:self._abort.is_set() or bool(user_cancelled and user_cancelled())
         endpoint=self._ready(model)
-        client=_CountedClient(self.client_factory(endpoint),cancelled,self._contexts)
+        client=self._counted(self.client_factory(endpoint),cancelled)
         self._active=client
         try:
             return _review_glossary(client,model,terms,lambda source,value:_term_examples(states,source,value),
@@ -2368,7 +2409,7 @@ class TranslationService:
             if missing:
                 if cancelled and cancelled():
                     raise InterruptedError('Translation cancelled')
-                client=_CountedClient(self.client_factory(self._ready(model)),cancelled,self._contexts)
+                client=self._counted(self.client_factory(self._ready(model)),cancelled)
                 names=translate_file_names(client,model,[Path(rel).name for rel in missing],target,terms)
                 for rel in missing:
                     found[rel]=names.get(Path(rel).name)
@@ -2381,7 +2422,7 @@ class TranslationService:
         """원문 복원(core.tools.restoration) 요청들 → 요청마다 Finding 목록. 답 형식이 깨진 요청은 빈 목록
         (원문을 그대로 둔다). 자막 만들기가 인식 결과를 검수할 때 쓴다. progress(끝낸 수, 전체)."""
         model=local_model_name(model)
-        client=_CountedClient(self.client_factory(self._ready(model)),cancelled,self._contexts)
+        client=self._counted(self.client_factory(self._ready(model)),cancelled)
         found=[]
         for number,shown in enumerate(requests):
             if cancelled and cancelled():
@@ -2420,7 +2461,7 @@ class TranslationService:
             if missing:
                 if cancelled and cancelled():
                     raise InterruptedError('Translation cancelled')
-                client=_CountedClient(self.client_factory(self._ready(model)),cancelled,self._contexts)
+                client=self._counted(self.client_factory(self._ready(model)),cancelled)
                 names=translate_file_names(client,model,[Path(path).stem for path in missing],target,terms)
                 for path in missing:
                     found[path]=names.get(Path(path).stem)
@@ -2463,7 +2504,7 @@ class TranslationService:
             combined=_Combined(source='\n'.join([sample.text for sample in samples]+entities),
                                segments=tuple(samples),
                                selected=max(set(kinds),key=kinds.count) if kinds else 'general')
-            client=_CountedClient(self.client_factory(endpoint),cancelled,self._contexts)
+            client=self._counted(self.client_factory(endpoint),cancelled)
             memory=initial_memory(client,model,combined,options.get('target','한국어'),
                                   options.get('style','natural'),cancelled=cancelled,entities=entities)
             point.save_memory(memory)
@@ -2478,7 +2519,7 @@ class TranslationService:
                 lines.extend(self._profile(path,options.get('kind','auto'),options.get('stage',False))[2])
         user_terms=parse_glossary(options.get('glossary') or '') if isinstance(options.get('glossary'),str) \
             else dict(options.get('glossary') or {})
-        client=_CountedClient(self.client_factory(self._ready(model)),cancelled,self._contexts)
+        client=self._counted(self.client_factory(self._ready(model)),cancelled)
         self._active=client
         try:
             return self._pre_review(client,model,memory,lines,options.get('target','한국어'),

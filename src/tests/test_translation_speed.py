@@ -489,3 +489,70 @@ def test_a_line_that_always_loops_is_narrowed_down_without_repeating_the_same_re
     assert result.kept_lines == (8,)                                    # 그 줄만 원문 유지, 나머지는 번역
     assert model.loops <= 8                                             # 예전: 11번(정밀 모드 7만여 토큰)
     assert model.think_loops <= 2       # 추론으로는 번역 때·검수 때 한 번씩만(그 뒤는 추론 없이)
+
+
+# ── 끝나지 않는 추론: 한도에 닿은 답을 버리고 같은 추론을 되풀이하지 않는다 ──
+class _Overthinker(Model):
+    """추론을 켜면 언제나 출력 한도까지 고민하다 끝나는 모델(실측: abliterix 12B가 용어 1개에 2,500토큰 넘게)."""
+    def chat(self, name, messages, **kwargs):
+        from integrations.ollama.client import OutputLimitError
+        if kwargs.get('think'):
+            self.calls.append(('overthink', kwargs, {}))
+            raise OutputLimitError('Model output hit the length limit')
+        return super().chat(name, messages, **kwargs)
+
+
+def test_a_model_whose_reasoning_never_ends_stops_getting_reasoning_requests(tmp_path):
+    model = _Overthinker(stubborn={'The sky is blue.'})
+    service = _service(tmp_path, model)
+    result = service.translate_file(_story(tmp_path), model='m:1', target='한국어', kind='general',
+                                    keep_failed=True, pre_review=True)
+    overthinks = [kwargs for kind, kwargs, _data in model.calls if kind == 'overthink']
+    assert len(overthinks) == translation.OVERTHINK_STRIKES   # 연속 두 번 한도에 닿으면 이후는 추론 없이
+    service.review_terms([result], {'Sato': '사또'})
+    assert len([1 for kind, *_ in model.calls if kind == 'overthink']) == translation.OVERTHINK_STRIKES
+
+
+def test_a_reasoning_request_that_finishes_resets_the_count():
+    from integrations.ollama.client import OutputLimitError
+    answers = iter(['limit', 'ok', 'limit', 'ok'])
+
+    class Client:
+        def __init__(self):
+            self.thinks = []
+
+        def chat(self, model, messages, **kwargs):
+            self.thinks.append(kwargs.get('think'))
+            if next(answers) == 'limit':
+                raise OutputLimitError('Model output hit the length limit')
+            return '{}'
+
+    inner, shared = Client(), {}
+    client = translation._CountedClient(inner, overthink=shared)
+    for _ in range(4):
+        try:
+            client.chat('m:1', [], think=True)
+        except OutputLimitError:
+            pass
+    assert inner.thinks == [True] * 4 and shared == {'m:1': 0} and client.think_skipped == 0
+
+
+def test_a_term_review_cut_off_while_reasoning_is_asked_again_without_reasoning(tmp_path):
+    model = _Overthinker()
+    advice = translation._review_glossary(translation._CountedClient(model), 'm:1', {'Sato': '사또'},
+                                          lambda source, value: [], 'English', '한국어', 'story')
+    assert [item.suggestion for item in advice] == ['사토']          # 예전: 묶음을 버려 제안 없음
+    asked = [(kind, kwargs.get('think')) for kind, kwargs, _data in model.calls]
+    assert asked == [('overthink', True), ('review', False)]
+
+
+def test_the_review_reasoning_budget_follows_the_number_of_terms():
+    one, full = translation._review_think_tokens(1), translation._review_think_tokens(translation.REVIEW_BATCH)
+    assert one < 2048 and full == translation.REVIEW_THINK_TOKENS
+
+
+def test_planning_answers_are_held_to_their_keys_by_a_schema(tmp_path):
+    model = Model()
+    _service(tmp_path, model).translate_file(_story(tmp_path), model='m:1', target='한국어', kind='general')
+    plan = [kwargs for kind, kwargs, _data in model.calls if kind == 'plan']
+    assert plan and plan[0]['format']['required'] == ['summary', 'style', 'terms', 'speakers']
