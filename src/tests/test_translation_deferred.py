@@ -188,3 +188,47 @@ def test_no_future_summary_in_deferred_context(tmp_path, monkeypatch):
 
     r = _service(tmp_path, Story('one')).translate_file(_numbered(tmp_path, 60), model='m:1')
     assert summaries == [1, 2] and not r.kept_lines
+
+
+def test_optional_timeout_keeps_body_and_cancel_still_propagates(tmp_path):
+    class SlowPlan(Model):
+        def chat(self, name, messages, **options):
+            if 'distributed_samples' in messages[-1]['content']:
+                raise TimeoutError('planning')
+            return super().chat(name, messages, **options)
+
+    result = _service(tmp_path, SlowPlan()).translate_file(_numbered(tmp_path, 4), model='m:1')
+    assert result.text.count('웃었다.') == 4
+    assert not result.kept_lines
+
+    class SlowNames:
+        def chat(self, *args, **kwargs):
+            raise TimeoutError('names')
+
+    class CancelNames:
+        def chat(self, *args, **kwargs):
+            raise InterruptedError('cancelled')
+
+    args = ('m', ['佐藤'], TranslationMemory(), '한국어')
+    assert tr._translate_names(SlowNames(), *args) == {}
+    with pytest.raises(InterruptedError):
+        tr._translate_names(CancelNames(), *args)
+
+
+def test_recent_context_scans_deferred_gaps_once_without_future_rows():
+    class Saved(dict):
+        probes = 0
+
+        def __contains__(self, key):
+            self.probes += 1
+            return super().__contains__(key)
+
+    units = [tr.Piece(i, f'line {i}', '') for i in range(1000)]
+    saved = Saved({0: 'first', 100: 'resumed', 998: 'later'})
+    history = tr._ForwardContext()
+    for start in range(0, len(units), 4):
+        assert history.recent(units, saved, start) == tr._recent(units, dict(saved), start)
+        if start == 32:
+            saved[start] = 'new'
+    assert saved.probes <= len(units)
+    assert history.recent(units, saved, 4) == tr._recent(units, saved, 4)

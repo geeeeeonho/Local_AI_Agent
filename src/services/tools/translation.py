@@ -14,7 +14,7 @@ import time
 import shutil
 import hashlib
 import unicodedata
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
@@ -391,6 +391,22 @@ def _adaptive_groups(units,metrics):
         errors=current
 
 
+class _ForwardContext:
+    """Track the last four saved rows in one pass, even across long deferred gaps."""
+
+    def __init__(self):
+        self.cursor = 0
+        self.indexes = deque(maxlen=4)
+
+    def recent(self, units, saved, start):
+        if start < self.cursor:
+            self.cursor = 0
+            self.indexes.clear()
+        self.indexes.extend(i for i in range(self.cursor, start) if i in saved)
+        self.cursor = start
+        return [{'before': units[i].text[:170], 'after': saved[i][:180]} for i in self.indexes]
+
+
 def _recent(units, saved, start, count=4):
     indexes = []
     for idx in range(start - 1, -1, -1):
@@ -739,7 +755,7 @@ def _translate_names(client,model,names,memory,target):
                 temperature=.1,format={'type':'object','properties':{'names':{'type':'object'}},
                                        'required':['names']},think=False,num_ctx=4096,num_predict=1024))
             values=reply.get('names') if isinstance(reply.get('names'),dict) else {}
-        except (ValueError,TypeError,KeyError):
+        except (ValueError,TypeError,KeyError,TimeoutError):
             values={}
         for name in missing:
             value=values.get(name)
@@ -1174,6 +1190,7 @@ def _run_batch(client,model,items,memory,target,style,kind,recent,tokens_for_seg
         pending,reason=attempt(items)
         if defer is not None:
             if pending:
+                pending.sort(key=lambda item:item[0])
                 defer.append(_Deferred(pending,reason,problems,provisional,memory.rolling))
                 if metrics:
                     counts=metrics.stages[metrics.stage]
@@ -2282,8 +2299,9 @@ class TranslationService:
                 if progress:
                     progress(len(complete),len(units))
 
+            history=_ForwardContext()
             def context(first):
-                recent=_recent(units,complete,first)
+                recent=history.recent(units,complete,first)
                 if lead_in and len(recent)<4:
                     recent=lead_in[-(4-len(recent)):]+recent
                 return recent
@@ -2321,6 +2339,8 @@ class TranslationService:
                     metrics.stage='translate'
                     checkpoint.save_memory(memory)
             if deferred:
+                # Newly recovered rows must be visible to subsequent jobs.
+                history=_ForwardContext()
                 metrics.stage='recovery'
                 total=sum(len(job.items) for job in deferred)
                 def retry_activity(reason,size):
