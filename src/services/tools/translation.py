@@ -2124,6 +2124,9 @@ class TranslationService:
         if source_name==LANGUAGES[target]:
             raise ValueError('Source and target language are the same: '+source_name)
         extra={}
+        if doc.suffix.lower()=='.vtt':
+            # Earlier checkpoints omitted cue text, so their unit indices can differ.
+            extra['vtt_blocks']=2
         if user_terms:
             extra['terms']=sorted(user_terms.items())
         if source_language not in AUTO_SOURCE:

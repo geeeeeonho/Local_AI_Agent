@@ -364,16 +364,17 @@ def _plain(source: str, suffix: str, stage: bool, kind: str, labels=None) -> lis
             block = None
             continue
         if suffix == '.vtt':
-            if stripped in ('STYLE', 'REGION') or stripped == 'NOTE' or stripped.startswith('NOTE '):
-                block = stripped.split(' ', 1)[0]
-                continue
+            # Only a block's first line can be metadata or a cue identifier.
+            # Never search across the blank separator into the following cue.
+            if previous_blank and (stripped in ('STYLE', 'REGION', 'NOTE') or
+                                   stripped.startswith(('NOTE ', 'NOTE\t'))):
+                block = stripped
             if block:
                 continue
-            if stripped in ('WEBVTT',) or stripped.startswith('WEBVTT '):
+            if line_match.start() == 0 and stripped.split(maxsplit=1)[0] == 'WEBVTT':
                 continue
-            # VTT에서 시간정보 바로 앞의 식별자는 자막 텍스트가 아니다. (원문 복사 없이 위치로 탐색)
-            if not TIMESTAMP.match(line):
-                next_line = NONBLANK_LINE.search(source, line_match.end())
+            if previous_blank and not TIMESTAMP.match(line):
+                next_line = NONBLANK_LINE.match(source, line_match.end())
                 if next_line and TIMESTAMP.match(next_line.group()):
                     continue
         if suffix in ('.txt', '.md', '.markdown'):

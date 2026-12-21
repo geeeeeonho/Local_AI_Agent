@@ -92,3 +92,23 @@ def test_bad_transcript_invalidates_dependent_reviews(tmp_path, fake_engine):
     review.write_text('stale')
     assert not app.make(media, options).reused
     assert not review.exists()
+
+
+def test_webvtt_without_identifiers_translates_every_cue(tmp_path):
+    cues = [subtitles.Cue(i*2500, i*2500+1700, (line,))
+            for i, line in enumerate(['Sato smiled.', 'The sky is blue.', 'Sato left.']*10)]
+    path = tmp_path / 'film.vtt'
+    path.write_text(subtitles.to_vtt(cues), encoding='utf-8')
+    result = translator(tmp_path, Model()).translate_file(
+        path, model='m:1', source_language='English', target='한국어', pre_review=True)
+    actual = subtitles.parse(result.text)
+    assert [(c.start, c.end) for c in actual] == [(c.start, c.end) for c in cues]
+    assert [c.text for c in actual] == ['사토 웃었다.', '하늘이 파랗다.', '사토 떠났다.']*10
+
+
+def test_vtt_block_words_are_dialogue_inside_a_cue():
+    from core.tools.translation import prepare
+    source = ('WEBVTT\r\n\r\nNOTE hidden\r\ninternal note\r\n\r\n'
+              'cue-a\r\n00:01.000 --> 00:02.000\r\nNOTE this line\r\nLast line\r\n\r\n'
+              '00:02.000 --> 00:04.000\r\nHello!\r\n')
+    assert [s.text for s in prepare(source, '.vtt').segments] == ['NOTE this line', 'Last line', 'Hello!']
