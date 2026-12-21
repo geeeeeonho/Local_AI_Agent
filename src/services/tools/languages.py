@@ -11,6 +11,7 @@ import re
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 
 # ── 문자 체계 ──
@@ -305,11 +306,11 @@ def _plain_number(digits):
     text = re.sub(r'[  ]', '', digits)
     parts = re.split(r'[.,]', text)
     if len(parts) == 1:
-        return float(text)
-    if all(len(part) == 3 for part in parts[1:]):          # 천 단위 구분
-        return float(''.join(parts))
+        return Decimal(text)
+    if parts[0] != '0' and all(len(part) == 3 for part in parts[1:]):          # 천 단위 구분
+        return Decimal(''.join(parts))
     whole, fraction = ''.join(parts[:-1]), parts[-1]
-    return float(whole + '.' + fraction)
+    return Decimal(whole + '.' + fraction)
 
 
 def quantities(text, *, combine=False):
@@ -321,12 +322,13 @@ def quantities(text, *, combine=False):
     for match in _QUANTITY.finditer(text):
         try:
             value = _plain_number(match.group(1))
-        except ValueError:
+        except (ValueError, InvalidOperation):
             continue
-        scale = 1.0
+        scale = 1
         for unit in re.findall(_SCALE_WORD, match.group(2) or '', re.I):
-            scale *= _SCALES.get(unit, _SCALES.get(unit.lower(), 1))
-        value *= scale
+            scale *= int(_SCALES.get(unit, _SCALES.get(unit.lower(), 1)))
+        if scale != 1:
+            value *= scale
         found.append((re.sub(r'\D', '', match.group(1)), value))
         if previous is not None and previous[2] > 1 and value < previous[2] and \
                 match.start() - previous[0] <= 2 and not text[previous[0]:match.start()].strip():
@@ -339,19 +341,6 @@ def quantities(text, *, combine=False):
         else:
             previous = (match.end(), value, scale)
     return found
-
-
-def _same_value(a, b):
-    return abs(a - b) <= 1e-9 * max(1.0, abs(a), abs(b))
-
-
-def _number_kept(value, answer, kept_values):
-    if any(_same_value(value, other) for other in kept_values):
-        return True
-    if 1 <= value <= 10 and value == int(value):              # 작은 수는 말로 써도 된다
-        lowered = answer.lower()
-        return any(word in lowered for word in _SPELLED[int(value)])
-    return False
 
 
 # 24시간제 시각을 12시간제로 옮기는 것은 정상이다(18:30 → 오후 6시 30분). 오후·밤 같은 표시가 함께 있을 때만
@@ -541,15 +530,28 @@ def check_output(source_text, answer, source_name, target_name, allowed='', *, s
 
 def _check_numbers(source_text,answer):
     source_plain = _TOKEN.sub(' ',source_text)
-    kept = quantities(answer)
-    answer_groups = _numbers(answer)
-    kept_values = [value for _digits, value in kept]
-    for code in _LEADING_ZERO.findall(unicodedata.normalize('NFKC', source_plain)):
-        if code not in answer_groups:
+    available = Counter(value for _, value in quantities(answer, combine=True))
+    answer_groups = Counter(_numbers(answer))
+    normalized = unicodedata.normalize('NFKC', source_plain)
+    for code in _LEADING_ZERO.findall(normalized):
+        if not answer_groups[code]:
             raise ReviewError('Number changed or dropped (leading zero): ' + code)
-    alternates = _clock_alternates(unicodedata.normalize('NFKC', source_plain), answer)
-    for digits, value in quantities(_NUMBER_IDIOMS.sub(' ', source_text),combine=True):
-        if digits in alternates and any(_same_value(alternates[digits], other) for other in kept_values):
+        answer_groups[code] -= 1
+    alternates = _clock_alternates(normalized, answer)
+    words = {}
+    for digits, value in quantities(_NUMBER_IDIOMS.sub(' ', source_text), combine=True):
+        # Compare decimal values exactly and consume each occurrence once.
+        if digits in alternates and available[alternates[digits]]:
+            available[alternates[digits]] -= 1
             continue
-        if digits and not _number_kept(value, answer, kept_values):
+        if available[value]:
+            available[value] -= 1
+            continue
+        if value in _SPELLED:
+            if value not in words:
+                words[value] = sum(answer.lower().count(word) for word in _SPELLED[value])
+            if words[value]:
+                words[value] -= 1
+                continue
+        if digits:
             raise ReviewError('Number changed or dropped: ' + digits)

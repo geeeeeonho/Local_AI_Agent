@@ -206,6 +206,7 @@ class OllamaClient:
     def _chat_stream(self, payload, cancelled, stats=None):
         self._aborted = False
         parts, size, reason = [], 0, ''
+        started_output = False
         tails = {'thinking': '', 'content': ''}
         checked = dict.fromkeys(tails, 0)
         if hasattr(stats, 'begin_http'):
@@ -228,7 +229,14 @@ class OllamaClient:
                     if not isinstance(message, dict):
                         raise ValueError('Ollama chat chunk must be an object')
                     if message.get('error'):
-                        raise ModelServerError(str(message['error']))
+                        detail = str(message['error'])
+                        # Some older servers reject an option in the first JSON line
+                        # instead of an HTTP 400. Only retry explicit option errors.
+                        if not started_output and re.search(
+                                r'does not support|unsupported|unknown (?:field|option)|not supported',
+                                detail, re.I) and re.search(r'think|format|schema', detail, re.I):
+                            raise RuntimeError(detail)
+                        raise ModelServerError(detail)
                     body = message.get('message')
                     content = body.get('content') if isinstance(body, dict) else None
                     if isinstance(body, dict):
@@ -236,6 +244,7 @@ class OllamaClient:
                             chunk = body.get(channel)
                             if not isinstance(chunk, str) or not chunk:
                                 continue
+                            started_output = True
                             if stats is not None:
                                 key = 'thinking_chars' if channel == 'thinking' else 'answer_chars'
                                 stats[key] = stats.get(key, 0) + len(chunk)

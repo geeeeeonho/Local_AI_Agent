@@ -181,3 +181,36 @@ def test_failed_escalation_remains_unreviewed():
     assert not tr._review_glossary(Reviewer(),'m',{'May':'5월'},lambda *_:[{'source':'May arrived.'}],
                                    'English','한국어','',automatic=True,statuses=status)
     assert status=={'May':'failed'}
+
+
+@pytest.mark.parametrize('source,answer', [
+    ('The fee was 30000 won.', '요금은 3만 5천 원이었다.'),
+    ('Room 42 and bus 42.', '42호와 버스.'),
+    ('Room 007 and code 007.', '007호와 코드 7.'),
+    ('Total 1000000000.', '합계는 1000000001이다.'),
+    ('Reference 12345678901234567890.', '참조 번호 12345678901234567891.'),
+    ('Value 0.00000001.', '값은 0.00000002이다.'),
+    ('Weight 0.001 kg.', '무게는 1킬로그램이다.'),
+])
+def test_quantity_evidence_is_used_only_once(source, answer):
+    with pytest.raises(ReviewError, match='Number changed'):
+        check_output(source, answer, 'English', 'Korean')
+
+
+def test_linked_cues_do_not_hide_dropped_repeat():
+    memory = TranslationMemory()
+    memory.source_language, memory.target, memory.allow_sentence_moves = 'English', 'Korean', True
+    units = [Piece(0, 'Room 42 and', '', joins=1), Piece(1, 'bus 42.', '', joined=1)]
+    assert tr._audit(units, {0:'42호와', 1:'버스.'}, memory, set())
+    assert not tr._audit(units, {0:'42호와', 1:'42번 버스.'}, memory, set())
+
+
+def test_rejected_stream_option_retries_once_without_disabling_on_crash():
+    client = _client([[{'error':'model does not support thinking'}],
+                      [{'message':{'content':'ok'},'done':True}]])
+    assert client.chat('m', [], think=True) == 'ok'
+    assert client._no_think
+    client = _client([[{'message':{'thinking':'partial'}}, {'error':'runner failed during thinking'}]])
+    with pytest.raises(ModelServerError):
+        client.chat('m', [], think=True)
+    assert not getattr(client, '_no_think', False)
