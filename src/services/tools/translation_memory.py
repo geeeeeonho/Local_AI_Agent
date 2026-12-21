@@ -266,7 +266,7 @@ def update_rolling(client,model,memory, recent_pairs, *, cancelled=None):
         value=_clip(new.get('summary'),MAX_ROLLING)
         if value:
             memory.rolling=value
-    except (ValueError,KeyError,TypeError,RuntimeError):
+    except (ValueError,KeyError,TypeError,RuntimeError,TimeoutError):
         pass
     memory.since_rollup=0
 

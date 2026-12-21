@@ -14,7 +14,7 @@ from services.tools.translation import AUTO_REVIEW_TERMS, ModelServerError, plac
 from core.tools.translation import SUPPORTED
 from .subtitle_controller import (options_from, stage_detail, report_text, friendly as subtitle_error,
                                   TRANSLATE_PHASES)
-from .job_stages import document_plan, folder_plan, subtitle_plan
+from .job_stages import document_plan, folder_plan, subtitle_plan, translation_activity
 from core.progress import Snapshot, StageTracker
 from .subtitle_view import MEDIA_PATTERN
 
@@ -317,7 +317,11 @@ class TranslationController:
                  'pre_review':self.translation_auto_term_review.get()}
         if is_media(path):
             return self.start_media_translation(options)
-        options['phase']=self._translation_phase
+        clock={}
+        def phase(key,done,total):
+            clock['activity']=TRANSLATE_PHASES.get(key,key)
+            self._translation_phase(key,done,total)
+        options['phase']=phase
         options['partial']=True         # 중지·실패하면 그때까지 번역한 만큼 '(부분 번역)' 파일로 남긴다
         self.save_translation_preferences()
         self._translation_cancel=Event()
@@ -326,7 +330,6 @@ class TranslationController:
         self.translation_say('Working','Ollama 준비 및 번역 시작...',log=True)
         self.translation_open_button.configure(state='disabled')
         self.set_translation_progress(0,0,'준비 중')
-        clock={}
         folder_mode=Path(path).is_dir()
         shared_context=self.translation_shared.get()
         main_name=self.translation_main_name.get()
@@ -351,14 +354,24 @@ class TranslationController:
             if len(samples)>=3 and n<total:
                 first,started=samples[0]
                 eta='본문 약 %s 남음'%_duration((now-started)/(n-first)*(total-n))
+            if clock.get('recovering'):
+                eta=''
             snap=self._translation_steps.report('translate',n/total if total else 0.0,
                                                 current['file'] if folder_mode else '%d/%d 구간'%(n,total))
             self.services.events.emit('runtime.progress',{'service':'translator',
                 'done':n,'total':total,'eta':eta,'steps':snap.as_dict(),
                 'message':'%s번역 중: %d/%d 구간%s'%(current['file'] if folder_mode else '',n,total,
                                                      ' · '+eta if eta else '')})
-        progress.on_generation=self._generation_progress
+        def activity(reason,size,attempt,waiting):
+            clock['recovering']=bool(attempt)
+            clock['activity']=translation_activity(reason,size,attempt,waiting)
+            self.services.events.emit('runtime.progress',{'service':'translator',
+                'message':current['file']+clock['activity']})
+        progress.on_activity=activity
+        progress.on_generation=lambda *args:self._generation_progress(*args,detail=clock.get('activity',''))
         def on_file(index,count,name):
+            clock.pop('activity',None)
+            clock.pop('recovering',None)
             current['file']='파일 %d/%d · %s'%(index,count,name)
             if name.startswith(('자막 만들기 · ','음성 인식 · ')):     # 폴더 안 영상·음성을 먼저 자막으로
                 snap=self._translation_steps.report('media',max(0,index-1)/count if count else 0.0,current['file'])
@@ -549,6 +562,7 @@ class TranslationController:
             snap=steps.report(stage,fraction,stage_detail(stage,note))
             events.emit('runtime.progress',{'service':'translator','done':int(snap.overall*1000),'total':1000,
                         'steps':snap.as_dict(),'message':stage_detail(stage,note)})
+        progress.on_activity=lambda *args:progress('activity',None,translation_activity(*args))
         stop=lambda:self._translation_cancel.is_set() or self.runner.cancel.is_set()
         self._translation_auto_review=AutoReview()
         def work():
@@ -657,10 +671,10 @@ class TranslationController:
                 self.translation_say('Failed','용어 적용 실패: '+friendly_error(exc),log=True,level='error')
         self.run_task('tools.translate',work,done,mutate=False,long=True,announce=False,error=failed)
 
-    def _generation_progress(self,channel,seconds,rate,requests):
+    def _generation_progress(self,channel,seconds,rate,requests,detail=""):
         label='추론 중' if channel=='thinking' else '답변 생성 중'
         self.services.events.emit('runtime.progress',{'service':'translator',
-            'message':'%s · 이번 요청 %d초 · %.1f자/초 · HTTP 요청 %d회'%(label,seconds,rate,requests)})
+            'message':(detail+' · ' if detail else '')+'%s · 이번 요청 %d초 · %.1f자/초 · HTTP 요청 %d회'%(label,seconds,rate,requests)})
 
     def _unresolved_terms(self):
         statuses=getattr(self.services.translator,'last_review_status',{})

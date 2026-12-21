@@ -35,6 +35,18 @@ class OutputLimitError(ValueError):
     reasoning. Asking the same thing again tends to run to the limit again."""
 
 
+class ReasoningLoopError(OutputLimitError):
+    """The reasoning stream is cycling before any answer has arrived."""
+
+
+def _reasoning_loop(tail):
+    # Only reasoning, never dialogue. Repetition must be consecutive, long,
+    # and non-trivial. Keep numbers distinct (e.g. enumerating similar rows).
+    tail = ' '.join(tail.casefold().split())
+    return any(tail.endswith(tail[-n:] * 3) and len(set(tail[-n:])) >= 12
+               for n in range(80, min(512, len(tail)//3)+1))
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise RuntimeError('Ollama API redirect refused')
@@ -212,13 +224,22 @@ class OllamaClient:
         if hasattr(stats, 'begin_http'):
             stats.begin_http()
         started = time.monotonic()
+        remaining = getattr(stats, 'read_timeout', None)
+        timeout = min(self.timeout, remaining()) if remaining else self.timeout
         try:
-            with self._open(self._request('/api/chat', payload), self.timeout) as response:
+            with self._open(self._request('/api/chat', payload), timeout) as response:
                 self._active = response
+                sock = getattr(getattr(getattr(response,'fp',None),'raw',None),'_sock',None)
                 while True:
                     if cancelled is not None and cancelled():
                         raise InterruptedError('Translation cancelled')
+                    if remaining:
+                        wait = min(self.timeout, remaining())
+                        if sock is not None:
+                            sock.settimeout(wait)
                     raw = response.readline(_MAX_LINE + 1)
+                    if remaining:
+                        remaining()
                     if not raw:
                         raise ModelServerError('Incomplete chat stream: missing done signal')
                     if len(raw) > _MAX_LINE:
@@ -255,9 +276,11 @@ class OllamaClient:
                                     raise OutputLimitError('Generation time budget exceeded')
                                 tails[channel] = (tails[channel] + chunk)[-4096:]
                                 checked[channel] += len(chunk)
-                                if checked[channel] >= 256:
+                                if checked[channel] >= (128 if channel=='thinking' else 256):
                                     checked[channel] = 0
                                     tail = tails[channel]
+                                    if channel=='thinking' and not parts and _reasoning_loop(tail):
+                                        raise ReasoningLoopError('Repeated reasoning loop')
                                     if any(tail.endswith(tail[-n:] * 8) and len(set(tail[-n:])) >= 10
                                            for n in range(96, len(tail)//8 + 1)):
                                         raise OutputLimitError('Repeated generation loop')
@@ -278,6 +301,8 @@ class OllamaClient:
         except Exception as exc:
             if self._aborted:
                 raise InterruptedError('Translation cancelled') from None
+            if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError):
+                raise exc.reason from exc
             if isinstance(exc, http.client.HTTPException) or getattr(exc, 'status', 0) >= 500:
                 raise ModelServerError(str(exc) or type(exc).__name__) from exc
             raise

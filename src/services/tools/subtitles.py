@@ -1421,6 +1421,14 @@ class SubtitleService:
         translated = work / ('translate-%s.srt' % target)
         translated.unlink(missing_ok=True)
         report('translate', 0.0, '')
+
+        def translation_progress(done, total):
+            report('translate', done / total if total else 0.0, '%d/%d' % (done, total))
+
+        translation_progress.on_activity = getattr(report, 'on_activity', None)
+        translation_progress.on_generation = lambda channel, seconds, rate, requests: report(
+            'activity', None, '%s · %d초 · %.1f자/초 · 요청 %d회' % (
+                '추론 중' if channel == 'thinking' else '답변 생성 중', seconds, rate, requests))
         answer = self.translator.translate_file(
             source, model=options.model, target=options.target, kind='subtitle', style=options.style,
             output_path=translated, resume=True, keep_failed=options.keep_failed,
@@ -1428,8 +1436,7 @@ class SubtitleService:
             pre_review=options.pre_review,
             phase=lambda key, done, total: report(key, done / total if total else 0.0,
                                                   '%d/%d' % (done, total) if total else ''),
-            progress=lambda done, total: report('translate', done / total if total else 0.0,
-                                                '%d/%d' % (done, total)),
+            progress=translation_progress,
             cancelled=cancelled)
         aside = list(result.set_aside)
         if result.script:
