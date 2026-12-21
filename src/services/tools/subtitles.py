@@ -1427,7 +1427,7 @@ class SubtitleService:
 
         translation_progress.on_activity = getattr(report, 'on_activity', None)
         translation_progress.on_generation = lambda channel, seconds, rate, requests: report(
-            'activity', None, '%s · %d초 · %.1f자/초 · 요청 %d회' % (
+            'activity', None, '%s · %d초 · %.1f자/초 · 누적 HTTP 요청 %d회' % (
                 '추론 중' if channel == 'thinking' else '답변 생성 중', seconds, rate, requests))
         answer = self.translator.translate_file(
             source, model=options.model, target=options.target, kind='subtitle', style=options.style,

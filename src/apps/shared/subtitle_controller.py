@@ -511,7 +511,7 @@ class SubtitleController:
         def progress(stage, fraction, note):
             snap = steps.report(stage, fraction, stage_detail(stage, note))
             events.emit('runtime.progress', {'service': 'subtitles', 'fraction': snap.overall, 'steps': snap.as_dict(),
-                                             'message': '%s기존 자막 검수 · %s' % (current['file'], STAGES.get(stage, stage))})
+                                             'message': '%s기존 자막 검수 · %s' % (current['file'], stage_detail(stage, note))})
 
         progress.on_activity = lambda *args: progress('activity', None, translation_activity(*args))
 
