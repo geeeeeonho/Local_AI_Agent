@@ -21,7 +21,7 @@ import re
 import sys
 import tempfile
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 DATASET = Path(__file__).resolve().parents[1] / 'tests' / 'fixtures' / 'translation_dataset'
@@ -47,6 +47,7 @@ class FileReport:
     leftover_ratio: float = 0.0     # 번역문 글자 중 원문 문자(가나·한자) 비율
     structure_ok: bool = True       # JSON이면 다시 파싱되는지
     error: str = ''
+    stages: dict = field(default_factory=dict)
 
 
 def leftover_ratio(text, target):
@@ -77,6 +78,7 @@ def run(service, files, *, model, target='한국어', out, precise=False, pre_re
         try:
             result = service.translate_file(path, model=model, target=target, output_path=dest, resume=False,
                                             keep_failed=True, precise=precise, pre_review=pre_review)
+            report.stages = getattr(result,'metrics',{})
             report.units, report.calls, report.reused = result.count, result.model_calls, result.reused
             report.audit_fixed, report.audit_left = result.audit_fixed, len(result.audit)
             report.kept_lines, report.review_lines = len(result.kept_lines), len(result.review_lines)
@@ -88,6 +90,7 @@ def run(service, files, *, model, target='한국어', out, precise=False, pre_re
                 except ValueError:
                     report.structure_ok = False
         except Exception as exc:        # 실측 도구: 실패도 결과로 남긴다
+            report.stages = getattr(service,'last_metrics',{})
             report.error = '%s: %s' % (type(exc).__name__, exc)
         report.seconds = round(time.monotonic() - started, 1)
         reports.append(report)
@@ -106,8 +109,10 @@ def line(r):
 
 def summary(reports):
     done = [r for r in reports if not r.error]
-    return {'files': len(reports), 'failed': len(reports) - len(done),
-            'seconds': round(sum(r.seconds for r in done), 1), 'units': sum(r.units for r in done),
+    totals = {key: sum(stage.get(key,0) for r in reports for stage in r.stages.values())
+              for key in ('http_requests','prompt_eval_count','eval_count','thinking_chars','server_retries')}
+    return {**totals, 'files': len(reports), 'failed': len(reports) - len(done),
+            'seconds': round(sum(r.seconds for r in reports), 1), 'units': sum(r.units for r in done),
             'calls': sum(r.calls for r in done), 'audit_fixed': sum(r.audit_fixed for r in done),
             'audit_left': sum(r.audit_left for r in done), 'kept_lines': sum(r.kept_lines for r in done),
             'review_lines': sum(r.review_lines for r in done),
@@ -119,7 +124,7 @@ def compare(before, after):
     """두 보고서(JSON)의 합계를 나란히. 시간·요청·문제 수는 줄수록 좋다."""
     a, b = before['summary'], after['summary']
     rows = ['%-16s %12s %12s %10s' % ('항목', '전', '후', '변화')]
-    for key in ('seconds', 'calls', 'audit_fixed', 'audit_left', 'kept_lines', 'review_lines',
+    for key in ('seconds', 'calls', 'http_requests', 'eval_count', 'prompt_eval_count', 'thinking_chars', 'audit_fixed', 'audit_left', 'kept_lines', 'review_lines',
                 'structure_broken', 'leftover_ratio', 'failed'):
         x, y = a.get(key, 0), b.get(key, 0)
         change = ('%+.1f%%' % ((y - x) / x * 100)) if x else ('%+g' % (y - x))
@@ -180,6 +185,35 @@ def parallel_probe(client, model, count, text, *, target='Korean', predict=768, 
     return result
 
 
+def review_matrix(factory, model):
+    """Fixed English/Korean smoke cases. Compare budgets with identical structured prompts."""
+    from services.tools.translation import _CountedClient, _review_glossary
+    cases = [
+        ('Monday', '월요일', 'We leave on Monday.', '월요일'),
+        ('Tokyo', '오사카', 'Tokyo is the capital of Japan.', '도쿄'),
+        ('May', '5월', 'May gave her brother a birthday card.', '메이'),
+        ('Mercury', '수은', 'Mercury is the closest planet to the sun.', '수성'),
+        ('Sean', '신', 'Sean Connery was a Scottish actor.', '숀'),
+    ]
+    reports = []
+    for budget in (4096, 0, 512, 1024, 2048, None):
+        client = _CountedClient(factory())
+        client.metrics.stage = 'review'
+        outcomes = []
+        for term, current, sentence, expected in cases:
+            statuses = {}
+            advice = _review_glossary(client, model, {term:current}, lambda *_:[{'source':sentence}],
+                                      'English', '한국어', '', automatic=budget is None, think=budget!=0,
+                                      statuses=statuses, reasoning_budget=budget)
+            proposed = advice[0].suggestion if advice else current
+            outcomes.append({'term':term, 'status':statuses[term], 'expected':expected,
+                             'proposed':proposed, 'correct':statuses[term] in ('change','keep')
+                             and proposed==expected})
+        reports.append({'budget':budget if budget is not None else 'adaptive', 'cases':outcomes,
+                        'correct':sum(row['correct'] for row in outcomes), 'stages':client.metrics.report()})
+    return reports
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Measure translation speed and quality on sample files')
     parser.add_argument('--model')
@@ -193,6 +227,7 @@ def main(argv=None):
     parser.add_argument('--no-audit-think', action='store_true', help='검수 재번역에 추론을 쓰지 않음(예전 동작)')
     parser.add_argument('--report', help='결과를 JSON으로 저장')
     parser.add_argument('--compare', nargs=2, metavar=('BEFORE', 'AFTER'))
+    parser.add_argument('--review-matrix', action='store_true', help='한영 용어 검토 추론 예산 6종 비교')
     parser.add_argument('--parallel-probe', type=int, metavar='N',
                         help='요청 N개를 차례로/동시에 보내 생성 속도 비교(OLLAMA_NUM_PARALLEL=N으로 띄운 Ollama)')
     args = parser.parse_args(argv)
@@ -202,6 +237,14 @@ def main(argv=None):
         return 0
     if not args.model:
         parser.error('--model is required')
+    if args.review_matrix:
+        from integrations.ollama.client import OllamaClient
+        rows = review_matrix(lambda: OllamaClient(args.endpoint, timeout=600), args.model)
+        payload = json.dumps({'model':args.model,'reviews':rows},ensure_ascii=False,indent=2)
+        if args.report:
+            Path(args.report).write_text(payload,encoding='utf-8')
+        print(payload)
+        return 0
     if args.parallel_probe:
         if args.parallel_probe < 2:
             parser.error('--parallel-probe needs 2 or more requests')

@@ -30,6 +30,7 @@ class AutoReview(NamedTuple):
     advice: tuple = ()
     error: Exception | None = None
     pre: tuple = ()
+    unresolved: int = 0
 
     def applied(self):
         """결과에 반영된 제안 전부(번역 전 + 번역 뒤). 같은 용어는 나중 것이 남는다."""
@@ -44,7 +45,8 @@ class AutoReview(NamedTuple):
             return (' · AI 용어 검토 중단(번역은 완료)' if isinstance(self.error, InterruptedError) else
                     ' · AI 용어 검토 실패(번역은 완료): '+friendly(self.error))
         applied = self.applied()
-        return ' · AI 용어 검토로 %d개 고침' % len(applied) if applied else ''
+        note = ' · AI 용어 검토로 %d개 고침' % len(applied) if applied else ''
+        return note + (' · 용어 %d개 검토 필요' % self.unresolved if self.unresolved else '')
 
 
 class _TermsView:

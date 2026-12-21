@@ -14,7 +14,9 @@
 """
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 import hashlib
+from itertools import accumulate
 import json
 import os
 import re
@@ -517,11 +519,19 @@ def trusted_terms(glossary_text, script):
     return glossary, characters
 
 
+def _recognition_options(options, glossary, characters):
+    code = language_code(options.language)
+    hint = asr_review.recognition_hint(characters + [term for term in glossary if fits_language(term, code)])
+    return replace(options, prompt=(options.prompt + ' ' + hint).strip()) if hint else options
+
+
 def _overlapping(segments, runs):
     """대본에 없는 말 묶음(단어들)과 시간이 겹치는 인식 구간 번호."""
-    spans = [(run[0].start, run[-1].end) for run in runs]
+    spans = sorted((run[0].start, run[-1].end) for run in runs if run)
+    starts = [a for a, _ in spans]
+    ends = list(accumulate((b for _, b in spans), max))
     return [index for index, segment in enumerate(segments)
-            if any(start < segment.end and segment.start < end for start, end in spans)]
+            if (pos := bisect_left(starts, segment.end)) and segment.start < ends[pos-1]]
 
 
 RESTORE_BATCH = 20          # AI 원문 복원 한 요청의 최대 구간 수(앞뒤 문맥이 되도록 이어진 구간끼리)
@@ -557,6 +567,8 @@ def restoration_requests(segments, targets, *, glossary=(), characters=(), place
     starts = []
     if placed is not None:
         starts = [(placed.words[start].start, line) for start, line in zip(placed.line_starts, placed.lines)]
+    times = [start for start,_ in starts]
+    ordered = all(a<=b for a,b in zip(times,times[1:]))
     requests = []
     for group in groups:
         ids = {'s%d' % index: index for index in group}
@@ -568,7 +580,11 @@ def restoration_requests(segments, targets, *, glossary=(), characters=(), place
         if starts:
             low = segments[group[0]].start - RESTORE_SCRIPT_MS
             high = segments[group[-1]].end + RESTORE_SCRIPT_MS
-            near = [line for start, line in starts if low <= start <= high][:RESTORE_SCRIPT_LINES]
+            if ordered:
+                first = bisect_left(times,low)
+                near = [line for start,line in starts[first:first+RESTORE_SCRIPT_LINES] if start<=high]
+            else:
+                near = [line for start,line in starts if low<=start<=high][:RESTORE_SCRIPT_LINES]
             if near:
                 shown['script'] = near
         requests.append((shown, ids))
@@ -606,6 +622,7 @@ class SubtitleService:
         self.store_dir = Path(store_dir)
         self._access = access
         self._abort = threading.Event()
+        self._pending_work = set()
 
     # ── 상태·관리 ──
     def status(self):
@@ -670,14 +687,24 @@ class SubtitleService:
                          + (['sensitive'] if options.sensitive_vad else []), ensure_ascii=False)
         return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:24]
 
-    def _prune(self):
+    def _use_work(self, work):
+        # Do not evict the next file from a batch larger than CACHE_ENTRIES.
+        if work in self._pending_work:
+            self._pending_work.remove(work)
+            if self._pending_work:
+                return
+        self._prune(protect={work})
+
+    def _prune(self, protect=()):
         if not self.work_dir.is_dir():
             return
-        entries = sorted((item for item in self.work_dir.iterdir() if item.is_dir()),
+        entries = sorted((item for item in self.work_dir.iterdir() if item.is_dir()
+                          and re.fullmatch(r'(?:[a-f0-9]{24}|review-[a-f0-9]{16})', item.name)
+                          and item not in self._pending_work and item not in protect),
                          key=lambda item: item.stat().st_mtime, reverse=True)
         limit = time.time() - CACHE_DAYS * 86400
         for index, item in enumerate(entries):
-            if index >= CACHE_ENTRIES or item.stat().st_mtime < limit:
+            if index >= max(0,CACHE_ENTRIES-len(protect)) or item.stat().st_mtime < limit:
                 shutil.rmtree(item, ignore_errors=True)
 
     def _audio(self, media, work, duration, report, cancelled):
@@ -692,14 +719,25 @@ class SubtitleService:
             return target
         raise EngineMissing('ffmpeg is not installed; only WAV, MP3 and FLAC can be read')
 
+    @staticmethod
+    def _save_transcript(work, transcript):
+        # A review is valid only for the transcript it was generated from.
+        for review in work.glob('review-*.json'):
+            review.unlink(missing_ok=True)
+        (work / 'transcript.json').write_text(json.dumps({'data': transcript.data, 'build': transcript.build,
+                                     'seconds': transcript.seconds}, ensure_ascii=False),
+                         encoding='utf-8')
+
     def _recognize(self, media, options, work, duration, report, cancelled, on_text):
         """(최초 인식 JSON, 빌드, 걸린 초, 보관본 재사용 여부). 최초 결과는 바꾸지 않고 보관한다."""
         cache = work / 'transcript.json'
         if cache.is_file():
             try:
                 saved = json.loads(cache.read_text(encoding='utf-8'))
+                if not isinstance(saved['data'], dict):
+                    raise ValueError('Invalid cached transcript')
                 return saved['data'], saved.get('build', ''), float(saved.get('seconds', 0)), True
-            except (OSError, ValueError, KeyError):
+            except (OSError, ValueError, KeyError, TypeError):
                 cache.unlink(missing_ok=True)
         audio = self._prepared_audio(media, work, duration, report, cancelled)
         report('speech', 0.0, '')
@@ -708,9 +746,7 @@ class SubtitleService:
             quality=options.quality, vad=options.vad, prompt=options.prompt, gpu=options.gpu,
             progress=lambda f: report('speech', f, ''), cancelled=cancelled, on_text=on_text,
             sensitive=options.sensitive_vad)
-        cache.write_text(json.dumps({'data': transcript.data, 'build': transcript.build,
-                                     'seconds': transcript.seconds}, ensure_ascii=False),
-                         encoding='utf-8')
+        self._save_transcript(work, transcript)
         return transcript.data, transcript.build, transcript.seconds, False
 
     def _prepared_audio(self, media, work, duration, report, cancelled):
@@ -868,8 +904,8 @@ class SubtitleService:
             if options.model not in speech.BY_KEY:
                 raise ValueError('Unknown speech model: ' + options.model)
             self.work_dir.mkdir(parents=True, exist_ok=True)
-            self._prune()
             work = self.work_dir / self._key(media, options)
+            self._use_work(work)
             work.mkdir(parents=True, exist_ok=True)
             duration = self.engine.duration_ms(media)
             try:
@@ -917,7 +953,7 @@ class SubtitleService:
         media_of = {path: (media_for_subtitle(path) if sync else None) for path in paths}
         if sync and options is not None:
             self.warm([media for media in dict.fromkeys(media_of.values()) if media is not None], options,
-                      progress=report, cancelled=stop)
+                      progress=report, cancelled=stop, sync_only=True)
         results, failed, skipped = [], [], []
         for index, path in enumerate(paths, 1):
             if stop():
@@ -1171,14 +1207,10 @@ class SubtitleService:
             raise ValueError('The script has no lines to place')
         glossary, characters = trusted_terms(options.glossary, script)
         typed = options.prompt               # 사용자가 적은 힌트(대본 줄 다시 듣기는 이름 대신 대본 글을 힌트로 쓴다)
-        hint = asr_review.recognition_hint(characters + [term for term in glossary
-                                                         if fits_language(term, language_code(options.language))])
-        if hint:
-            # 용어집·대본의 이름을 인식 힌트로 준다(언어를 고른 경우만 용어집을 쓴다: 다른 언어 용어집은 방해된다)
-            options = replace(options, prompt=(options.prompt + ' ' + hint).strip())
+        options = _recognition_options(options,glossary,characters)
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        self._prune()
         work = self.work_dir / self._key(media, options)
+        self._use_work(work)
         work.mkdir(parents=True, exist_ok=True)
         os.utime(work)
         duration = self.engine.duration_ms(media)
@@ -1230,17 +1262,17 @@ class SubtitleService:
         report('write', 0.0, '')
         if script is not None:
             # 대본에 없는 말(애드리브 등)은 인식한 글로 채운다(검토 목록에 알린다).
-            merged, boundaries, strict, unscripted = script_align.with_unscripted(placed)
-            cues = subtitles.build_cues(merged, rules, boundaries=boundaries, strict=strict)
+            timing, boundaries, strict, unscripted = script_align.with_unscripted(placed)
+            cues = subtitles.build_cues(timing, rules, boundaries=boundaries, strict=strict)
         else:
-            cues = subtitles.build_cues(speech.words_of(cleaned.segments), rules)
+            timing = speech.words_of(cleaned.segments)
+            cues = subtitles.build_cues(timing, rules)
         if not cues:
             raise ValueError('No speech was recognized in the file')
         fixes = ()
         if options.auto_review:
             # 자동 검수: 번역하기 전에 조각 큐·어색한 끊김·줄 나눔·겹침을 고친다(번역은 고친 자막으로).
             # 새로 만든 자막은 단어 시각을 알므로, 경계를 옮길 때 실제 시각을 쓴다(글자 수 비율이 아니라)
-            timing = merged if placed is not None else speech.words_of(cleaned.segments)
             cues, fixes = subtitle_sync.review(cues, rules, words=timing)
             cues = list(cues)
         joined = ' '.join(cue.text for cue in cues)
@@ -1254,8 +1286,9 @@ class SubtitleService:
                    + tuple((start, '', 'not in script') for start, _end in unscripted)
                    if placed is not None else cleaned.flagged)
         flagged += tuple((start, '', 'AI suggests a check') for start, *_rest in restore_flags)
+        cue_ends = list(accumulate((cue.end for cue in cues), max))
         for start, text, reason in flagged:
-            number = next((i for i, cue in enumerate(cues, 1) if cue.end > start), len(cues))
+            number = min(len(cues),bisect_right(cue_ends,start)+1)
             review.append(subtitles.Review(number, reason))
         review = tuple(sorted({(item.index, item.reason) for item in review}))
         if output_dir is not None:
@@ -1472,7 +1505,7 @@ class SubtitleService:
             return tagged, None
         return None, (main if main.exists() else None)
 
-    def warm(self, paths, options: Options, *, progress=None, cancelled=None):
+    def warm(self, paths, options: Options, *, progress=None, cancelled=None, scripts=None, sync_only=False):
         """여러 파일을 단계별로 미리 처리한다(결과는 파일별 작업 폴더에 보관되어 make가 그대로 다시 쓴다).
 
         파일마다 '오디오 추출 → 인식 → 재확인 → 번역'을 차례로 하면 whisper 모델을 파일마다 두 번 올리고,
@@ -1483,32 +1516,67 @@ class SubtitleService:
         한 뒤 번역으로 넘어간다. 실패한 파일은 여기서 건너뛰고 make가 따로 다시 시도·보고한다."""
         report = progress or (lambda stage, fraction, note: None)
         stop = cancelled or (lambda: False)
-        items = []
-        for path in paths:
-            media = Path(path)
+        self._pending_work.clear()
+        grouped = {}
+        paths = list(dict.fromkeys(map(Path,paths)))
+        if len(paths)<2:
+            return 0
+        base = options if sync_only else _recognition_options(options,*trusted_terms(options.glossary,None))
+        for media in paths:
+            if stop():
+                raise InterruptedError('Cancelled')
             if not media.is_file() or media.suffix.lower() not in speech.MEDIA:
                 continue
-            work = self.work_dir / self._key(media, options)
-            items.append({'media': media, 'work': work})
-        if len(items) < 2:
+            effective = base
+            if options.script and not sync_only:
+                script_path = scripts.get(media) if scripts else Path(options.script)
+                if not script_path or not script_path.is_file():
+                    continue
+                try:
+                    script = read_source(script_path)[0]
+                except (OSError, ValueError):
+                    continue
+                effective = _recognition_options(options,*trusted_terms(options.glossary,script))
+            work = self.work_dir / self._key(media, effective)
+            grouped.setdefault(effective.prompt,[]).append({'media':media,'work':work})
+        items = [item for batch in grouped.values() for item in batch]
+        if len(items)<2:
             return 0
         self.work_dir.mkdir(parents=True, exist_ok=True)
+        self._pending_work = {item['work'] for item in items}
         self._prune()
-        review = options.quality != 'fast'
-        recognize = [item for item in items if not (item['work'] / 'transcript.json').is_file()]
-        recheck = [item for item in items if review and
-                   not (item['work'] / ('review-%s.json' % options.quality)).is_file()]
-        need_audio = {id(item): item for item in recognize + recheck}.values()
+        done = 0
         try:
-            self._warm_audio(list(need_audio), report, stop)
+            for prompt, batch in grouped.items():
+                effective = replace(options,prompt=prompt)
+                for start in range(0,len(batch),WARM_BATCH):
+                    if stop():
+                        raise InterruptedError('Cancelled')
+                    chunk = batch[start:start+WARM_BATCH]
+                    def relay(stage,fraction,note):
+                        report(stage,(done+fraction*len(chunk))/len(items),note)
+                    self._warm_chunk(chunk,effective,relay,stop,sync_only)
+                    done += len(chunk)
+        except BaseException:
+            self._pending_work.clear()
+            raise
+        return len(items)
+
+    def _warm_chunk(self,items,options,report,stop,sync_only):
+        # Limit extracted audio and retry WAVs to one recognition batch.
+        recognize = [item for item in items if not (item['work'] / 'transcript.json').is_file()]
+        recheck = [item for item in items if not sync_only and options.quality != 'fast' and
+                   (item in recognize or not (item['work'] / ('review-%s.json' % options.quality)).is_file())]
+        need_audio = {item['work']:item for item in recognize+recheck}
+        try:
+            self._warm_audio(list(need_audio.values()),report,stop)
             self._warm_recognize([item for item in recognize if item.get('audio')], options, report, stop)
             self._warm_review([item for item in recheck if item.get('audio') and
                                (item['work'] / 'transcript.json').is_file()], options, report, stop)
         finally:
-            for item in items:
+            for item in need_audio.values():
                 for name in ('audio.wav',) + tuple('input' + suffix for suffix in sorted(speech.NATIVE_AUDIO)):
                     (item['work'] / name).unlink(missing_ok=True)
-        return len(items)
 
     def _warm_audio(self, items, report, stop):
         """오디오 추출(ffmpeg, CPU)을 여러 파일 동시에."""
@@ -1559,17 +1627,18 @@ class SubtitleService:
             finally:
                 shutil.rmtree(folder, ignore_errors=True)
             for item, answer in zip(chunk, answers):
-                (item['work'] / 'transcript.json').write_text(
-                    json.dumps({'data': answer.data, 'build': answer.build, 'seconds': answer.seconds},
-                               ensure_ascii=False), encoding='utf-8')
+                self._save_transcript(item['work'], answer)
 
     def _warm_review(self, items, options, report, stop):
         """모든 파일의 의심 구간을 모아 whisper 한 번에(언어·모델별로) 다시 듣고, 파일마다 반영해 보관한다."""
         plans = []
         for item in items:
-            data = json.loads((item['work'] / 'transcript.json').read_text(encoding='utf-8'))['data']
-            code, rules = _code_rules(data, options)
-            _, segments = speech.parse_result(data, spaced=rules.spaced)
+            try:
+                data = json.loads((item['work'] / 'transcript.json').read_text(encoding='utf-8'))['data']
+                code, rules = _code_rules(data, options)
+                _, segments = speech.parse_result(data, spaced=rules.spaced)
+            except (ValueError,KeyError,TypeError,OSError,AttributeError):
+                continue
             try:
                 source = wave.open(str(item['audio']), 'rb')
             except (wave.Error, EOFError, OSError):
@@ -1645,7 +1714,7 @@ class SubtitleService:
             stem = names.get(path) or path.stem
             return (out_dir / ('%s%s%s' % (stem, '' if translate.main_name else '.' + code, suffix))).exists()
         self.warm([path for path in paths if not finished(path) and (not scripts or scripts.get(path) is not None)],
-                  options, progress=progress, cancelled=cancelled)
+                  options, progress=progress, cancelled=cancelled, scripts=scripts)
         for index, path in enumerate(paths, 1):
             if cancelled and cancelled():
                 break
@@ -1706,7 +1775,7 @@ class SubtitleService:
         # 여러 파일: 오디오 추출·인식·재확인을 먼저 묶어서(모델을 한 번만 올리고 LLM과 GPU를 번갈아 쓰지 않게)
         todo = [path for path in paths if (not scripts or scripts.get(path) is not None)
                 and not (skip_existing and self.already_done(path, options, translate)[0] is not None)]
-        self.warm(todo, options, progress=progress, cancelled=cancelled)
+        self.warm(todo, options, progress=progress, cancelled=cancelled, scripts=scripts)
         for index, path in enumerate(paths, 1):
             if cancelled and cancelled():
                 break
@@ -1769,14 +1838,20 @@ class FolderMedia:
         """폴더의 영상·음성을 미리 묶어서 인식·재확인한다(SubtitleService.warm)."""
         return self.service.warm(paths, self.options, progress=progress, cancelled=cancelled)
 
+    def destinations(self, copy, target_label):
+        code = language_code(target_label)
+        name = (lambda fmt: '%s%s' % (copy.stem, subtitles.FORMATS[fmt][0])) if self.main_name else \
+            (lambda fmt: '%s.%s%s' % (copy.stem, code, subtitles.FORMATS[fmt][0]))
+        return {fmt: copy.parent / name(fmt) for fmt in self.formats}
+
+    def finished(self, copy, target_label):
+        return any(path.exists() for path in self.destinations(copy, target_label).values())
+
     def prepare(self, media, out_dir, target_label, *, cancelled=None, progress=None, name_as=None):
         """name_as: 결과 폴더에 둘 영상·음성 사본의 경로(이름 번역). 자막은 이 이름을 쓰고, 사본도 만든다."""
         media, out_dir = Path(media), Path(out_dir)
         copy = Path(name_as) if name_as is not None else out_dir / media.name
-        code = language_code(target_label)
-        name = (lambda fmt: '%s%s' % (copy.stem, subtitles.FORMATS[fmt][0])) if self.main_name else \
-            (lambda fmt: '%s.%s%s' % (copy.stem, code, subtitles.FORMATS[fmt][0]))
-        destinations = {fmt: out_dir / name(fmt) for fmt in self.formats}
+        destinations = self.destinations(copy, target_label)
         if any(path.exists() for path in destinations.values()):
             place_copy(media, copy)                # 지난 실행이 사본을 만들기 전에 멈췄으면 지금 만든다
             return MediaJob(media, None, None, 'auto', destinations, target_label, 'already translated')

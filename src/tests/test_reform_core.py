@@ -83,7 +83,8 @@ def test_the_root_is_one_folder_directly_under_the_drive_on_windows():
     drive_root = Path(r'C:\LocalAI')
     assert runtime_root.root({}, windows=True) == drive_root
     layout = runtime_root.layout({'USERNAME': 'Geonho'}, windows=True)
-    assert layout['models'] == drive_root / 'models'
+    assert layout['models'] == Path(r'C:\LLM_Models')
+    assert runtime_root.models_dir({'LOCAL_AI_ROOT': 'portable'}, windows=True) == Path('portable').resolve() / 'models'
     assert layout['env'] == drive_root / 'environment'
     assert layout['account'] == drive_root / 'users' / 'Geonho'
     assert layout['user_data'] == layout['account'] / 'user_data'

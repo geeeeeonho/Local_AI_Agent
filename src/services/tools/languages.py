@@ -11,6 +11,7 @@ import re
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 
 # ── 문자 체계 ──
@@ -305,14 +306,14 @@ def _plain_number(digits):
     text = re.sub(r'[  ]', '', digits)
     parts = re.split(r'[.,]', text)
     if len(parts) == 1:
-        return float(text)
-    if all(len(part) == 3 for part in parts[1:]):          # 천 단위 구분
-        return float(''.join(parts))
+        return Decimal(text)
+    if parts[0] != '0' and all(len(part) == 3 for part in parts[1:]):          # 천 단위 구분
+        return Decimal(''.join(parts))
     whole, fraction = ''.join(parts[:-1]), parts[-1]
-    return float(whole + '.' + fraction)
+    return Decimal(whole + '.' + fraction)
 
 
-def quantities(text):
+def quantities(text, *, combine=False):
     """글 속 수량 [(숫자 글자, 값)]. 단위(만·億·million …)를 곱하고, '3억 5천만'·'1万2000'처럼
     큰 단위 뒤에 바로 이어지는 작은 수는 합친 값도 함께 넣는다."""
     text = unicodedata.normalize('NFKC', _TOKEN.sub(' ', text))
@@ -321,35 +322,25 @@ def quantities(text):
     for match in _QUANTITY.finditer(text):
         try:
             value = _plain_number(match.group(1))
-        except ValueError:
+        except (ValueError, InvalidOperation):
             continue
-        scale = 1.0
+        scale = 1
         for unit in re.findall(_SCALE_WORD, match.group(2) or '', re.I):
-            scale *= _SCALES.get(unit, _SCALES.get(unit.lower(), 1))
-        value *= scale
+            scale *= int(_SCALES.get(unit, _SCALES.get(unit.lower(), 1)))
+        if scale != 1:
+            value *= scale
         found.append((re.sub(r'\D', '', match.group(1)), value))
         if previous is not None and previous[2] > 1 and value < previous[2] and \
-                match.start() - previous[0] <= 2:
-            found.append(('', previous[1] + value))         # 큰 단위 + 이어지는 수
+                match.start() - previous[0] <= 2 and not text[previous[0]:match.start()].strip():
+            if combine:
+                digits=found[-2][0]+found[-1][0]
+                found[-2:]=[(digits,previous[1]+value)]
+            else:
+                found.append(('', previous[1] + value))         # 큰 단위 + 이어지는 수
             previous = (match.end(), previous[1] + value, scale if scale > 1 else 1)
         else:
             previous = (match.end(), value, scale)
     return found
-
-
-def _same_value(a, b):
-    return abs(a - b) <= 1e-9 * max(1.0, abs(a), abs(b))
-
-
-def _number_kept(digits, value, answer, kept_digits, kept_values):
-    if digits and digits in kept_digits:                     # 예전 규칙: 숫자 글자가 그대로 있음
-        return True
-    if any(_same_value(value, other) for other in kept_values):
-        return True
-    if value == int(value) and 1 <= value <= 10:              # 작은 수는 말로 써도 된다
-        lowered = answer.lower()
-        return any(word in lowered for word in _SPELLED[int(value)])
-    return False
 
 
 # 24시간제 시각을 12시간제로 옮기는 것은 정상이다(18:30 → 오후 6시 30분). 오후·밤 같은 표시가 함께 있을 때만
@@ -448,7 +439,7 @@ def leftover_fragments(source_text, answer, source_name, target_name, allowed=''
     return [(kind, fragment, script) for _start, kind, script, fragment in sorted(found)]
 
 
-def check_output(source_text, answer, source_name, target_name, allowed=''):
+def check_output(source_text, answer, source_name, target_name, allowed='', *, sentence=None, number_cache=None):
     """번역문 한 구간을 검사한다. 의심되면 ReviewError."""
     target = BY_NAME.get(target_name)
     if target is None:
@@ -523,16 +514,44 @@ def check_output(source_text, answer, source_name, target_name, allowed=''):
 
     # 6) 원문의 수는 번역문에도 같은 값으로 있어야 한다. 쓰는 방식은 바뀔 수 있다
     #    (1,000 ↔ 1000 ↔ 1천, 300,000 ↔ 30만 ↔ 30万, 2 ↔ 두, 1st ↔ 처음). 단위 환산·값 변경·누락은 거절.
-    kept = quantities(answer)
-    answer_groups = _numbers(answer)
-    kept_digits = ''.join(answer_groups)
-    kept_values = [value for _digits, value in kept]
-    for code in _LEADING_ZERO.findall(unicodedata.normalize('NFKC', source_plain)):
-        if code not in answer_groups:
+    if sentence is None or number_cache is None:
+        return _check_numbers(*(sentence or (source_text,answer)))
+    # Local to one audit. Each linked line references the same immutable pair.
+    key=sentence
+    if key not in number_cache:
+        try:
+            _check_numbers(*sentence)
+            number_cache[key]=None
+        except ReviewError as exc:
+            number_cache[key]=str(exc)
+    if number_cache[key]:
+        raise ReviewError(number_cache[key])
+
+
+def _check_numbers(source_text,answer):
+    source_plain = _TOKEN.sub(' ',source_text)
+    available = Counter(value for _, value in quantities(answer, combine=True))
+    answer_groups = Counter(_numbers(answer))
+    normalized = unicodedata.normalize('NFKC', source_plain)
+    for code in _LEADING_ZERO.findall(normalized):
+        if not answer_groups[code]:
             raise ReviewError('Number changed or dropped (leading zero): ' + code)
-    alternates = _clock_alternates(unicodedata.normalize('NFKC', source_plain), answer)
-    for digits, value in quantities(_NUMBER_IDIOMS.sub(' ', source_text)):
-        if digits in alternates and any(_same_value(alternates[digits], other) for other in kept_values):
+        answer_groups[code] -= 1
+    alternates = _clock_alternates(normalized, answer)
+    words = {}
+    for digits, value in quantities(_NUMBER_IDIOMS.sub(' ', source_text), combine=True):
+        # Compare decimal values exactly and consume each occurrence once.
+        if digits in alternates and available[alternates[digits]]:
+            available[alternates[digits]] -= 1
             continue
-        if digits and not _number_kept(digits, value, answer, kept_digits, kept_values):
+        if available[value]:
+            available[value] -= 1
+            continue
+        if value in _SPELLED:
+            if value not in words:
+                words[value] = sum(answer.lower().count(word) for word in _SPELLED[value])
+            if words[value]:
+                words[value] -= 1
+                continue
+        if digits:
             raise ReviewError('Number changed or dropped: ' + digits)

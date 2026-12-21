@@ -1,6 +1,8 @@
 """문서 크기를 제한하면서 구조를 보존하는 번역 전처리·복원 규칙."""
 from __future__ import annotations
 
+from collections import Counter
+from functools import cached_property
 import hashlib
 import json
 import re
@@ -230,6 +232,13 @@ class Segment:
     flow: tuple | None = None
 
 
+# 절 제목: Markdown 제목, Chapter/Scene, 추출 텍스트의 '===== [BTL_001] 廃機関区 =====' 같은 구획 줄.
+# '◆第二章'은 제목이지만 RPG 이벤트 추출의 '◆顔グラフィック：…'·'◆文章：…'(명령 이름 + 쌍점)은 줄마다 붙는
+# 명령이라 절 제목이 아니다(예전에는 대사마다 바로 앞 명령 줄이 절 이름으로 들어갔다).
+_HEADING=re.compile(r'^\s*(?:#{1,6}\s+|={3,}|-{3,}\s*\S|◆(?![^\r\n:：]{1,24}[:：])|Chapter\s+\d+|Scene\s+\d+'
+                    r'|\[Scene\s+\d+\])',re.I)
+
+
 @dataclass(frozen=True)
 class Document:
     source: str
@@ -239,6 +248,18 @@ class Document:
     segments: tuple[Segment, ...]
     # 대본·자막 줄머리의 화자 이름표('ハロルド：'의 'ハロルド'). 대사와 따로 번역한다(같은 이름은 한 번).
     labels: tuple[Segment, ...] = ()
+
+
+    @cached_property
+    def headings(self):
+        # Keep positions and short labels only, scoped to this document.
+        return [(match.end(), match.start(), match[0].strip(' =-#\t')[:120])
+                for match in NONBLANK_LINE.finditer(self.source) if _HEADING.match(match[0])]
+
+    @cached_property
+    def text_command(self):
+        counts = Counter(m[1] for m in re.finditer(r'(?m)^[ \t]*◆([^\r\n:：]{1,24})[:：]', self.source))
+        return counts.most_common(1)[0][0] if counts else None
 
 
 @dataclass(frozen=True)
@@ -343,16 +364,17 @@ def _plain(source: str, suffix: str, stage: bool, kind: str, labels=None) -> lis
             block = None
             continue
         if suffix == '.vtt':
-            if stripped in ('STYLE', 'REGION') or stripped == 'NOTE' or stripped.startswith('NOTE '):
-                block = stripped.split(' ', 1)[0]
-                continue
+            # Only a block's first line can be metadata or a cue identifier.
+            # Never search across the blank separator into the following cue.
+            if previous_blank and (stripped in ('STYLE', 'REGION', 'NOTE') or
+                                   stripped.startswith(('NOTE ', 'NOTE\t'))):
+                block = stripped
             if block:
                 continue
-            if stripped in ('WEBVTT',) or stripped.startswith('WEBVTT '):
+            if line_match.start() == 0 and stripped.split(maxsplit=1)[0] == 'WEBVTT':
                 continue
-            # VTT에서 시간정보 바로 앞의 식별자는 자막 텍스트가 아니다. (원문 복사 없이 위치로 탐색)
-            if not TIMESTAMP.match(line):
-                next_line = NONBLANK_LINE.search(source, line_match.end())
+            if previous_blank and not TIMESTAMP.match(line):
+                next_line = NONBLANK_LINE.match(source, line_match.end())
                 if next_line and TIMESTAMP.match(next_line.group()):
                     continue
         if suffix in ('.txt', '.md', '.markdown'):

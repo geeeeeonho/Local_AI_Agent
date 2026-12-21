@@ -359,12 +359,19 @@ def _split_point(words, rules, *, tail_must_fit=False):
     return best
 
 
-def _next_sentence(words, index, rules=None, hard=()):
+def _next_sentence(words, index, rules=None, hard=(), *, capacity=None):
     """index부터 문장이 끝나는 단어까지(포함). rules를 주면 긴 쉼·강제 경계 앞에서 멈춘다."""
+    # Even after whitespace normalization, non-space characters must fit.
+    # Beyond that bound no balanced split or merge can be valid.
+    size = 0
     for end in range(index, len(words)):
         if end > index and (end in hard or (rules is not None and
                                             words[end].start - words[end - 1].end >= rules.pause_ms)):
             return words[index:end]
+        if capacity is not None:
+            size += sum(not c.isspace() for c in words[end].text)
+            if size > capacity:
+                return None
         if ends_sentence(words[end].text):
             return words[index:end + 1]
     return words[index:]
@@ -386,9 +393,9 @@ def group_words(words, rules, *, boundaries=()):
             if not close and ends_sentence(current[-1].text):
                 # 짧은 문장 여러 개("네. 알겠어요.")는 다음 문장까지 한 큐에 들어가면 붙인다.
                 # 앞 큐에서 이어진 문장 꼬리는 새 문장과 섞지 않는다.
-                upcoming = _next_sentence(words, index)
-                together = current + upcoming
-                close = (not opened_at_sentence or not fits(together, rules)
+                upcoming = _next_sentence(words, index, capacity=rules.capacity)
+                together = current + (upcoming or [])
+                close = (not upcoming or not opened_at_sentence or not fits(together, rules)
                          or together[-1].end - current[0].start > rules.max_ms
                          or display_length(_join(current)) >= rules.capacity * 0.5
                          or gap >= 300
@@ -400,8 +407,9 @@ def group_words(words, rules, *, boundaries=()):
             elif not fits(current + [word], rules):
                 # 문장 끝까지 보고 두 큐로 균형 있게 나눌 수 있으면 그렇게 한다
                 # (앞 큐를 꽉 채우고 꼬리 한두 낱말만 다음 큐로 넘기지 않게).
-                span = current + _next_sentence(words, index, rules, hard)
-                if ends_sentence(span[-1].text) and not fits(span, rules):
+                upcoming = _next_sentence(words, index, rules, hard, capacity=2*rules.capacity)
+                span = current + (upcoming or [])
+                if upcoming and ends_sentence(span[-1].text) and not fits(span, rules):
                     cut = _split_point(span, rules, tail_must_fit=True)
                     if cut is not None:
                         groups.append(span[:cut])

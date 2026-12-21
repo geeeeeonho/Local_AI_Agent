@@ -188,6 +188,8 @@ class OllamaClient:
             payload['think'] = bool(think)
         try:
             return self._chat_stream(payload, cancelled, stats)
+        except ModelServerError:
+            raise
         except RuntimeError as exc:
             detail = str(exc).lower()
             retry = False
@@ -204,6 +206,11 @@ class OllamaClient:
     def _chat_stream(self, payload, cancelled, stats=None):
         self._aborted = False
         parts, size, reason = [], 0, ''
+        started_output = False
+        tails = {'thinking': '', 'content': ''}
+        checked = dict.fromkeys(tails, 0)
+        if hasattr(stats, 'begin_http'):
+            stats.begin_http()
         started = time.monotonic()
         try:
             with self._open(self._request('/api/chat', payload), self.timeout) as response:
@@ -213,7 +220,7 @@ class OllamaClient:
                         raise InterruptedError('Translation cancelled')
                     raw = response.readline(_MAX_LINE + 1)
                     if not raw:
-                        break
+                        raise ModelServerError('Incomplete chat stream: missing done signal')
                     if len(raw) > _MAX_LINE:
                         raise RuntimeError('Ollama chat line exceeds size limit')
                     if not raw.strip():
@@ -222,9 +229,38 @@ class OllamaClient:
                     if not isinstance(message, dict):
                         raise ValueError('Ollama chat chunk must be an object')
                     if message.get('error'):
-                        raise ModelServerError(str(message['error']))
+                        detail = str(message['error'])
+                        # Some older servers reject an option in the first JSON line
+                        # instead of an HTTP 400. Only retry explicit option errors.
+                        if not started_output and re.search(
+                                r'does not support|unsupported|unknown (?:field|option)|not supported',
+                                detail, re.I) and re.search(r'think|format|schema', detail, re.I):
+                            raise RuntimeError(detail)
+                        raise ModelServerError(detail)
                     body = message.get('message')
                     content = body.get('content') if isinstance(body, dict) else None
+                    if isinstance(body, dict):
+                        for channel in tails:
+                            chunk = body.get(channel)
+                            if not isinstance(chunk, str) or not chunk:
+                                continue
+                            started_output = True
+                            if stats is not None:
+                                key = 'thinking_chars' if channel == 'thinking' else 'answer_chars'
+                                stats[key] = stats.get(key, 0) + len(chunk)
+                                stats['phase'] = channel
+                            # Bound memory and check only sustained, exact multi-sentence loops.
+                            if hasattr(stats, 'begin_http'):
+                                if stats.observe(channel, payload['options'].get('num_predict')):
+                                    raise OutputLimitError('Generation time budget exceeded')
+                                tails[channel] = (tails[channel] + chunk)[-4096:]
+                                checked[channel] += len(chunk)
+                                if checked[channel] >= 256:
+                                    checked[channel] = 0
+                                    tail = tails[channel]
+                                    if any(tail.endswith(tail[-n:] * 8) and len(set(tail[-n:])) >= 10
+                                           for n in range(96, len(tail)//8 + 1)):
+                                        raise OutputLimitError('Repeated generation loop')
                     if isinstance(content, str) and content:
                         if stats is not None and not parts:
                             stats['ttft_s'] = time.monotonic() - started
