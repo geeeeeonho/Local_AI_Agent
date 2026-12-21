@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from . import migration, sharing
+from integrations.ollama import migration, sharing
 
 
 def _machine_configuration(target, executable, result):

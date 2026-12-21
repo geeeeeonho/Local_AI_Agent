@@ -32,7 +32,7 @@ def connect_account_to_shared_ollama(model_dir=None):
 
 def reconcile_shared_ollama(*, lock_held=False, start=True, strict=False):
     from project_paths import MODEL_STORAGE_DIR
-    from integrations.ollama.startup import reconcile
+    from services.system.ollama_startup import reconcile
     return reconcile(MODEL_STORAGE_DIR, lock_held=lock_held, start=start, strict=strict)
 
 

@@ -4,7 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from integrations.ollama import sharing, startup
+from integrations.ollama import sharing
+from services.system import ollama_startup as startup
 from integrations.windows import acl, machine, program_security
 from installer.steps import machine as machine_step, ollama
 from core import runtime_root, ollama_paths

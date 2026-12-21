@@ -148,7 +148,7 @@ class RepositoryStructureTests(unittest.TestCase):
             self.assertIn(line, text)
         # Shared folders hang off the root; private ones off the account.
         self.assertIn('return runtime_dir() / runtime_root.ENVIRONMENT', text)
-        self.assertIn('return runtime_dir() / runtime_root.MODELS', text)
+        self.assertIn('return runtime_root.models_dir(fallback=CHECKOUT_ROOT)', text)
         for name in ('USER_DATA', 'LOGS', 'WORKSPACE'):
             self.assertIn('return account_dir() / runtime_root.%s' % name, text)
 

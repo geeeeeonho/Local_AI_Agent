@@ -141,7 +141,13 @@ def test_all_apps_restore_theme_before_display(tmp_path, app):
     from apps.shared.window import DesktopWindow
     svc, _ = make(tmp_path)
     svc.settings.set_theme('light')
-    root = tk.Tk()
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        svc.close()
+        if 'no display name' in str(exc):
+            pytest.skip('Real Tk requires DISPLAY')
+        raise
     w = DesktopWindow(app, svc, root=root, start_polling=False)
     try:
         root.update()
