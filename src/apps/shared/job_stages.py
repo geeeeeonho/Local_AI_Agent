@@ -7,12 +7,13 @@
 from core.progress import Stage, StagePlan
 
 # 번역 중 구간 번역 밖에서 시간이 드는 단계(services.tools.translation.PHASES). 번역·자막 화면이 함께 쓴다.
-TRANSLATE_PHASES = {'pre_review': '번역 전 용어 검토(선별 추론)', 'audit_think': '마무리 검수 · 문제 줄 추론 재번역',
+TRANSLATE_PHASES = {'recovery': '보류 구간 복구', 'pre_review': '번역 전 용어 검토(선별 추론)', 'audit_think': '마무리 검수 · 문제 줄 추론 재번역',
                     'audit': '마무리 검수 · 문제 줄 다시 번역', 'repair': '마무리 · 남은 원문 조각 고치기',
                     'verify': '저장 전 검사', 'prepare': '폴더 요약·용어 준비'}
-STAGES = {'audio': '오디오 추출', 'speech': '음성 인식', 'review': '의심 구간 재확인', 'write': '자막 쓰기',
+STAGES = {'activity': '번역', 'audio': '오디오 추출', 'speech': '음성 인식', 'review': '의심 구간 재확인', 'write': '자막 쓰기',
           'translate': '번역', **TRANSLATE_PHASES}
 # 마무리 검수에 드는 세부 단계 키
+RECOVERY_NOTES = ('recovery',)
 FINISH_KEYS = ('audit_think', 'audit', 'repair', 'verify')
 # 번역 뒤 AI 용어 검토: 'term_review'(검토) → 'term_apply'(제안 적용: 그 용어가 든 줄만 다시 번역)
 TERM_REVIEW = Stage('term_review', 'AI 용어 검토', 0.12, also=('term_apply',))
@@ -25,7 +26,7 @@ def _pre_review(on, weight=0.08, per_item=False):
 def document_plan(*, pre_review=False, auto_review=False):
     """문서 하나 번역: (번역 전 용어 검토) → 구간 번역 → 마무리 검수 → (AI 용어 검토)."""
     return StagePlan([_pre_review(pre_review),
-                      Stage('translate', '구간 번역', 0.74),
+                      Stage('translate', '구간 번역', 0.74, notes=RECOVERY_NOTES),
                       Stage('finish', '마무리 검수', 0.06, also=FINISH_KEYS),
                       TERM_REVIEW if auto_review else None])
 
@@ -37,7 +38,7 @@ def folder_plan(*, media=False, auto_review=False):
     서비스가 폴더 전체 분량으로 알린다)."""
     return StagePlan([Stage('media', '영상·음성 자막 만들기', 0.3) if media else None,
                       Stage('prepare', '폴더 요약·용어 준비', 0.06, also=('pre_review',)),
-                      Stage('translate', '파일 번역', 0.8, notes=FINISH_KEYS),
+                      Stage('translate', '파일 번역', 0.8, notes=RECOVERY_NOTES + FINISH_KEYS),
                       TERM_REVIEW if auto_review else None])
 
 
@@ -54,7 +55,7 @@ def subtitle_plan(*, translate=False, pre_review=False, auto_review=False, item=
                       Stage('review', STAGES['review'], 0.12),
                       Stage('write', STAGES['write'], 0.02, per_item=True),
                       _pre_review(pre_review, 0.03, per_item=True),
-                      Stage('translate', STAGES['translate'], 0.3, per_item=True),
+                      Stage('translate', STAGES['translate'], 0.3, notes=RECOVERY_NOTES, per_item=True),
                       Stage('finish', '마무리 검수', 0.03, also=FINISH_KEYS, per_item=True),
                       TERM_REVIEW if auto_review else None], item=item)
 
@@ -65,7 +66,7 @@ def review_plan(*, sync=True, translate=False, pre_review=False, auto_review=Fal
                       Stage('speech', STAGES['speech'], 0.35) if sync else None,
                       Stage('review', '자막 검수', 0.1, also=('write',), per_item=True),
                       _pre_review(translate and pre_review, 0.03, per_item=True),
-                      Stage('translate', STAGES['translate'], 0.4, per_item=True) if translate else None,
+                      Stage('translate', STAGES['translate'], 0.4, notes=RECOVERY_NOTES, per_item=True) if translate else None,
                       Stage('finish', '마무리 검수', 0.03, also=FINISH_KEYS, per_item=True) if translate else None,
                       TERM_REVIEW if translate and auto_review else None])
 
@@ -75,3 +76,16 @@ def model_plan(*, removes=0, installs=0):
     return StagePlan([Stage('prepare', 'Ollama 준비', 0.04),
                       Stage('remove', '모델 삭제', 0.04) if removes else None,
                       Stage('install', '모델 받기', 0.92, per_item=True) if installs else None], item='모델')
+
+
+def translation_activity(reason, size, attempt, waiting):
+    labels = {'translate': '본문 번역', 'validation': '검증 실패', 'format': '응답 형식 오류',
+              'limit': '생성 한도 도달', 'loop': '추론 반복 감지', 'timeout': '응답 지연',
+              'budget': '복구 예산 소진', 'single': '한 줄씩 복구', 'summary': '문맥 요약'}
+    label = labels.get(reason, reason)
+    if attempt:
+        return f'보류 구간 복구 · {label} · {size}줄 · 묶음 요청 {attempt}회차 · 남은 {waiting}줄'
+    if reason == 'summary':
+        return label
+    action = '' if reason == 'translate' else ' 보류'
+    return f'{label} · {size}줄{action} · 전체 보류 {waiting}줄'

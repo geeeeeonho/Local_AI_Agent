@@ -114,6 +114,20 @@ def test_job_plans_follow_the_options_the_user_picked():
     # 문서 번역: 마무리 세부 단계(서비스의 PHASES)는 모두 '마무리 검수'로 모인다
     from services.tools.translation import PHASES
     doc = jobs.document_plan(pre_review=True)
-    assert {doc.stages[doc.index(key)].label for key in PHASES if key not in ('pre_review', 'prepare')} == {'마무리 검수'}
+    assert doc.index('recovery') == doc.index('translate')
+    finish = set(PHASES) - {'pre_review', 'prepare', 'recovery'}
+    assert {doc.stages[doc.index(key)].label for key in finish} == {'마무리 검수'}
     folder = jobs.folder_plan()
     assert all(folder.index(key) is not None for key in PHASES)
+
+
+def test_recovery_does_not_skip_remaining_translation_progress():
+    from core.progress import StageTracker
+    from apps.shared import job_stages as plans
+    for plan in [plans.document_plan(), plans.folder_plan(), plans.subtitle_plan(translate=True),
+                 plans.review_plan(translate=True)]:
+        steps = StageTracker(plan)
+        before = steps.report('translate', 0.5)
+        resuming = steps.report('recovery', 0.0, '보류 구간 복구')
+        assert resuming.overall == before.overall
+        assert steps.report('translate', 0.6).overall > resuming.overall

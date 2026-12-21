@@ -1,6 +1,20 @@
 """Job-local counters. Never retain prompts, model text or glossary entries."""
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from time import monotonic
+
+
+# Wall-clock backstops. The ordinary path reacts to validation and stream
+# signals without waiting for these ceilings.
+SUMMARY_SECONDS = 45
+FIRST_TOKEN_SECONDS = 90
+COLD_LOAD_SECONDS = 180
+GENERATION_SECONDS = 180
+LONG_GENERATION_SECONDS = 360
+MIN_GENERATION_SECONDS = 60
+RECOVERY_MAX_SECONDS = 300
+RECOVERY_SECONDS_PER_ROW = 12
+HTTP_ATTEMPTS = 4
 
 
 class RequestStats(dict):
@@ -17,23 +31,40 @@ class RequestStats(dict):
         self.seconds_per_token = counts['eval_duration'] / (1e9 * max(1,counts['eval_count']))
 
     def begin_http(self):
+        self.first_chunk = None
+        self.http_started = monotonic()
         self.metrics.charge(self.indexes)
         self.metrics.stages[self.stage]['http_requests'] += 1
+
+    def read_timeout(self):
+        """Remaining wall time, including empty packets and slow first tokens."""
+        now = monotonic()
+        if self.stage == 'summary':
+            limit = self.started + SUMMARY_SECONDS
+        elif self.first_chunk is None:
+            limit = self.http_started + (COLD_LOAD_SECONDS if self.stage == 'plan' else FIRST_TOKEN_SECONDS)
+        else:
+            limit = self.first_chunk + self.generation_limit
+        if self.metrics.deadline is not None:
+            limit = min(limit, self.metrics.deadline)
+        if now >= limit:
+            raise TimeoutError('Translation time budget exhausted')
+        return limit - now
 
     def observe(self, channel, predict):
         now = monotonic()
         if self.first_chunk is None:
             self.first_chunk = self.last_tick = now
+            ceiling = LONG_GENERATION_SECONDS if (predict or 0) > 6144 else GENERATION_SECONDS
+            expected = (predict or 0) * self.seconds_per_token
+            self.generation_limit = min(ceiling, max(MIN_GENERATION_SECONDS, expected*3)) if expected else ceiling
         if self.metrics.on_progress and now - self.last_tick >= 2:
             elapsed = now - self.started
             chars = self.get('thinking_chars',0) + self.get('answer_chars',0)
             self.metrics.on_progress(channel, elapsed, chars / max(.001,now-self.first_chunk),
                                      sum(s['http_requests'] for s in self.metrics.stages.values()))
             self.last_tick = now
-        # Keep cold-load time out of the generation deadline. Use a generous
-        # margin and only apply after observing the same stage on this job.
-        return (self.seconds_per_token and predict and
-                now-self.first_chunk > max(180, 4 * predict * self.seconds_per_token))
+        return now-self.first_chunk >= self.generation_limit
 
     def finish(self, error=None):
         row = self.metrics.stages[self.stage]
@@ -58,9 +89,36 @@ class TranslationMetrics:
         self.on_progress = None
         self.stage = 'plan'
         self.remaining = None
-        self.max_per_unit = 10
+        self.max_per_unit = 7
+        self.skip_reasoning = 0
+        self.deadline = None
+        self.batch_limit = None
+        self.batch_attempts = 0
+
+    @contextmanager
+    def batch(self, size, *, recovery=False, precise=False):
+        # Reserve one fallback per row, but bound cumulative time even on a slow server.
+        self.batch_limit = HTTP_ATTEMPTS + (size if recovery else 0)
+        self.batch_attempts = 0
+        if recovery:
+            seconds = min(RECOVERY_MAX_SECONDS, FIRST_TOKEN_SECONDS + RECOVERY_SECONDS_PER_ROW*size)
+        else:
+            seconds = FIRST_TOKEN_SECONDS + (LONG_GENERATION_SECONDS if precise else GENERATION_SECONDS)
+        self.deadline = monotonic() + seconds
+        try:
+            yield
+        finally:
+            self.deadline = self.batch_limit = None
+
+    def check_batch(self):
+        if self.batch_limit is not None and (
+                self.batch_attempts >= self.batch_limit or monotonic() >= self.deadline):
+            raise BudgetExceeded('Translation batch budget exhausted')
 
     def charge(self, indexes):
+        self.check_batch()
+        if self.batch_limit is not None:
+            self.batch_attempts += 1
         if not indexes:
             return
         if self.remaining == 0 or any(self.requests[i] >= self.max_per_unit for i in indexes):

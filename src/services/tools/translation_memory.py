@@ -237,7 +237,7 @@ def initial_memory(client, model, doc, target, style, *, cancelled=None, entitie
         parsed = json_object(client.chat(model,[{'role':'system','content':system},
                                                 {'role':'user','content':user}],temperature=.1,format=PLAN_SCHEMA,
                                 **PLANNING_OPTIONS))
-    except (ValueError, KeyError, TypeError, RuntimeError):
+    except (ValueError, KeyError, TypeError, RuntimeError, TimeoutError):
         return default
     return TranslationMemory(
         summary=_clip(parsed.get('summary'), MAX_SUMMARY) or default.summary,
@@ -266,7 +266,7 @@ def update_rolling(client,model,memory, recent_pairs, *, cancelled=None):
         value=_clip(new.get('summary'),MAX_ROLLING)
         if value:
             memory.rolling=value
-    except (ValueError,KeyError,TypeError,RuntimeError):
+    except (ValueError,KeyError,TypeError,RuntimeError,TimeoutError):
         pass
     memory.since_rollup=0
 

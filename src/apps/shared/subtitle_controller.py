@@ -16,7 +16,7 @@ from .subtitle_view import FORMATS, LINES, MEDIA_PATTERN, MODEL_LABELS, QUALITIE
 from .translation_view import STYLES
 from .widgets import set_status, set_text, finished_level, watch_text_edits, show_steps
 from .glossary_editor import AutoReview
-from .job_stages import STAGES, TRANSLATE_PHASES, review_plan, subtitle_plan  # noqa: F401 (TRANSLATE_PHASES: 번역 화면)
+from .job_stages import translation_activity, STAGES, TRANSLATE_PHASES, review_plan, subtitle_plan  # noqa: F401 (TRANSLATE_PHASES: 번역 화면)
 
 KEY_LABELS = {key: label for label, key in MODEL_LABELS.items()}
 # 저장값('srt'·'vtt'·'both') ↔ 화면 이름
@@ -513,6 +513,8 @@ class SubtitleController:
             events.emit('runtime.progress', {'service': 'subtitles', 'fraction': snap.overall, 'steps': snap.as_dict(),
                                              'message': '%s기존 자막 검수 · %s' % (current['file'], STAGES.get(stage, stage))})
 
+        progress.on_activity = lambda *args: progress('activity', None, translation_activity(*args))
+
         def on_file(index, count, path):
             current['file'] = ('파일 %d/%d · %s · ' % (index, count, path.name)) if count > 1 else ''
             steps.item(index, count, path.name)
@@ -897,6 +899,8 @@ class SubtitleController:
                                              'steps': snap.as_dict(),
                                              'message': '%s%s%s' % (current['file'], STAGES.get(stage, stage),
                                                                     ' ' + note if note else '')})
+
+        progress.on_activity = lambda *args: progress('activity', None, translation_activity(*args))
 
         def on_file(index, count, path):
             current['file'] = ('파일 %d/%d · %s · ' % (index, count, path.name)) if count > 1 else ''

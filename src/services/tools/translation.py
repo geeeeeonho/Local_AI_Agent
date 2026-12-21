@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+from contextlib import nullcontext
+import copy
 import inspect
 import json
 import os
@@ -12,7 +14,7 @@ import time
 import shutil
 import hashlib
 import unicodedata
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
@@ -20,7 +22,7 @@ from typing import Callable
 from core.tools.translation import (verify_codes, code_changes, LATIN_TARGET, keeps_clock_times, IDENTIFIER, system_context, SUPPORTED, Document, Piece, PROTECTED_TOKEN as _TOKEN, STRUCTURE_MARKS, prepare, protect, read_source, output_bytes,
                                     render, restore, speaker_prefix, split_masked,
                                     continuations)
-from integrations.ollama.client import ModelServerError, OllamaClient, OutputLimitError, local_model_name
+from integrations.ollama.client import ModelServerError, OllamaClient, OutputLimitError, ReasoningLoopError, local_model_name
 from core.tools import restoration
 from collections import Counter
 from .translation_memory import (Checkpoint, TranslationMemory, default_protector, initial_memory, name_counts,
@@ -360,8 +362,7 @@ def _batch_ranges(units, max_items=MAX_BATCH_ITEMS, max_chars=MAX_BATCH_CHARS):
 
 
 def _adaptive_groups(units,metrics):
-    # Keep the normal plan on stable jobs. Re-size only future batches after
-    # repeated splits, then grow back after two clean batches.
+    # Adapt subsequent groups to observed failures, then grow back after two clean groups.
     size=MAX_BATCH_ITEMS
     clean=0
     errors=0
@@ -374,7 +375,9 @@ def _adaptive_groups(units,metrics):
                                    MAX_BATCH_CHARS*size//MAX_BATCH_ITEMS)
             for subset in subsets:
                 yield [group[i] for i in subset]
-        current=counts['splits']+counts['format_errors']
+        # Shrink immediately after a cut, a timeout or many simultaneous
+        # rejections. One difficult line should not slow down the next chapter.
+        current=counts['splits']+counts['format_errors']+2*counts['shrink_signals']
         if current-errors>=2:
             size=max(AUDIT_BATCH_ITEMS,size//2)
             clean=0
@@ -386,6 +389,22 @@ def _adaptive_groups(units,metrics):
         else:
             clean=0
         errors=current
+
+
+class _ForwardContext:
+    """Track the last four saved rows in one pass, even across long deferred gaps."""
+
+    def __init__(self):
+        self.cursor = 0
+        self.indexes = deque(maxlen=4)
+
+    def recent(self, units, saved, start):
+        if start < self.cursor:
+            self.cursor = 0
+            self.indexes.clear()
+        self.indexes.extend(i for i in range(self.cursor, start) if i in saved)
+        self.cursor = start
+        return [{'before': units[i].text[:170], 'after': saved[i][:180]} for i in self.indexes]
 
 
 def _recent(units, saved, start, count=4):
@@ -736,7 +755,7 @@ def _translate_names(client,model,names,memory,target):
                 temperature=.1,format={'type':'object','properties':{'names':{'type':'object'}},
                                        'required':['names']},think=False,num_ctx=4096,num_predict=1024))
             values=reply.get('names') if isinstance(reply.get('names'),dict) else {}
-        except (ValueError,TypeError,KeyError):
+        except (ValueError,TypeError,KeyError,TimeoutError):
             values={}
         for name in missing:
             value=values.get(name)
@@ -905,6 +924,8 @@ def _repair_leftovers(client,model,units,complete,indexes,memory,tokens_for_segm
                                           temperature=.1,format=FIX_SCHEMA,think=False,
                                           num_ctx=8192,num_predict=1536))
             rows=reply.get('fixes') if isinstance(reply,dict) else None
+        except TimeoutError:
+            continue
         except (InterruptedError,OSError):
             raise                    # 중단·연결 끊김은 다른 단계와 똑같이 알린다
         except Exception:            # 형식이 이상한 답: 이 선택 단계만 건너뛴다(끝난 번역은 그대로)
@@ -1004,7 +1025,7 @@ def _clean_single(source, answer):
 
 
 # 구간 번역 밖에서 시간이 드는 단계(translate_file의 phase 키). 화면 이름은 앱이 붙인다.
-PHASES = ('pre_review','audit_think','audit','repair','verify','prepare')   # prepare: 폴더 번역만
+PHASES = ('pre_review','recovery','audit_think','audit','repair','verify','prepare')   # prepare: 폴더 번역만
 AUDIT_THINK_LIMIT = 24     # 검수에서 추론으로 다시 번역하는 줄 수(작업마다). 넘는 줄은 예전처럼 추론 없이
 AUDIT_THINK_MAX = 64       # 긴 문서도 이 이상은 추론하지 않는다(추론 요청은 이 수의 1/4번 이하)
 
@@ -1052,163 +1073,185 @@ def _audit_priority(issues,failures):
     return sorted(issues,key=lambda index:(rank(index),index))
 
 
-def _translate_batch(client,model,items,memory,target,style,kind,recent,tokens_for_segment,doc,
-                     *,cancelled=None,failures=None,review=None,notes=None,think=None,depth=0,save=None,invalid_parent=False):
-    """배치를 번역한다. 형식 오류는 재시도→분할→단일 요청 순으로 좁힌다.
+@dataclass
+class _Deferred:
+    items: list
+    reason: str
+    problems: dict
+    provisional: dict
+    rolling: str
 
-    출력 한도에 닿은 답(반복 루프·끝없는 추론, OutputLimitError)은 같은 요청을 다시 보내지 않는다.
-    한 번에 몇 분씩 한도까지 생성하므로, 추론 중이었으면 추론을 끄고 한 번 더 묻고, 아니면 곧바로
-    반으로 나눠 루프를 일으키는 줄만 좁혀 낸다(그 줄은 끝내 안 되면 원문 유지). think: 추론 여부
-    (None이면 문서 설정 memory.think).
 
-    연결 끊김·시간 초과 같은 일시 오류는 잠시 쉬고 다시 시도하며, 시간 초과가 반복되면
-    출력이 짧아지도록 배치를 반으로 나눈다. ``failures``가 주어지면 끝내 검증을 통과하지
-    못한 구간은 원문을 그대로 두고 그 번호를 기록한다(작업 전체가 멈추지 않는다).
-    """
+def _translate_batch(client,model,items,*args,**kwargs):
+    # Audits and manual revisions also use the bounded fallback path.
+    metrics=getattr(client,'metrics',None)
+    budget=(metrics.batch(len(items),recovery=True) if isinstance(metrics,TranslationMetrics)
+            and metrics.deadline is None else nullcontext())
+    with budget:
+        return _run_batch(client,model,items,*args,**kwargs)
+
+
+def _run_batch(client,model,items,memory,target,style,kind,recent,tokens_for_segment,doc,
+                     *,cancelled=None,failures=None,review=None,notes=None,think=None,
+                     defer=None,recover=None,save=None,activity=None):
+    """본문에서는 한 번만 시도하고 실패한 줄은 보류한다. 복구는 묶음 교정 후 단일 형식까지."""
     def stop_if_cancelled():
         if cancelled and cancelled():
             raise InterruptedError('Translation cancelled; progress is saved')
 
+    metrics = client.metrics if isinstance(client,_CountedClient) else None
+    if recover:
+        # Keep current terminology, but do not leak later plot summaries into earlier lines.
+        memory = copy.copy(memory)
+        memory.rolling = recover.rolling
+    problems = dict(recover.problems if recover else notes or {})
+    provisional = recover.provisional if recover else {}
+    accepted = {}
     last = None
-    transport = 0
-    retry = 0
-    accepted = {}                 # 검증을 통과한 줄: 다시 번역하지 않는다
-    pending = list(items)
-    problems = dict(notes or {})  # 다시 물을 때 알려 줄 사유(최종 검수 사유 + 이번 검증 실패 사유)
-    structural = False
     thinking = getattr(memory,'think',False) if think is None else think
-    runaway = False
-    provisional={}  # contradictory within-batch claims never enter document memory
-    solo = set()                  # 배치 형식(문맥·사유 포함)으로 혼자 물어 답을 받은 (줄, 추론 여부)
-    while retry < (1 if depth else 2) and pending:
-        stop_if_cancelled()
-        if len(pending)==1 and (pending[0][0],thinking) in solo and not structural:
-            break                 # 같은 줄을 같은 요청으로 또 묻지 않는다(검증 실패는 낮은 temperature에서 되풀이된다)
-        try:
-            values,learned=_ask(client,model,pending,memory,target,style,kind,recent,doc,strict=structural,
-                                notes=problems,think=thinking,attempt=retry)
-            if len(pending)==1:
-                solo.add((pending[0][0],thinking))
-            values=[_strip_added_label(unit.text,_speaker(doc,unit),_clean_answer(unit.text,value))
-                    for (idx,unit),value in zip(pending,values)]
-            sentences=_sentence_pairs(pending,values,memory)
-            good,bad=[],[]
-            for item,value in zip(pending,values):
-                try:
-                    _validate(item[1].text,value,memory,tokens_for_segment[item[1].segment_index],sentences.get(item[0]))
-                    conflict=next((key for key,term in provisional.items()
-                                   if learned.get(key)==term and key in item[1].text
-                                   and term not in sentences.get(item[0],(None,value))[1]),None)
-                    if conflict:
-                        raise ReviewError('Translation conflicts with repeated new_terms entry: '+conflict)
-                    good.append((item,value))
-                except ValueError as exc:
-                    bad.append(item)
-                    problems[item[0]]='Rejected: %s. Translate this line again, completely and faithfully.' % exc
-                    last=exc
-            if bad and len(pending)>1:
-                for key,term in learned.items():
-                    if (isinstance(term,str) and 2<=len(key)<=40 and 1<=len(term)<=60
-                            and _CJK_TERM.search(key) and key not in memory.terms
-                            and any(key in u.text and term in value for (_,u),value in zip(pending,values))):
-                        provisional[key]=term
-            # Only validated source/target pairs provide evidence for a new mapping.
-            if (client.metrics.stage=='translate' if isinstance(client,_CountedClient) else not notes):
-                _learn_terms(memory,learned,[item for item,_ in good],[v for _,v in good])
-            # 같은 배치 안에서 이름이 갈렸다(한 줄은 정해진 표기, 다른 줄은 다른 표기): 다른 줄만 다시 묻는다.
-            for item,value in list(good):
-                term=_inconsistent_term(item[1].text,sentences.get(item[0],(None,value))[1],memory)
-                if term:
-                    good.remove((item,value))
-                    bad.append(item)
-                    problems[item[0]]='Use the established translation %s → %s for this name.' % term
-            if isinstance(client,_CountedClient):
-                counts=client.metrics.stages[client.metrics.stage]
-                counts['validated']+=len(good)
-                counts['rejected']+=len(bad)
-            accepted.update((item[0],value) for item,value in good)
 
-            # 한 줄이 틀렸다고 배치 전체를 다시 번역하지 않는다: 통과한 줄은 두고 틀린 줄만 다시 묻는다.
-            pending=bad
-            structural=False
-            thinking=False
-            retry+=1
-        except OutputLimitError as exc:
-            last=exc
-            if thinking:            # 추론이 끝나지 않았다: 이 줄들은 추론 없이 다시 묻는다
-                thinking=False
-                retry+=1
-                continue
-            runaway=True            # 추론 없이도 한도까지 되풀이: 다시 묻지 않고 나눈다
-            break
-        except BudgetExceeded:
-            if failures is None:
-                raise
-            for idx,unit in pending:
-                failures.add(idx)
-                accepted[idx]=unit.text
-            pending=[]
-            break
-        except (ValueError,TypeError,KeyError) as exc:
-            if isinstance(client,_CountedClient):
-                client.metrics.stages[client.metrics.stage]['format_errors']+=1
-            last=exc
-            thinking=False
-            structural=True       # 형식(JSON·id) 오류: 형식 경고와 함께 같은 줄들을 다시 묻는다
-            retry+=1
-        except InterruptedError:
-            raise
-        except OSError as exc:
-            stop_if_cancelled()
-            if isinstance(exc,TimeoutError) and len(pending)>1:
-                last=exc
+    def accept(pairs):
+        if pairs:
+            accepted.update(pairs)
+            if save:
+                save(pairs)
+
+    def attempt(pending, retry=False, strict=False):
+        nonlocal last
+        stop_if_cancelled()
+        for transport in range(TRANSPORT_RETRIES + 1):
+            try:
+                values,learned=_ask(client,model,pending,memory,target,style,kind,recent,doc,
+                                    strict=strict,notes=problems,think=False if retry else thinking,
+                                    attempt=int(retry))
                 break
-            transport+=1
-            if transport>TRANSPORT_RETRIES:
+            except InterruptedError:
                 raise
-            time.sleep(min(2*transport,5))
-            continue
-        else:
-            # Database errors must never be classified as model response failures.
-            if save and good and (bad or depth):
-                save([(item[0],value) for item,value in good])
-    def again(part):
-        return _translate_batch(client,model,part,memory,target,style,kind,recent,
-                                tokens_for_segment,doc,cancelled=cancelled,failures=failures,
-                                review=review,notes={idx:problems[idx] for idx,_ in part if idx in problems},
-                                think=thinking,depth=depth+1,save=save,invalid_parent=structural)
-    if pending:
-        if invalid_parent and structural and len(pending)>1:
-            # Two group sizes have failed the JSON contract. Probe one singleton
-            # before dropping the array schema for the rest of this branch.
-            counters=client.metrics.stages[client.metrics.stage] if isinstance(client,_CountedClient) else None
-            before=counters['format_errors'] if counters is not None else 0
-            rest=again(pending[:1])
-            arrays_work=counters is None or counters['format_errors']==before
-            for item in pending[1:]:
-                if arrays_work:
-                    rest.extend(again([item]))
-                    continue
+            except (TimeoutError,OutputLimitError,BudgetExceeded) as exc:
+                last=exc
+                reason=('loop' if isinstance(exc,ReasoningLoopError) else
+                        'timeout' if isinstance(exc,TimeoutError) else
+                        'budget' if isinstance(exc,BudgetExceeded) else 'limit')
+                return pending,reason
+            except (ValueError,TypeError,KeyError) as exc:
+                last=exc
+                if metrics:
+                    metrics.stages[metrics.stage]['format_errors']+=1
+                return pending,'format'
+            except OSError:
                 stop_if_cancelled()
-                idx=item[0]
-                result=_translate_single(client,model,item,memory,target,doc,tokens_for_segment,last,
-                                         stop_if_cancelled,failures,review,think=False)
-                if save and idx not in (failures or ()) and idx not in (review or ()):
-                    save([(idx,result[0])])
-                rest.extend(result)
-        elif len(pending)>1:
-            if isinstance(client,_CountedClient):
-                client.metrics.stages[client.metrics.stage]['splits']+=1
-            middle=len(pending)//2
-            rest=again(pending[:middle])+again(pending[middle:])
-        elif len(items)>1 and not runaway and (pending[0][0],thinking) not in solo:
-            # 남은 한 줄도 먼저 배치 형식(문맥·사유 포함)으로 다시 묻는다. 이미 그렇게 혼자 물었던 줄은
-            # 같은 요청을 되풀이하지 않고 단일 요청으로 넘어간다(낮은 temperature에서는 답도 거의 같다).
-            rest=again(pending)
-        else:
-            rest=_translate_single(client,model,pending[0],memory,target,doc,tokens_for_segment,last,
-                                   stop_if_cancelled,failures,review,think=thinking)
-        accepted.update((idx,value) for (idx,_),value in zip(pending,rest))
+                if transport>=TRANSPORT_RETRIES:
+                    raise
+                time.sleep(min(2*(transport+1),5))
+                stop_if_cancelled()
+        values=[_strip_added_label(unit.text,_speaker(doc,unit),_clean_answer(unit.text,value))
+                for (idx,unit),value in zip(pending,values)]
+        sentences=_sentence_pairs(pending,values,memory)
+        good,bad=[],[]
+        for item,value in zip(pending,values):
+            try:
+                _validate(item[1].text,value,memory,tokens_for_segment[item[1].segment_index],sentences.get(item[0]))
+                conflict=next((key for key,term in provisional.items()
+                               if learned.get(key)==term and key in item[1].text
+                               and term not in sentences.get(item[0],(None,value))[1]),None)
+                if conflict:
+                    raise ReviewError('Translation conflicts with repeated new_terms entry: '+conflict)
+                good.append((item,value))
+            except ValueError as exc:
+                bad.append(item)
+                problems[item[0]]='Rejected: %s. Translate this line again, completely and faithfully.' % exc
+                last=exc
+        if bad and len(pending)>1:
+            for key,term in learned.items():
+                if (isinstance(term,str) and 2<=len(key)<=40 and 1<=len(term)<=60
+                        and _CJK_TERM.search(key) and key not in memory.terms
+                        and any(key in u.text and term in value for (_,u),value in zip(pending,values))):
+                    provisional[key]=term
+        # Only validated source/target pairs provide evidence for a new mapping.
+        if (client.metrics.stage in ('translate','recovery') if isinstance(client,_CountedClient) else not notes):
+            _learn_terms(memory,learned,[item for item,_ in good],[v for _,v in good])
+        # 같은 배치 안에서 이름이 갈렸다(한 줄은 정해진 표기, 다른 줄은 다른 표기): 다른 줄만 다시 묻는다.
+        for item,value in list(good):
+            term=_inconsistent_term(item[1].text,sentences.get(item[0],(None,value))[1],memory)
+            if term:
+                good.remove((item,value))
+                bad.append(item)
+                problems[item[0]]='Use the established translation %s → %s for this name.' % term
+        if isinstance(client,_CountedClient):
+            counts=client.metrics.stages[client.metrics.stage]
+            counts['validated']+=len(good)
+            counts['rejected']+=len(bad)
+        accept([(item[0],value) for item,value in good])
+        return bad,'validation'
+
+    if recover:
+        pending,reason=items,recover.reason
+    else:
+        pending,reason=attempt(items)
+        if defer is not None:
+            if pending:
+                pending.sort(key=lambda item:item[0])
+                defer.append(_Deferred(pending,reason,problems,provisional,memory.rolling))
+                if metrics:
+                    counts=metrics.stages[metrics.stage]
+                    counts['deferred']+=len(pending)
+                    counts['deferred_'+reason]+=len(pending)
+                    if reason in ('limit','loop','timeout','format') or len(pending)*2>=len(items)>2:
+                        counts['shrink_signals']+=1
+                    if reason=='loop':
+                        metrics.skip_reasoning=2
+            return
+
+    if pending:
+        # One targeted correction, never recursive bisection. Probe a single
+        # typed row if the array contract failed, then stick to the working format.
+        typed=False
+        if reason=='format' and len(pending)>1:
+            if activity:
+                activity(reason,1)
+            bad,probe=attempt(pending[:1],True,True)
+            typed=not bad
+            pending=bad+pending[1:]
+            if probe in ('timeout','budget'):
+                reason=probe
+        elif reason!='budget':
+            # A generation cut or read timeout gets a smaller prompt.
+            cap=max(1,len(pending)//2) if reason in ('limit','timeout') else len(pending)
+            retry=[]
+            for start in range(0,len(pending),cap):
+                part=pending[start:start+cap]
+                if activity:
+                    activity(reason,len(part))
+                bad,cause=attempt(part,True,reason=='format')
+                retry.extend(bad)
+                if cause in ('timeout','limit','budget','format','loop') and bad:
+                    retry.extend(pending[start+len(part):])
+                    reason=cause
+                    break
+            pending=retry
+        for item in pending:
+            stop_if_cancelled()
+            idx,unit=item
+            if typed:
+                if activity:
+                    activity('format',1)
+                bad,_=attempt([item],True,True)
+                if not bad:
+                    continue
+                typed=False
+            try:
+                if activity:
+                    activity('single',1)
+                if metrics:
+                    metrics.check_batch()
+                value=_translate_single(client,model,item,memory,target,doc,tokens_for_segment,last,
+                                        stop_if_cancelled,failures,review,think=False)[0]
+            except (TimeoutError,BudgetExceeded):
+                if failures is None:
+                    raise
+                failures.add(idx)
+                value=unit.text
+            accept([(idx,value)])
     return [accepted[idx] for idx,_ in items]
 
 
@@ -1235,6 +1278,8 @@ def _translate_single(client,model,item,memory,target,doc,tokens_for_segment,las
             break
         except InterruptedError:
             raise
+        except TimeoutError:
+            raise
         except OSError:
             stop_if_cancelled()
             if attempt>=TRANSPORT_RETRIES:
@@ -1245,6 +1290,8 @@ def _translate_single(client,model,item,memory,target,doc,tokens_for_segment,las
             if not think:
                 break
             think=False             # 추론이 끝나지 않았다: 한 번만 추론 없이 다시 묻는다
+        except BudgetExceeded:
+            raise
         except ValueError as exc:   # 형식이 이상한 답 등
             answer=''
             last=exc
@@ -1494,6 +1541,10 @@ class _CountedClient:
         kwargs.setdefault('keep_alive', '30m')   # 파일 사이·잠깐 쉬는 동안 모델이 내려가지 않게
         kwargs.setdefault('seed', SEED)          # 계획·요약·용어 검토도 같은 입력이면 같은 답
         thinking = bool(kwargs.get('think'))
+        if stage=='translate' and thinking and self.metrics.skip_reasoning:
+            kwargs['think'] = thinking = False
+            self.metrics.skip_reasoning-=1
+            self.metrics.stages[stage]['early_think_skips']+=1
         if thinking and self.overthink.get(model, 0) >= OVERTHINK_STRIKES:
             kwargs['think'] = thinking = False       # 이 모델은 추론이 끝나지 않는다: 바로 답하게 한다
             self.think_skipped += 1
@@ -1520,7 +1571,7 @@ class _CountedClient:
                     self.overthink[model] = self.overthink.get(model, 0) + 1
                 raise
             except ModelServerError:
-                if attempt >= SERVER_RETRIES or (self.cancelled is not None and self.cancelled()):
+                if stage=='summary' or attempt >= SERVER_RETRIES or (self.cancelled is not None and self.cancelled()):
                     raise
                 self.metrics.stages[stage]['server_retries'] += 1
                 self.server_retries += 1
@@ -2233,11 +2284,31 @@ class TranslationService:
                     if origin in review: review.add(copy)
                 if pairs:
                     checkpoint.save_batch(pairs,failures=failures,review=review);complete.update(pairs)
+            deferred=[]
+            metrics=client.metrics
             def save_accepted(pairs):
-                checkpoint.save_batch(pairs,memory=memory)
+                nonlocal known_terms
+                checkpoint.save_batch(pairs,memory=memory if len(memory.terms)!=known_terms else None,
+                                      failures=failures if any(i in failures for i,_ in pairs) else None,
+                                      review=review if any(i in review for i,_ in pairs) else None)
+                known_terms=len(memory.terms)
                 complete.update(pairs)
-            share(force=True)  # reconcile copies restored from a partial checkpoint before auditing
-            groups=_adaptive_groups([units[i] for i in unique],client.metrics)
+                if metrics.stage=='recovery':
+                    metrics.stages['recovery']['processed']+=len(pairs)
+                share(origins=[i for i,_ in pairs])
+                if progress:
+                    progress(len(complete),len(units))
+
+            history=_ForwardContext()
+            def context(first):
+                recent=history.recent(units,complete,first)
+                if lead_in and len(recent)<4:
+                    recent=lead_in[-(4-len(recent)):]+recent
+                return recent
+
+            activity=getattr(progress,'on_activity',None)
+            share(force=True)
+            groups=_adaptive_groups([units[i] for i in unique],metrics)
             for group in groups:
                 if cancelled and cancelled():
                     raise InterruptedError('Translation cancelled; progress is saved')
@@ -2245,41 +2316,50 @@ class TranslationService:
                 if not pending:
                     continue
                 items=[(idx,units[idx]) for idx in pending]
-                recent=_recent(units,complete,pending[0])
-                if lead_in and len(recent)<4:          # 파일 첫머리: 앞 파일 마지막 번역을 문맥으로
-                    recent=lead_in[-(4-len(recent)):]+recent
-                before=len(failures)
-                translated=_translate_batch(client,model,items,memory,target,style,
-                                            doc.selected,recent,maps,doc,cancelled=cancelled,
-                                            failures=failures if keep_failed else None,
-                                            review=review,save=save_accepted)
-                pairs=list(zip(pending,translated))
-                checkpoint.save_batch([(i,v) for i,v in pairs if complete.get(i)!=v],
-                                      memory=memory if len(memory.terms)!=known_terms else None,
-                                      failures=failures if len(failures)!=before else None,
-                                      review=review if review else None)
-                known_terms=len(memory.terms)
-                complete.update(pairs)
-                share(origins=pending)
-                # 줄거리 요약 주기는 문서에서 진행한 양으로 센다(재사용한 같은 문장 포함)
-                copies=[c for i in pending for c in copies_by_origin.get(i,())]
-                memory.since_rollup+=sum(len(units[idx].text) for idx in pending+copies)
-                if memory.since_rollup>=ROLLUP_EVERY and len(complete)<len(units):
+                if activity:
+                    activity('translate',len(items),0,metrics.stages['translate']['deferred'])
+                queued=len(deferred)
+                with metrics.batch(len(items),precise=precise):
+                    _translate_batch(client,model,items,memory,target,style,doc.selected,context(pending[0]),
+                                     maps,doc,cancelled=cancelled,defer=deferred,save=save_accepted)
+                if len(deferred)>queued:
+                    job=deferred[-1]
+                    if activity:
+                        activity(job.reason,len(job.items),0,metrics.stages['translate']['deferred'])
+                finished=[i for i in pending if i in complete]
+                copies=[c for i in finished for c in copies_by_origin.get(i,())]
+                memory.since_rollup+=sum(len(units[idx].text) for idx in finished+copies)
+                if memory.since_rollup>=ROLLUP_EVERY and group[-1]<len(unique)-1:
                     window=_story_window(units,complete,max(pending),memory.since_rollup)
-                    client.metrics.stage='summary'
+                    metrics.stage='summary'
+                    if activity:
+                        activity('summary',len(window),0,0)
                     update_rolling(client,model,memory,[(units[i].text,complete[i]) for i in window],
                                    cancelled=cancelled)
-                    client.metrics.stage='translate'
+                    metrics.stage='translate'
                     checkpoint.save_memory(memory)
-                if progress:
-                    progress(len(complete),len(units))
+            if deferred:
+                # Newly recovered rows must be visible to subsequent jobs.
+                history=_ForwardContext()
+                metrics.stage='recovery'
+                total=sum(len(job.items) for job in deferred)
+                def retry_activity(reason,size):
+                    if activity:
+                        activity(reason,size,metrics.batch_attempts+1,total-metrics.stages['recovery']['processed'])
+                for job in deferred:
+                    tell('recovery',metrics.stages['recovery']['processed'],total)
+                    with metrics.batch(len(job.items),recovery=True):
+                        _translate_batch(client,model,job.items,memory,target,style,doc.selected,
+                                         context(job.items[0][0]),maps,doc,cancelled=cancelled,
+                                         failures=failures if keep_failed else None,review=review,
+                                         recover=job,save=save_accepted,activity=retry_activity)
             if cancelled and cancelled():
                 raise InterruptedError('Translation cancelled; progress is saved')
             # 최종 검수: 원문과 줄 단위로 대조해 문제가 있는 줄만 반려하고 사유를 붙여 한 번 더 번역한다.
             # 다시 번역한 결과도 검수를 통과해야 채택하고, 아니면 기존 번역을 두고 보고서에 남긴다.
             median=_length_median(units,complete,failures) if memory.target else None
             issues=_audit(units,complete,memory,failures,skip=alias,median=median) if memory.target else {}
-            # 본 번역에서 재시도·분할·단일 요청을 모두 거치고도 검증에 걸려 '검토 필요'로 받은 줄. 남은 원어 조각
+            # 보류 복구 뒤에도 검증에 걸려 '검토 필요'로 받은 줄. 남은 원어 조각
             # 때문이면 검수에서 추론 없이 또 물어도 같은 단계를 되풀이할 뿐이라(실측: 줄마다 요청 3번) 추론
             # 재번역과 조각 복구(_repair_leftovers)에 맡긴다. 이름 표기·길이 같은 다른 사유는 예전처럼 다시 묻는다.
             exhausted=set(review)
@@ -2344,7 +2424,7 @@ class TranslationService:
                                                 _recent(units,complete,pending[0]),maps,doc,
                                                 cancelled=cancelled,failures=None,review=set(),think=False,
                                                 notes={idx:issues[idx] for idx in pending})
-                except ValueError:
+                except (ValueError,TimeoutError):
                     continue
                 complete.update(zip(pending,translated))
                 settle(pending,before)
@@ -2379,7 +2459,7 @@ class TranslationService:
                                                 style,doc.selected,_recent(units,complete,pending[0]),maps,doc,
                                                 cancelled=cancelled,failures=None,review=set(),think=False,
                                                 notes={idx:broken[idx] for idx in pending})
-                except ValueError:
+                except (ValueError,TimeoutError):
                     continue
                 complete.update(zip(pending,translated))
                 checkpoint.save_units(list(zip(pending,translated)))
@@ -2472,7 +2552,6 @@ class TranslationService:
         """번역을 마친 결과의 용어를 고친다. 바뀐 용어가 들어간 구간만, 그 용어를 강제한 채 다시 번역해
         결과 파일을 고쳐 쓴다(조사·어순도 모델이 다시 맞춘다). 나머지 구간은 그대로 둔다.
         changes: {원문 용어: 새 번역}. 고친 결과(Result, revised=다시 번역한 구간 수)를 돌려준다."""
-        import copy
         state=result.revision
         if state is None:
             raise ValueError('This translation can no longer be revised; translate it again with the glossary')
@@ -2983,6 +3062,7 @@ class TranslationService:
                 def file_progress(n,_t,base=base):
                     report(base+n)
                 file_progress.on_generation=getattr(progress,'on_generation',None)
+                file_progress.on_activity=getattr(progress,'on_activity',None)
                 result=self.translate_file(path,output_path=dest,cancelled=cancelled,shared=shared,
                                            progress=file_progress,**file_options)
                 if job:
