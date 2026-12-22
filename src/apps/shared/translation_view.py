@@ -138,11 +138,11 @@ def build(parent,w,toolbar=None):
     _check(options,'실패한 구간은 원문 유지',w.translation_keep_failed,
            '끝까지 검증을 통과하지 못한 줄만 원문으로 두고 계속합니다. 완료 후 줄 번호를 알려 줍니다.')
     _check(options,'정밀 모드 (느림)',w.translation_precise,
-           '추론(thinking)을 지원하는 모델에서 모든 줄의 관용구·뉘앙스를 더 검토합니다. 끄더라도 최종 검수에 걸린 '
-           '줄은 추론으로 다시 번역합니다.')
+           '추론(thinking)을 지원하는 모델에서 모든 줄의 관용구·뉘앙스를 더 검토합니다. 끄면 일반 교정 후에도 남은 '
+           '문제 중 일부만 추론으로 다시 번역합니다.')
     _check(options,'[지문]도 번역',w.translation_stage,'대본의 [괄호 지문] 줄도 번역합니다.')
     _check(options,'번역 후 AI 용어 검토 자동 진행 (느림)',w.translation_auto_term_review,
-           '번역을 시작하기 전에 정한 용어(인명·지명 등)를 원문과 함께 추론(thinking) 모드로 검토해 고친 뒤 번역하고, '
+           '번역을 시작하기 전에 정한 용어(인명·지명 등)를 원문과 함께 검토하고 불확실한 항목만 추론해 고친 뒤 번역하고, '
            '번역 중 새로 생긴 용어는 끝난 뒤 검토해 그 용어가 든 줄만 다시 번역합니다. 바꾼 용어는 [용어 사전 수정] 탭에 '
            '"적용됨"으로 표시됩니다.')
     glossary=folds.add(advanced,'glossary','고정 용어집').body

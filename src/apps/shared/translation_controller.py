@@ -674,7 +674,7 @@ class TranslationController:
     def _generation_progress(self,channel,seconds,rate,requests,detail=""):
         label='추론 중' if channel=='thinking' else '답변 생성 중'
         self.services.events.emit('runtime.progress',{'service':'translator',
-            'message':(detail+' · ' if detail else '')+'%s · 이번 요청 %d초 · %.1f자/초 · HTTP 요청 %d회'%(label,seconds,rate,requests)})
+            'message':(detail+' · ' if detail else '')+'%s · 이번 요청 %d초 · %.1f자/초 · 누적 HTTP 요청 %d회'%(label,seconds,rate,requests)})
 
     def _unresolved_terms(self):
         statuses=getattr(self.services.translator,'last_review_status',{})

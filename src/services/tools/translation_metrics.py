@@ -15,6 +15,10 @@ MIN_GENERATION_SECONDS = 60
 RECOVERY_MAX_SECONDS = 300
 RECOVERY_SECONDS_PER_ROW = 12
 HTTP_ATTEMPTS = 4
+AUDIT_REASONING_SECONDS = 16
+AUDIT_REASONING_CHARS = 3200
+UNREQUESTED_SECONDS = 8
+UNREQUESTED_CHARS = 1600
 
 
 class RequestStats(dict):
@@ -58,6 +62,15 @@ class RequestStats(dict):
             ceiling = LONG_GENERATION_SECONDS if (predict or 0) > 6144 else GENERATION_SECONDS
             expected = (predict or 0) * self.seconds_per_token
             self.generation_limit = min(ceiling, max(MIN_GENERATION_SECONDS, expected*3)) if expected else ceiling
+        if channel == 'thinking' and not self.get('answer_chars'):
+            requested = self.get('think_enabled', False)
+            if self.stage in ('audit', 'audit_think', 'repair', 'verify'):
+                seconds = AUDIT_REASONING_SECONDS if requested else UNREQUESTED_SECONDS
+                chars = AUDIT_REASONING_CHARS if requested else UNREQUESTED_CHARS
+                if now-self.first_chunk >= seconds or self.get('thinking_chars',0) >= chars:
+                    self['reasoning_stop'] = True
+                    self.metrics.stages[self.stage]['reasoning_stops'] += 1
+                    return True
         if self.metrics.on_progress and now - self.last_tick >= 2:
             elapsed = now - self.started
             chars = self.get('thinking_chars',0) + self.get('answer_chars',0)
@@ -69,6 +82,10 @@ class RequestStats(dict):
     def finish(self, error=None):
         row = self.metrics.stages[self.stage]
         row['attempts'] += 1
+        if self.get('thinking_chars'):
+            row['reasoning_responses'] += 1
+            if not self.get('think_enabled'):
+                row['unexpected_reasoning'] += 1
         row['seconds'] += monotonic() - self.started
         if error:
             row[type(error).__name__] += 1

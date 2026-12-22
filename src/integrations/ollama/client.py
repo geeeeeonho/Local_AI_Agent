@@ -91,6 +91,8 @@ class OllamaClient:
                 parsed.fragment or parsed.port is None):
             raise ValueError('use a literal IPv4 loopback HTTP endpoint with an explicit port')
         self.base_url, self.port, self.timeout = base_url, parsed.port, timeout
+        self._no_think = set()
+        self._no_disable = set()
         self.opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
     def _request(self, path, payload=None, method=None):
@@ -170,6 +172,10 @@ class OllamaClient:
     def remove(self, name: str):
         self._json('/api/delete', {'model': model_name(name)}, 'DELETE', empty=True)
 
+    def can_think(self, name):
+        model = local_model_name(name)
+        return model not in self._no_think and model not in self._no_disable
+
     def chat(self, name: str, messages: list[dict], *, temperature: float = 0.2,
              format=None, think=False, num_ctx=None, num_predict=None, cancelled=None,
              keep_alive=None, stats=None, seed=None) -> str:
@@ -178,7 +184,7 @@ class OllamaClient:
         스트리밍으로 받으므로 소켓 제한 시간은 "전체 생성 시간"이 아니라 "토큰 사이 대기"에만
         적용된다. 느린 CPU·대형 모델도 생성이 이어지는 한 끊기지 않으며, 토큰 사이마다 취소를
         확인한다. ``think=False``는 추론 모델의 <think> 출력을 끈다. 이 옵션이나 ``format``을
-        모르는 구버전 Ollama가 거부하면 한 번만 해당 옵션 없이 다시 요청한다.
+        모르는 구버전 Ollama가 거부하면 추론을 먼저 끄고, 끄기도 거부할 때만 추론 옵션을 뺀다.
         ``stats``(dict)를 주면 첫 글자까지 걸린 초(ttft_s)와 Ollama가 마지막 줄에 알려 준 시간·토큰 수
         (total_duration, load_duration, prompt_eval_count/duration, eval_count/duration, 나노초)를 채운다.
         ``seed``를 주면 샘플링을 고정한다(같은 입력·설정이면 같은 답: 모델 비교 실험용).
@@ -196,24 +202,30 @@ class OllamaClient:
             payload['keep_alive'] = keep_alive
         if format is not None and not getattr(self, '_no_format', False):
             payload['format'] = format
-        if think is not None and not getattr(self, '_no_think', False):
-            payload['think'] = bool(think)
-        try:
-            return self._chat_stream(payload, cancelled, stats)
-        except ModelServerError:
-            raise
-        except RuntimeError as exc:
-            detail = str(exc).lower()
-            retry = False
-            if 'think' in payload and 'think' in detail:
-                self._no_think, retry = True, True
-                payload.pop('think')
-            if 'format' in payload and ('format' in detail or 'schema' in detail):
-                self._no_format, retry = True, True
-                payload.pop('format')
-            if not retry:
+        model = payload['model']
+        if think is not None and model not in self._no_disable:
+            payload['think'] = bool(think) and model not in self._no_think
+        # Every rejection removes an option or downgrades True to False.
+        # Omitting think can enable a model's default reasoning.
+        while True:
+            try:
+                return self._chat_stream(payload, cancelled, stats)
+            except ModelServerError:
                 raise
-            return self._chat_stream(payload, cancelled, stats)
+            except RuntimeError as exc:
+                detail = str(exc).lower()
+                if 'think' in payload and 'think' in detail:
+                    if payload['think']:
+                        self._no_think.add(model)
+                        payload['think'] = False
+                    else:
+                        self._no_disable.add(model)
+                        payload.pop('think')
+                elif 'format' in payload and ('format' in detail or 'schema' in detail):
+                    self._no_format = True
+                    payload.pop('format')
+                else:
+                    raise
 
     def _chat_stream(self, payload, cancelled, stats=None):
         self._aborted = False
@@ -223,6 +235,7 @@ class OllamaClient:
         checked = dict.fromkeys(tails, 0)
         if hasattr(stats, 'begin_http'):
             stats.begin_http()
+            stats['think_enabled'] = bool(payload.get('think'))
         started = time.monotonic()
         remaining = getattr(stats, 'read_timeout', None)
         timeout = min(self.timeout, remaining()) if remaining else self.timeout
