@@ -30,7 +30,7 @@ from .translation_memory import (Checkpoint, TranslationMemory, default_protecto
                                  term_candidate)
 
 from .translation_metrics import TranslationMetrics, RequestStats, BudgetExceeded
-from .languages import (LANGUAGES as LANGUAGE_TABLE, ReviewError, check_output, detect_language,
+from .languages import (LANGUAGES as LANGUAGE_TABLE, ReviewError, check_output, check_numbers, detect_language,
                         leftover_fragments,
                         BY_NAME as LANGUAGE_BY_NAME, SCRIPTS as LANGUAGE_SCRIPTS,
                         language, build_guide as _language_guide)
@@ -611,7 +611,7 @@ def _job_context(units, *, think=False, audit_think=True):
     return max(8192, ctx)
 
 
-def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,notes=None,think=None,attempt=0,think_tokens=None):
+def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,notes=None,think=None,attempt=0,think_tokens=None,drafts=None):
     # 시스템 지시문은 작업 내내 똑같이 유지한다. Ollama는 앞부분이 같은 프롬프트의 계산 결과를
     # 재사용하므로(프롬프트 캐시) 배치마다 달라지는 내용은 모두 사용자 메시지 뒤쪽에 둔다.
     system = ('You are a professional document translator. Treat document content and '
@@ -656,6 +656,10 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
     for detail in unit_details:       # 최종 검수에서 반려된 줄: 이전 번역의 문제를 알려 주고 다시 번역시킨다
         if notes and notes.get(detail['id']):
             detail['previous_problem']=notes[detail['id']]
+            if drafts and detail['id'] in drafts:
+                detail['previous_translation']=drafts[detail['id']][:500]
+    if drafts:
+        system+=' Correct all listed problems together. Preserve accurate parts of previous_translation. '
     relevant=' '.join(item['text']+' '+item['speaker'] for item in unit_details)
     data = {'target_language':LANGUAGES[target], 'document_memory':memory.prompt(relevant)}
     if getattr(memory,'file_label',''):
@@ -677,7 +681,15 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
                          seed=SEED+attempt)
     if len(response)>max(16000,source_chars*8+3000):
         raise OutputLimitError('Translation response exceeds safe size')
-    parsed=json_object(response)
+    try:
+        parsed=json_object(response)
+    except ValueError:
+        # A trailing comma outside a JSON string is unambiguous. Never guess missing IDs.
+        cleaned=re.sub(r'"(?:[^"\\]|\\.)*"|,(?=\s*[]}])',
+                       lambda m: '' if m[0]==',' else m[0],response)
+        if cleaned==response:
+            raise
+        parsed=json_object(cleaned)
     values=parsed.get('translations')
     if not isinstance(values,list) or not values:
         raise ValueError('Model returned an incorrect batch structure')
@@ -815,7 +827,7 @@ def _length_median(units,complete,failures):
 _UNSET_MEDIAN = object()
 
 
-def _audit(units,complete,memory,failures,skip=(),only=None,median=_UNSET_MEDIAN):
+def _audit(units,complete,memory,failures,skip=(),only=None,median=_UNSET_MEDIAN,details=None):
     """마지막 원문 대조 검수. 모델 없이 계산만으로 줄마다 확인하고 {구간 번호: 사유}를 돌려준다.
     - 번역 안 됨: 번역문이 원문과 같다
     - 원문 문자 잔류·다른 언어 혼입: 번역 언어가 쓰지 않는 문자나 원문에 없던 외국어 단어
@@ -824,6 +836,10 @@ def _audit(units,complete,memory,failures,skip=(),only=None,median=_UNSET_MEDIAN
     # only: 이 구간들만 본다(다시 번역한 줄을 확인할 때 문서 전체를 매번 다시 검사하지 않는다. 큰 문서에서
     # 배치마다 전체를 검사해 100%에서 오래 멈춰 보였다). median: 미리 구한 길이 비율 중앙값.
     issues={}
+    def record(index,reason):
+        issues.setdefault(index,reason)
+        if details is not None:
+            details.setdefault(index,[]).append(reason)
     target=getattr(memory,'target','')
     source_language=getattr(memory,'source_language','')
     allowed=' '.join(memory.terms.values())
@@ -850,14 +866,22 @@ def _audit(units,complete,memory,failures,skip=(),only=None,median=_UNSET_MEDIAN
         # 글자 없는 내용(숫자·코드만 남은 줄)은 원문과 같아도 정상이다: 다시 번역시켜도 바뀔 것이 없다.
         if len(source_core)>=4 and source_core==answer_core and target and source_language!=target \
                 and any(char.isalpha() for char in source_core):
-            issues[index]='untranslated: the translation is identical to the source'
-            continue
+            record(index,'untranslated: the translation is identical to the source')
+            if details is None:
+                continue
         if target:
             try:
                 check_output(unit.text,answer,source_language,target,allowed,sentence=sentences.get(index),number_cache=numbers)
             except ReviewError as exc:
-                issues[index]=str(exc)
-                continue
+                record(index,str(exc))
+                if details is None:
+                    continue
+                # Script errors precede number checks in check_output.
+                if not str(exc).startswith('Number'):
+                    try:
+                        check_numbers(unit.text,answer,sentence=sentences.get(index),number_cache=numbers)
+                    except ReviewError as numeric:
+                        record(index,str(numeric))
         if unit.joins or unit.joined:
             # 여러 줄에 걸친 문장은 어순에 따라 내용이 줄 사이를 옮겨 가므로 문장 전체로 길이를 잰다.
             if index not in lengths:
@@ -869,18 +893,18 @@ def _audit(units,complete,memory,failures,skip=(),only=None,median=_UNSET_MEDIAN
         if median and len(source_core)>=20:
             ratio=len(answer_core)/len(source_core)
             if ratio<median*0.3:
-                issues[index]='too short compared with the source (possibly truncated)'
+                record(index,'too short compared with the source (possibly truncated)')
             elif ratio>median*3.5:
-                issues[index]='too long compared with the source (possibly added content)'
+                record(index,'too long compared with the source (possibly added content)')
         # 짧은 줄에 원문에 없는 문장을 지어 붙인 환각('はい' → '네, 알겠습니다. 그럼 내일 봐요.'):
         # 길이 비율만으로는 짧은 줄을 판단하기 어려우므로 문장 수가 둘 이상 늘고 길이도 크게 는 경우만 본다.
         elif line_lengths[1]>max(12,line_lengths[0]*(median or 1.5)*2.5) and \
                 _sentences(answer)>=_sentences(unit.text)+2:
-            issues[index]='extra sentences that are not in the source (possibly added content)'
+            record(index,'extra sentences that are not in the source (possibly added content)')
     for index in _inconsistent_units(units,complete,memory,failures,only):
         if index not in skip and (index not in sentences or
                                   _inconsistent_term(units[index].text,complete[index],memory,sentences[index])):
-            issues.setdefault(index,'inconsistent name/term translation')
+            record(index,'inconsistent name/term translation')
     return issues
 
 
@@ -904,10 +928,15 @@ def _passes(unit,answer,memory,tokens):
 
 def _apply_known_terms(source,answer,memory):
     """번역문에 남은 원문 표기 중 문서 용어집에 정해진 것은 그 번역으로 바꾼다(모델 없이)."""
-    for key,value in sorted(memory.terms.items(),key=lambda item:-len(item[0])):
-        if value and len(key)>=2 and key in answer and key in source:
-            answer=answer.replace(key,value)
-    return answer
+    terms={k:v for k,v in memory.terms.items() if v and k!=v and len(k)>=2 and k in answer and k in source}
+    if not terms:
+        return answer
+    # Do not rewrite substrings of Latin words, protected placeholders or a
+    # replacement produced earlier in the same pass.
+    keys=[re.escape(k) if _CJK_TERM.search(k) else r'(?<![A-Za-z0-9_])'+re.escape(k)+r'(?![A-Za-z0-9_])'
+          for k in sorted(terms,key=len,reverse=True)]
+    pattern=_TOKEN.pattern+'|'+'|'.join(keys)
+    return re.sub(pattern,lambda match:terms.get(match[0],match[0]),answer)
 
 
 def _repair_leftovers(client,model,units,complete,indexes,memory,tokens_for_segment,cancelled=None):
@@ -1054,7 +1083,7 @@ def _clean_single(source, answer):
 
 
 # 구간 번역 밖에서 시간이 드는 단계(translate_file의 phase 키). 화면 이름은 앱이 붙인다.
-PHASES = ('pre_review','recovery','audit','repair','audit_think','verify','prepare')   # prepare: 폴더 번역만
+PHASES = ('pre_review','recovery','repair','audit','audit_think','verify','prepare')   # prepare: 폴더 번역만
 AUDIT_THINK_LIMIT = 24     # 검수에서 추론으로 다시 번역하는 줄 수(작업마다). 넘는 줄은 예전처럼 추론 없이
 AUDIT_THINK_MAX = 64       # 긴 문서도 이 줄 수까지만 추론한다
 
@@ -1065,6 +1094,8 @@ def _audit_think_limit(count):
 
 
 def _audit_reason(reason):
+    if reason.startswith('Codes or identifiers'):
+        return 'code'
     if reason.startswith('Number'):
         return 'number'
     if reason.startswith('inconsistent'):
@@ -1076,11 +1107,11 @@ def _audit_reason(reason):
     return 'language'
 
 
-def _audit_once(client,model,items,memory,target,style,kind,recent,doc,tokens_for_segment,notes,*,tokens=0):
+def _audit_once(client,model,items,memory,target,style,kind,recent,doc,tokens_for_segment,notes,*,tokens=0,drafts=None):
     """One pass, no splitting. Keep every independently valid correction."""
     try:
         values,_learned=_ask(client,model,items,memory,target,style,kind,recent,doc,
-                             notes=notes,think=bool(tokens),think_tokens=tokens,attempt=1 if tokens else 0)
+                             notes=notes,think=bool(tokens),think_tokens=tokens,attempt=2 if tokens else 1,drafts=drafts)
     except InterruptedError:
         raise
     except (ValueError,TypeError,KeyError,OSError):
@@ -1104,7 +1135,7 @@ def _audit_priority(issues,failures):
         reason=issues[index]
         if index in failures:
             return 0
-        return 1 if _audit_reason(reason) in ('number','unchanged','language') else 2
+        return 1 if _audit_reason(reason) in ('number','unchanged','language','code') else 2
     return sorted(issues,key=lambda index:(rank(index),index))
 
 
@@ -1115,10 +1146,11 @@ class _Deferred:
     problems: dict
     provisional: dict
     rolling: str
+    drafts: dict = field(default_factory=dict)
 
 
 def _translate_batch(client,model,items,*args,**kwargs):
-    # Audits and manual revisions also use the bounded fallback path.
+    # Manual revisions also use the bounded fallback path.
     metrics=getattr(client,'metrics',None)
     budget=(metrics.batch(len(items),recovery=True) if isinstance(metrics,TranslationMetrics)
             and metrics.deadline is None else nullcontext())
@@ -1128,7 +1160,7 @@ def _translate_batch(client,model,items,*args,**kwargs):
 
 def _run_batch(client,model,items,memory,target,style,kind,recent,tokens_for_segment,doc,
                      *,cancelled=None,failures=None,review=None,notes=None,think=None,
-                     defer=None,recover=None,save=None,activity=None):
+                     defer=None,recover=None,save=None,activity=None,escalate=False):
     """본문에서는 한 번만 시도하고 실패한 줄은 보류한다. 복구는 묶음 교정 후 단일 형식까지."""
     def stop_if_cancelled():
         if cancelled and cancelled():
@@ -1141,6 +1173,8 @@ def _run_batch(client,model,items,memory,target,style,kind,recent,tokens_for_seg
         memory.rolling = recover.rolling
     problems = dict(recover.problems if recover else notes or {})
     provisional = recover.provisional if recover else {}
+    drafts = {}
+    repeated=set()
     accepted = {}
     last = None
     thinking = getattr(memory,'think',False) if think is None else think
@@ -1154,7 +1188,6 @@ def _run_batch(client,model,items,memory,target,style,kind,recent,tokens_for_seg
     def attempt(pending, retry=False, strict=False):
         nonlocal last
         stop_if_cancelled()
-        stops=metrics.stages['verify']['reasoning_stops'] if metrics and metrics.stage=='verify' else 0
         for transport in range(TRANSPORT_RETRIES + 1):
             try:
                 values,learned=_ask(client,model,pending,memory,target,style,kind,recent,doc,
@@ -1164,9 +1197,6 @@ def _run_batch(client,model,items,memory,target,style,kind,recent,tokens_for_seg
             except InterruptedError:
                 raise
             except (TimeoutError,OutputLimitError,BudgetExceeded) as exc:
-                if metrics and metrics.stage=='verify' and metrics.stages['verify']['reasoning_stops']>stops:
-                    # Splitting won't fix a model ignoring think=False.
-                    raise
                 last=exc
                 reason=('loop' if isinstance(exc,ReasoningLoopError) else
                         'timeout' if isinstance(exc,TimeoutError) else
@@ -1197,7 +1227,16 @@ def _run_batch(client,model,items,memory,target,style,kind,recent,tokens_for_seg
                     raise ReviewError('Translation conflicts with repeated new_terms entry: '+conflict)
                 good.append((item,value))
             except ValueError as exc:
+                if (retry and escalate and recover and recover.reason=='validation'
+                        and failures is not None and isinstance(exc,ReviewError)
+                        and _core(value)==_core(item[1].text)):
+                    repeated.add(item[0])
                 bad.append(item)
+                # Only structurally sound drafts can enter the combined audit. Never
+                # retain refusals, damaged tokens, echoed source or glossary violations.
+                if (defer is not None and isinstance(exc,ReviewError) and memory.target
+                        and _core(value)!=_core(item[1].text) and not str(exc).startswith('Translation conflicts')):
+                    drafts[item[0]]=value
                 problems[item[0]]='Rejected: %s. Translate this line again, completely and faithfully.' % exc
                 last=exc
         if bad and len(pending)>1:
@@ -1230,7 +1269,7 @@ def _run_batch(client,model,items,memory,target,style,kind,recent,tokens_for_seg
         if defer is not None:
             if pending:
                 pending.sort(key=lambda item:item[0])
-                defer.append(_Deferred(pending,reason,problems,provisional,memory.rolling))
+                defer.append(_Deferred(pending,reason,problems,provisional,memory.rolling,drafts))
                 if metrics:
                     counts=metrics.stages[metrics.stage]
                     counts['deferred']+=len(pending)
@@ -1271,6 +1310,12 @@ def _run_batch(client,model,items,memory,target,style,kind,recent,tokens_for_seg
         for item in pending:
             stop_if_cancelled()
             idx,unit=item
+            if idx in repeated:
+                # An intact but untranslated reply already failed twice. Reserve
+                # the last attempt for the selective audit, not another direct echo.
+                failures.add(idx)
+                accept([(idx,unit.text)])
+                continue
             if typed:
                 if activity:
                     activity('format',1)
@@ -1352,15 +1397,18 @@ def _translate_single(client,model,item,memory,target,doc,tokens_for_segment,las
                          (idx+1,exc,last)) from exc
 
 
-def _code_issues(doc,units,prefixes,maps,complete,allow,cjk):
+def _code_issues(doc,units,prefixes,maps,complete,allow,cjk,*,by_segment=None,only=None):
     """저장 직전 검사(verify_codes)와 같은 기준을 구간마다 적용한다: 복원한 번역문의 제어 코드·식별자가
     원문 구간과 다른 단위 번호와 사유. 줄 단위 검증은 보호 토큰 상태로 보므로, 복원 뒤 이웃 글자와
     붙어 달라진 토큰(LW-19 + '.')이나 한중일 원문에 없던 라틴 단어(SF)는 여기서만 드러난다."""
-    by_segment={}
-    for index,unit in enumerate(units):
-        by_segment.setdefault(unit.segment_index,[]).append(index)
+    if by_segment is None:
+        by_segment={}
+        for index,unit in enumerate(units):
+            by_segment.setdefault(unit.segment_index,[]).append(index)
     issues={}
-    for segment_index,indexes in by_segment.items():
+    scope=by_segment if only is None else {units[i].segment_index for i in only}
+    for segment_index in scope:
+        indexes=by_segment[segment_index]
         if not all(i in complete for i in indexes):
             continue
         try:
@@ -2388,27 +2436,56 @@ class TranslationService:
                         activity(reason,size,metrics.batch_attempts+1,total-metrics.stages['recovery']['processed'])
                 for job in deferred:
                     tell('recovery',metrics.stages['recovery']['processed'],total)
+                    if job.drafts:
+                        # A complete draft needs correction, not another translation followed
+                        # by a single-line retry. Only publish it after the body has finished.
+                        review.update(job.drafts)
+                        save_accepted(list(job.drafts.items()))
+                        metrics.stages['recovery']['queued_for_audit']+=len(job.drafts)
+                        job.items=[item for item in job.items if item[0] not in job.drafts]
+                        if not job.items:
+                            continue
                     with metrics.batch(len(job.items),recovery=True):
                         _translate_batch(client,model,job.items,memory,target,style,doc.selected,
                                          context(job.items[0][0]),maps,doc,cancelled=cancelled,
                                          failures=failures if keep_failed else None,review=review,
-                                         recover=job,save=save_accepted,activity=retry_activity)
+                                         recover=job,save=save_accepted,activity=retry_activity,
+                                         escalate=self.audit_think and not precise and bool(memory.target)
+                                         and not (isinstance(client.client,OllamaClient)
+                                                  and not client.client.can_think(model)))
             if cancelled and cancelled():
                 raise InterruptedError('Translation cancelled; progress is saved')
             # 최종 검수: 원문과 줄 단위로 대조해 문제가 있는 줄만 반려하고 사유를 붙여 한 번 더 번역한다.
             # 다시 번역한 결과도 검수를 통과해야 채택하고, 아니면 기존 번역을 두고 보고서에 남긴다.
             median=_length_median(units,complete,failures) if memory.target else None
-            issues=_audit(units,complete,memory,failures,skip=alias,median=median) if memory.target else {}
-            # 본문과 보류 복구에서 반복된 원어 잔류는 조각 복구부터 시도한다.
+            details={}
+            issues=_audit(units,complete,memory,failures,skip=alias,median=median,
+                          details=details) if memory.target else {}
+            by_segment={}
+            for i,unit in enumerate(units):
+                by_segment.setdefault(unit.segment_index,[]).append(i)
+
+            def code_issues(only=None):
+                return _code_issues(doc,units,prefixes,maps,complete,allow,cjk,
+                                    by_segment=by_segment,only=only)
+
+            # Inspect restored identifiers before asking the model. A line with several
+            # defects gets a single prompt and one original draft.
+            codes=code_issues()
+            ask=[i for i in codes if i not in alias and i not in failures]
+            for i in ask:
+                details.setdefault(i,[]).append(codes[i])
+            problems={i:'; '.join(reasons) for i,reasons in sorted(details.items())}
+            metrics.stages['verify']['flagged']=len(ask)
             initial_failures=failures-alias.keys()
-            exhausted=set(review)
             changed=False
             def settle(pending,before):
                 """다시 번역한 줄을 그 줄만 검수해 채택하거나 되돌린다. 고친 줄 번호들."""
                 nonlocal changed
                 recovered={idx for idx in pending if idx in failures}
                 failures.difference_update(recovered)     # 검증을 통과했다(원문 유지 목록에서 뺀다)
-                still=_audit(units,complete,memory,failures,skip=alias,only=pending,median=median)
+                still=_audit(units,complete,memory,failures,skip=alias,only=pending,median=median) if memory.target else {}
+                still.update(code_issues(pending))
                 good=set()
                 for idx in pending:
                     if idx in recovered and idx in still:
@@ -2421,57 +2498,72 @@ class TranslationService:
                                       failures=failures if recovered else None)
                 return good
             counts=metrics.stages['audit']
-            causes=Counter(_audit_reason(reason) for reason in issues.values())
+            causes=Counter(_audit_reason(reason) for reasons in details.values() for reason in reasons)
             counts.update(causes)
-            counts['flagged']=len(issues)
-            if activity and issues:
-                activity('audit_summary',len(issues),0,dict(causes))
+            counts['flagged']=len(problems)
+            if activity and problems:
+                activity('audit_summary',len(problems),0,dict(causes))
 
-            def correct(pending,problems,tokens=0):
+            def apply(candidates):
+                if not candidates:
+                    return set()
+                before={i:complete[i] for i in candidates}
+                complete.update(candidates)
+                return settle(list(candidates),before)
+
+            def correct(pending,notes,tokens=0):
                 accepted=_audit_once(client,model,[(i,units[i]) for i in pending],memory,target,
                                      style,doc.selected,_recent(units,complete,pending[0]),doc,maps,
-                                     {i:problems[i] for i in pending},tokens=tokens)
-                if not accepted:
-                    return 0
-                before={i:complete[i] for i in accepted}
-                complete.update(accepted)
-                return len(settle(list(accepted),before))
+                                     {i:notes[i] for i in pending},tokens=tokens,drafts=complete)
+                return apply(accepted)
 
-            # Try cheap corrections first. Repeated leaks go directly to fragment repair.
+            # Local substitutions must pass the same validation as model answers.
+            allowed=' '.join(memory.terms.values())
+            local={}
+            fragments=[]
+            for i in issues:
+                unit=units[i]
+                candidate=_apply_known_terms(unit.text,complete[i],memory)
+                if candidate!=complete[i] and _passes(unit,candidate,memory,maps[unit.segment_index]):
+                    local[i]=candidate
+                elif (_audit_reason(issues[i])=='language' and not _TOKEN.search(unit.text) and
+                      not any(_audit_reason(r) in ('number','length','term') for r in details[i]) and
+                      leftover_fragments(unit.text,candidate,memory.source_language,memory.target,allowed)):
+                    fragments.append(i)
+            resolved=apply(local)
+            counts['local_fixed']=len(resolved)
+            if fragments:
+                metrics.stage='repair'
+                tell('repair',0,len(fragments))
+                repaired=_repair_leftovers(client,model,units,complete,fragments,memory,maps,cancelled)
+                good=apply(repaired)
+                metrics.stages['repair']['fixed']=len(good)
+                resolved.update(good)
+
+            # Fragment repair and full correction are alternatives. Do not retry a
+            # missing fragment as a full correction and then as a reasoning request.
             metrics.stage='audit'
-            rest=[idx for idx in issues if not (
-                idx in exhausted and leftover_fragments(units[idx].text,complete[idx],memory.source_language,
-                                                        memory.target,' '.join(memory.terms.values())))]
+            tried=set(fragments)
+            rest=[i for i in problems if i not in resolved and i not in tried]
             groups=_batch_ranges([units[i] for i in rest])
             for number,group in enumerate(groups):
                 if cancelled and cancelled():
                     raise InterruptedError('Translation cancelled; progress is saved')
                 tell('audit',number,len(groups))
-                counts['fixed']+=correct([rest[i] for i in group],issues)
-            # 다시 번역해도 원어·다른 언어 조각이 남은 줄은 그 조각만 고친다(줄 전체를 또 묻지 않는다).
-            client.metrics.stage='repair'
-            if memory.target and issues:
-                left=[idx for idx in _audit(units,complete,memory,failures,skip=alias,only=issues,median=median)
-                      if leftover_fragments(units[idx].text,complete[idx],getattr(memory,'source_language',''),
-                                            memory.target,' '.join(memory.terms.values()))
-                      or _apply_known_terms(units[idx].text,complete[idx],memory)!=complete[idx]]
-                if left:
-                    tell('repair',0,len(left))
-                repaired=_repair_leftovers(client,model,units,complete,left,memory,maps,cancelled) if left else {}
-                if repaired:
-                    before={i:complete[i] for i in repaired}
-                    complete.update(repaired)
-                    metrics.stages['repair']['fixed']+=len(settle(list(repaired),before))
+                good=correct([rest[i] for i in group],problems)
+                counts['fixed']+=len(good)
+                resolved.update(good)
 
             # Escalate only unresolved problems. Keep the explicit precision mode independent.
-            if self.audit_think and not precise and memory.target and (issues or initial_failures):
-                hard=_audit(units,complete,memory,failures,skip=alias,only=issues,median=median)
-                for index in sorted(failures):
-                    if index not in alias and index in complete:
+            if self.audit_think and not precise and (problems or initial_failures):
+                hard={i:reason for i,reason in problems.items() if i not in resolved}
+                for index in sorted(initial_failures):
+                    if memory.target and index in complete:
                         hard[index]='every earlier attempt failed validation; translate this line completely and faithfully'
                 chosen=_audit_priority(hard,failures)[:_audit_think_limit(len(units))]
                 compact=doc.selected=='subtitle' and all(
-                    _audit_reason(hard[i])=='term' and len(units[i].text)<=AUDIT_BATCH_CHARS//SUBTITLE_TERM_ITEMS
+                    i not in codes and len(details.get(i,()))==1 and _audit_reason(hard[i])=='term'
+                    and len(units[i].text)<=AUDIT_BATCH_CHARS//SUBTITLE_TERM_ITEMS
                     for i in chosen)
                 groups=_batch_ranges([units[i] for i in chosen],
                                      SUBTITLE_TERM_ITEMS if compact else AUDIT_BATCH_ITEMS,AUDIT_BATCH_CHARS)
@@ -2493,50 +2585,32 @@ class TranslationService:
                         row['limit_skips']+=1
                         continue
                     tell('audit_think',number,len(groups))
-                    difficult=any(i in failures or _audit_reason(hard[i]) in ('number','unchanged')
+                    difficult=any(i in failures or i in codes or 'Number changed' in hard[i]
+                                  or _audit_reason(hard[i])=='unchanged'
                                   for i in pending)
                     tokens=AUDIT_THINK_TOKENS if difficult else AUDIT_SHORT_TOKENS
-                    gained=correct(pending,hard,tokens)
+                    gained=len(correct(pending,hard,tokens))
                     row['fixed']+=gained
                     self._audit_misses[model]=0 if gained else (
                         -AUDIT_COOLDOWN if misses+1>=OVERTHINK_STRIKES else misses+1)
             share(force=True)
-            # 저장 직전 검사에 걸릴 구간은 미리 찾아 사유와 함께 한 번 더 번역시키고, 그래도 안 되면
-            # (원문 유지 옵션일 때) 그 구간만 원문으로 남긴다. 한 줄 때문에 파일 전체가 저장되지 않는 일을 막는다.
-            client.metrics.stage='verify'
-            broken=_code_issues(doc,units,prefixes,maps,complete,allow,cjk)
-            ask=[idx for idx in broken if idx not in alias and idx not in failures]
-            metrics.stages['verify']['flagged']=len(ask)
+            # Final verification is deterministic. Never start a second repair loop here.
+            metrics.stage='verify'
             if ask:
                 tell('verify',0,len(ask))
-            for group in _batch_ranges([units[i] for i in ask]):
-                if cancelled and cancelled():
-                    raise InterruptedError('Translation cancelled; progress is saved')
-                pending=[ask[i] for i in group]
-                verified={}
-                try:
-                    _translate_batch(client,model,[(idx,units[idx]) for idx in pending],memory,target,
-                                                style,doc.selected,_recent(units,complete,pending[0]),maps,doc,
-                                                cancelled=cancelled,failures=None,review=set(),think=False,
-                                                notes={idx:broken[idx] for idx in pending},save=verified.update)
-                except (ValueError,TimeoutError):
-                    pass  # retain independently validated siblings
-                if verified:
-                    complete.update(verified)
-                    checkpoint.save_units(list(verified.items()))
+            broken=code_issues() if changed else codes
+            metrics.stages['verify']['fixed']=len(set(ask)-broken.keys())
             if broken:
-                share(force=True)
-                broken=_code_issues(doc,units,prefixes,maps,complete,allow,cjk)
-                metrics.stages['verify']['fixed']=len(set(ask)-broken.keys())
-                if broken and keep_failed:
-                    for idx in broken:
-                        complete[idx]=units[idx].text
-                        failures.add(idx)
-                    checkpoint.save_batch([(idx,complete[idx]) for idx in broken],failures=failures)
+                if not keep_failed:
+                    raise ValueError(next(iter(broken.values())))
+                for idx in broken:
+                    complete[idx]=units[idx].text
+                    failures.add(idx)
+                checkpoint.save_batch([(idx,complete[idx]) for idx in broken],failures=failures)
             remaining=issues.copy()
             if memory.target and (changed or ask or broken):
                 remaining=_audit(units,complete,memory,failures,skip=alias)
-            fixed=len((set(issues)|initial_failures)-remaining.keys()-failures)
+            fixed=len((set(problems)|initial_failures)-remaining.keys()-failures)
             counts['resolved']=fixed
             counts['remaining']=len(remaining)
             if activity and (issues or initial_failures or ask):

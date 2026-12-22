@@ -13,7 +13,8 @@ def expected(i):
 
 
 class Replay:
-    def __init__(self, difficult=None):
+    def __init__(self, difficult=None, omit_once=False):
+        self.omit_once = omit_once
         self.difficult = difficult
         self.reasoned = []
         self.flags = []
@@ -48,14 +49,18 @@ class Replay:
                     for r in answer['translations']:
                         if r['id'] in self.difficult:
                             r['text']=r['text'].replace('사토','사또')
-                # One missing row on the first verification request.
-                if len(data['items'])==7 and data['items'][0]['id']==23:
+                # Original replay targets a separate seven-row verification batch.
+                # Also inject the same omission regardless of batch layout.
+                if self.omit_once and any(row['id']==29 for row in data['items']):
+                    self.omit_once=False
+                    answer['translations']=[r for r in answer['translations'] if r['id']!=29]
+                elif len(data['items'])==7 and data['items'][0]['id']==23:
                     answer['translations'].pop()
         chunks.append({'message':{'content':json.dumps(answer)},'done':True})
         return io.BytesIO(b''.join(json.dumps(x).encode()+b'\n' for x in chunks))
 
 
-def replay(tmp_path, monkeypatch, difficult=None):
+def replay(tmp_path, monkeypatch, difficult=None, *, omit_once=False):
     path = tmp_path/'news.srt'
     def cue(i):
         end = '、' if i < 22 and i%3 != 2 else '。'
@@ -72,7 +77,7 @@ def replay(tmp_path, monkeypatch, difficult=None):
     boundaries = (76,84,103,123,141,160,172)
     monkeypatch.setattr(tr,'_adaptive_groups',lambda *_:
                         [range(a,b) for a,b in zip(boundaries,boundaries[1:])])
-    server = Replay(difficult)
+    server = Replay(difficult,omit_once)
     phases = []
     result = _service(tmp_path,OllamaClient(opener=server)).translate_file(
         path,model='m:1',kind='subtitle',source_language='日本語',keep_failed=True,
@@ -84,14 +89,17 @@ def test_subtitle_replay(tmp_path,monkeypatch):
     result, server, phases = replay(tmp_path,monkeypatch)
     assert result.resumed_units==76 and result.count==172
     assert result.metrics['translate']['deferred']==1
-    assert result.metrics['recovery']['http_requests']==2
+    assert result.metrics['recovery'].get('http_requests',0)==0
+    assert result.metrics['recovery']['queued_for_audit']==1
+    assert result.metrics['verify']['fixed']==7
+    assert result.metrics['verify'].get('http_requests',0)==0
     assert ('verify',0,7) in phases and ('repair',0,1) in phases
-    assert result.metrics['audit']['term']==23 and result.audit_fixed==24
+    assert result.metrics['audit']['term']==23 and result.audit_fixed==31
     assert not result.kept_lines and not result.review_lines
     assert result.text.count('-->')==172
     assert result.revision['complete']=={i:expected(i) for i in range(172)}
     assert all(flag is False for flag in server.flags)
-    assert len(server.flags)==13
+    assert len(server.flags)==9
 
 
 def test_option_fallback_keeps_disable_explicit_and_is_per_model(monkeypatch):
@@ -183,15 +191,15 @@ def test_audit_activity_explains_causes_and_outcome():
 def test_only_remaining_name_needs_reasoning(tmp_path,monkeypatch):
     result,server,_=replay(tmp_path,monkeypatch,{22})
     assert server.reasoned==[([22],512+tr.AUDIT_SHORT_TOKENS)]
-    assert result.metrics['audit']['fixed']==22
+    assert result.metrics['audit']['fixed']==29
     assert result.metrics['audit_think']['fixed']==1
-    assert result.audit_fixed==24 and not result.kept_lines and not result.review_lines
+    assert result.audit_fixed==31 and not result.kept_lines and not result.review_lines
     assert result.revision['complete']=={i:expected(i) for i in range(172)}
 
 
 def test_all_short_name_corrections_can_still_escalate(tmp_path,monkeypatch):
     result,server,_=replay(tmp_path,monkeypatch,set(range(23)))
-    assert len(server.reasoned)==4 and len(server.flags)==17
+    assert len(server.reasoned)==4 and len(server.flags)==13
     assert result.metrics['audit_think']['fixed']==23
     assert result.revision['complete']=={i:expected(i) for i in range(172)}
 
@@ -205,3 +213,12 @@ def test_a_name_can_move_but_not_cover_two_mentions():
     assert not tr._audit(units,answer,memory,set())
     units[1]=Piece(1,'佐藤と行った。','',joined=1)
     assert set(tr._audit(units,answer,memory,set()))=={0}
+
+
+def test_missing_correction_is_retried_alone_even_if_thinking_is_refused(tmp_path,monkeypatch):
+    result,server,_=replay(tmp_path,monkeypatch,omit_once=True)
+    assert server.flags==[False]*9+[True,False]
+    assert result.metrics['audit_think']['fixed']==1
+    assert result.metrics['verify']['fixed']==7
+    assert result.revision['complete']=={i:expected(i) for i in range(172)}
+    assert not result.review_lines and not result.kept_lines

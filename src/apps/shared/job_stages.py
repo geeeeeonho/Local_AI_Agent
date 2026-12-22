@@ -14,7 +14,7 @@ STAGES = {'activity': '번역', 'audio': '오디오 추출', 'speech': '음성 �
           'translate': '번역', **TRANSLATE_PHASES}
 # 마무리 검수에 드는 세부 단계 키
 RECOVERY_NOTES = ('recovery',)
-FINISH_KEYS = ('audit', 'repair', 'audit_think', 'verify')
+FINISH_KEYS = ('repair', 'audit', 'audit_think', 'verify')
 # 번역 뒤 AI 용어 검토: 'term_review'(검토) → 'term_apply'(제안 적용: 그 용어가 든 줄만 다시 번역)
 TERM_REVIEW = Stage('term_review', 'AI 용어 검토', 0.12, also=('term_apply',))
 
@@ -83,7 +83,7 @@ def translation_activity(reason, size, attempt, waiting):
               'limit': '생성 한도 도달', 'loop': '추론 반복 감지', 'timeout': '응답 지연',
               'budget': '복구 예산 소진', 'single': '한 줄씩 복구', 'summary': '문맥 요약'}
     if reason == 'audit_summary':
-        names = {'number':'숫자', 'term':'용어', 'length':'길이', 'unchanged':'원문 동일', 'language':'언어 혼입'}
+        names = {'number':'숫자', 'term':'용어', 'length':'길이', 'unchanged':'원문 동일', 'language':'언어 혼입', 'code':'식별자'}
         return f'검수 대상 {size}줄 · ' + ' · '.join(f'{names[k]} {v}줄' for k,v in waiting.items())
     if reason == 'audit_result':
         return (f"검수 해결 {size}줄 · 검토 필요 {waiting['review']}줄 · 원문 유지 {waiting['kept']}줄"

@@ -514,6 +514,11 @@ def check_output(source_text, answer, source_name, target_name, allowed='', *, s
 
     # 6) 원문의 수는 번역문에도 같은 값으로 있어야 한다. 쓰는 방식은 바뀔 수 있다
     #    (1,000 ↔ 1000 ↔ 1천, 300,000 ↔ 30만 ↔ 30万, 2 ↔ 두, 1st ↔ 처음). 단위 환산·값 변경·누락은 거절.
+    check_numbers(source_text,answer,sentence=sentence,number_cache=number_cache)
+
+
+def check_numbers(source_text,answer,*,sentence=None,number_cache=None):
+    """Check numeric evidence independently when another validation failed first."""
     if sentence is None or number_cache is None:
         return _check_numbers(*(sentence or (source_text,answer)))
     # Local to one audit. Each linked line references the same immutable pair.
