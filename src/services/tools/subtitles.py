@@ -30,7 +30,7 @@ from typing import Callable
 
 from core.tools import asr_review, restoration, script_align, speech, subtitle_sync, subtitles
 from core.tools.translation import read_source
-from integrations.speech.engine import EngineMissing, SpeechEngine
+from integrations.speech.engine import EngineMissing, PartialTranscription, SpeechEngine
 from services.tools.languages import LANGUAGES, detect_language
 from services.tools.translation import (folder_output, language_suffix, mapped_dir, natural_key, parse_glossary,
                                        set_aside, unique_path)
@@ -195,11 +195,16 @@ def claim(path):
     path = Path(path)
     if not path.exists():
         return None
+    return set_aside(path, language_suffix(subtitle_language(path)))
+
+
+def subtitle_language(path):
+    """자막 파일 글의 언어(영어 이름). 읽지 못하거나 알 수 없으면 ''."""
     try:
-        text = path.read_text(encoding='utf-8-sig', errors='replace')
+        text = Path(path).read_text(encoding='utf-8-sig', errors='replace')
     except OSError:
-        text = ''
-    return set_aside(path, language_suffix(detect_language(text)))
+        return ''
+    return detect_language(' '.join(cue.text for cue in subtitles.parse(text)) or text) or ''
 
 
 WARM_BATCH = 8                                     # 여러 파일 인식: whisper 한 번에 이만큼
@@ -336,6 +341,14 @@ def kept_cues(source_srt, kept_lines):
         elif line_number in kept and line.strip() and number:
             found.append((number, start, line.strip()))
     return tuple(found)
+
+
+REVIEW_CACHE = 2             # 재확인 규칙이 바뀌면 올린다(옛 규칙으로 만든 보관본을 다시 쓰지 않게)
+
+
+def _review_cache(options):
+    """재확인 결과 보관 파일 이름(작업 폴더 안)."""
+    return 'review-%d-%s.json' % (REVIEW_CACHE, options.quality)
 
 
 def _code_rules(data, options):
@@ -761,7 +774,7 @@ class SubtitleService:
     def _review(self, media, options, work, segments, code, rules, duration, report, cancelled, vad_map=()):
         """오류 의심·발언 누락 구간만 다시 인식해, 명확히 나은 후보만 반영한다.
         (구간, 판단 기록, 비슷한 이름). 판단 기록은 작업 폴더에 보관해 다시 계산하지 않는다."""
-        cache = work / ('review-%s.json' % options.quality)
+        cache = work / _review_cache(options)
         names = tuple(asr_review.similar_names(segments))
         if options.quality == 'fast':
             return segments, (), names, ''
@@ -825,27 +838,33 @@ class SubtitleService:
                              or chosen == 'auto' and code == 'und'
                              else chosen if chosen != 'auto' else speech.whisper_code(code))
         return {'ranges': ranges, 'snippets': snippets, 'languages': languages, 'model': retry_model,
-                'retry': retry}
+                'retry': retry, 'total': total}
 
     def _review_apply(self, plan, answers, segments, rules, report, cache, names):
         """다시 들은 결과 가운데 명확히 나은 후보만 반영하고 판단 기록과 함께 보관한다."""
-        ranges, retry_model = plan['ranges'], plan['model']
+        ranges, retry_model, total = plan['ranges'], plan['model'], plan['total']
         decisions = []
         for item, answer in zip(ranges, answers):
             missing = item.reason == 'possible missing speech'
-            original = [] if missing else [segment for segment in segments
-                                           if segment.end > item.start and segment.start < item.end]
+            # 다시 들은 오디오가 온전히 담은 구간만 비교하고 바꾼다(여유분에 걸친 이웃 문장은 그대로).
+            original = [] if missing else asr_review.covered(segments, item, total=total)
             if isinstance(answer, Exception) or answer is None:
                 decisions.append(asr_review.Decision(item, ' '.join(s.text for s in original), '', False,
                                                      'retry failed: ' + str(answer)[:120]))
                 continue
             _, candidate = speech.parse_result(answer.data, spaced=rules.spaced)
             candidate = asr_review.shift(candidate, item.start)
+            if not missing:
+                candidate = asr_review.within(segments, item, candidate, total=total)
+                if not original:
+                    decisions.append(asr_review.Decision(item, '', ' '.join(s.text for s in candidate), False,
+                                                         'not clearly better; kept original'))
+                    continue
             decision = asr_review.choose(item, original, candidate)
             decisions.append(decision)
             if decision.accepted:
                 segments = (asr_review.insert_range(segments, item, candidate) if missing
-                            else asr_review.replace_range(segments, item, candidate))
+                            else asr_review.replace_range(segments, item, candidate, total=total))
         report('review', 1.0, '')
         note = ('re-recognized with ' + retry_model) if ranges else ''
         cache.write_text(json.dumps({'segments': [_segment_dict(item) for item in segments],
@@ -1166,10 +1185,13 @@ class SubtitleService:
             except InterruptedError:
                 raise
             except (OSError, RuntimeError, ValueError) as exc:
+                if isinstance(exc, PartialTranscription):       # 끝난 구간은 그대로 쓰고 실패한 구간만 다시
+                    for index, answer in zip(indexes, exc.transcripts):
+                        answers[index] = answer
                 if len(indexes) == 1:
                     answers[indexes[0]] = exc
                 else:
-                    for index in indexes:
+                    for index in [index for index in indexes if answers[index] is None]:
                         try:
                             answers[index] = run([index], language)[0]
                         except InterruptedError:
@@ -1438,18 +1460,24 @@ class SubtitleService:
                                                   '%d/%d' % (done, total) if total else ''),
             progress=translation_progress,
             cancelled=cancelled)
-        aside = list(result.set_aside)
+        aside, claimed, taken = list(result.set_aside), {}, ()     # taken: 기존 자막이 비켜 줄 이름
         if result.script:
             # 대본 자막의 번역본도 같은 규칙: 정해진 이름을 쓰고 그 이름의 기존 자막은 보관한다.
             destinations = {fmt: subtitle_name(result.source, fmt, output_dir, None if options.main_name else target)
                             for fmt in formats}
-            claimed = {path: claim(path) for path in destinations.values()}
+            taken = tuple(destinations.values())
         else:
             destination = (original_path if options.main_name else
                            lambda media, fmt, folder: output_path(media, target, fmt, folder))
             destinations = {fmt: destination(result.source, fmt, output_dir) for fmt in formats}
-            claimed = {}
+            if options.main_name:
+                # 앞서 번역 없이 만든 원어 자막(영상.srt)이 번역 자막의 이름을 쓰고 있으면 '영상.<원어>.srt'로 비킨다.
+                plain = {fmt: subtitle_name(result.source, fmt, output_dir) for fmt in formats}
+                if any(path in result.outputs for path in plain.values()):
+                    destinations, taken = plain, tuple(plain.values())
         try:
+            for path in taken:
+                claimed[path] = claim(path)
             outputs, text = self.finish_translation(translated, options.target, destinations)
         except Exception:
             for path, kept in claimed.items():
@@ -1457,6 +1485,8 @@ class SubtitleService:
                     os.replace(kept, path)          # 쓰지 못했으면 보관한 자막을 되돌린다
             raise
         aside += [kept for kept in claimed.values() if kept is not None]
+        if not result.script:
+            result = replace(result, outputs=tuple(claimed.get(path) or path for path in result.outputs))
         # 원문으로 남은 큐: 검토 목록(원어 자막 번호)에 넣어 어디인지 바로 찾게 한다.
         untranslated = kept_cues(source, getattr(answer, 'kept_lines', ()))
         review = tuple(sorted(set(result.review) | {(number, 'kept in source language')
@@ -1492,7 +1522,9 @@ class SubtitleService:
     def already_done(media, options, translate):
         """(건너뛸 근거가 되는 자막 또는 None, 다시 쓸 원어 자막 또는 None).
         번역도 만들 때는 번역 자막까지 있어야 끝난 것으로 본다. 원어 자막만 있으면(앞선 실행에서 번역만
-        실패) 인식 결과를 재사용해 번역만 한다."""
+        실패) 인식 결과를 재사용해 번역만 한다. 번역 자막이 원본 이름을 쓸 때 영상.srt가 다른 언어이고
+        옆에 '영상.<언어>.srt'도 없으면 번역 없이 만든 원어 자막이므로 끝난 것으로 보지 않는다(번역까지 끝난
+        실행은 원어 자막을 그 이름으로 남긴다). 언어를 알 수 없으면 끝난 것으로 본다."""
         existing = existing_subtitles(media)
         if not existing:
             return None, None
@@ -1505,7 +1537,11 @@ class SubtitleService:
         tagged = media.with_name('%s.%s%s' % (media.stem, language_code(translate.target), suffix))
         if translate.main_name:
             if main.exists():
-                return main, None
+                beside = any(path.suffix.lower() == suffix and path != main for path in existing)
+                found = '' if beside else subtitle_language(main)
+                if not found or found == _language_name(language_code(translate.target)):
+                    return main, None
+                return None, main
             others = [path for path in existing if path.suffix.lower() == suffix and path != tagged]
             return None, (others[0] if others else None)
         if tagged.exists():
@@ -1573,7 +1609,7 @@ class SubtitleService:
         # Limit extracted audio and retry WAVs to one recognition batch.
         recognize = [item for item in items if not (item['work'] / 'transcript.json').is_file()]
         recheck = [item for item in items if not sync_only and options.quality != 'fast' and
-                   (item in recognize or not (item['work'] / ('review-%s.json' % options.quality)).is_file())]
+                   (item in recognize or not (item['work'] / _review_cache(options)).is_file())]
         need_audio = {item['work']:item for item in recognize+recheck}
         try:
             self._warm_audio(list(need_audio.values()),report,stop)
@@ -1629,12 +1665,15 @@ class SubtitleService:
                             min(len(items), base + 1 + int(f * size)), len(items))))
             except InterruptedError:
                 raise
+            except PartialTranscription as exc:
+                answers = exc.transcripts                  # 실패한 파일만 make가 다시 인식한다
             except (OSError, RuntimeError, ValueError):
                 continue                                   # 이 묶음은 make가 파일마다 다시 인식한다
             finally:
                 shutil.rmtree(folder, ignore_errors=True)
             for item, answer in zip(chunk, answers):
-                self._save_transcript(item['work'], answer)
+                if answer is not None:
+                    self._save_transcript(item['work'], answer)
 
     def _warm_review(self, items, options, report, stop):
         """모든 파일의 의심 구간을 모아 whisper 한 번에(언어·모델별로) 다시 듣고, 파일마다 반영해 보관한다."""
@@ -1676,7 +1715,7 @@ class SubtitleService:
                 if not answers and count:
                     continue                               # 모델이 섞였으면 make가 파일마다 재확인한다
                 self._review_apply(plan, part, segments, rules, lambda *a: None,
-                                   item['work'] / ('review-%s.json' % options.quality), ())
+                                   item['work'] / _review_cache(options), ())
         finally:
             shutil.rmtree(folder, ignore_errors=True)
             for _item, plan, _s, _r in plans:

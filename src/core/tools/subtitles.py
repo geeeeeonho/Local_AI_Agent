@@ -102,8 +102,8 @@ _HIRAGANA = re.compile(r'[ぁ-ゖ]')
 
 # 한국어: 띄어 쓰지만 앞말에 기대는 말이 있다. 그 앞에서 줄을 바꾸면 낱말이 끊겨 보인다.
 _HANGUL = re.compile(r'[가-힣]')
-_KO_PARTICLES = frozenset('은 는 이 가 을 를 의 에 에서 에게 께 께서 한테 로 으로 와 과 도 만 까지 부터 처럼 '
-                          '보다 이나 나 랑 이랑 하고 요 이다 입니다 예요 이에요 이야 야'.split())
+KO_PARTICLES = frozenset('은 는 이 가 을 를 의 에 에서 에게 께 께서 한테 로 으로 와 과 도 만 까지 부터 처럼 '
+                         '보다 이나 나 랑 이랑 하고 요 이다 입니다 예요 이에요 이야 야'.split())
 # 관형형(-ㄴ/-ㄹ/-는/-던) 뒤에 오는 의존 명사. 뒤에 붙는 조사·어미까지만 허용한다(수학, 것처럼 구분).
 _KO_BOUND = ('때문', '덕분', '만큼', '대로', '동안', '무렵', '듯이', '수', '것', '거', '게', '걸', '건', '겁',
              '줄', '데', '뿐', '듯', '척', '체', '채', '터', '셈', '리', '바', '때', '적', '지', '뻔')
@@ -137,7 +137,7 @@ def _bound_after(tail):
 
 def _korean_score(tail, head):
     """한국어 어절 사이에서 끊을 때의 점수. 앞말에 기대는 말(조사·의존 명사·보조 용언·단위) 앞은 피한다."""
-    if head in _KO_PARTICLES:
+    if head in KO_PARTICLES:
         return -4.0                 # 조사가 떨어져 있다(띄어쓰기 오류): 줄을 바꾸면 낱말이 끊겨 보인다
     if _bound_after(tail) and any(head.startswith(noun) and head[len(noun):] in _KO_BOUND_REST
                                   for noun in _KO_BOUND):

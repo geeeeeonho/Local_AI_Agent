@@ -88,7 +88,7 @@ def test_bad_transcript_invalidates_dependent_reviews(tmp_path, fake_engine):
     work = app.work_dir / app._key(media, options)
     work.mkdir(parents=True)
     (work / 'transcript.json').write_text('{"data":null}')
-    review = work / 'review-balanced.json'
+    review = work / service._review_cache(service.Options(model='large-v3-turbo', quality='balanced'))
     review.write_text('stale')
     assert not app.make(media, options).reused
     assert not review.exists()

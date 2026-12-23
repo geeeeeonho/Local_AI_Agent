@@ -272,6 +272,38 @@ def test_replace_range_and_shift_keep_time_order():
     assert out[1].start >= 1000 and out[1].end <= 2000
 
 
+def test_relistening_never_drops_neighbours_that_only_touch_the_padding():
+    """실측: 의심 구간의 앞뒤 여유분(0.3초)에 걸친 멀쩡한 문장까지 지워져 15초가 '감사합니다.'로 바뀌었다."""
+    from core.tools import asr_review
+    before, bad, after = (_segment('the first sentence is fine', 0, 5000), _segment('bad guess here', 5000, 8000, 0.3),
+                          _segment('the third sentence is fine', 8000, 13000))
+    span = asr_review.merge_ranges(asr_review.suspicious_ranges([before, bad, after]), total=13000)[0]
+    assert (span.start, span.end) == (4700, 8300)
+    assert asr_review.covered([before, bad, after], span) == [bad]
+    candidate = [_segment('fine', 4700, 4950, 0.95), _segment('what they really said', 5050, 7900, 0.95),
+                 _segment('the', 8050, 8300, 0.95)]      # 이웃 말이 여유분에 섞임
+    out = asr_review.replace_range([before, bad, after], span, candidate)
+    assert [s.text for s in out] == [before.text, 'what they really said', after.text]
+    assert out[0] == before and out[2] == after
+    # 끝 시각이 오디오보다 조금 뒤로 나온 마지막 구간도 다시 들은 결과로 바꿀 수 있다
+    last = asr_review.Range(7700, 12800, 'low confidence')
+    assert asr_review.covered([before, bad, after], last) == []
+    assert asr_review.covered([before, bad, after], last, total=12800) == [after]
+
+
+def test_a_much_shorter_candidate_does_not_replace_speech():
+    from core.tools import asr_review
+    span = asr_review.Range(0, 5000, 'low confidence')
+    heard = [_segment('은전을 배부러 할 수 없다 정말로', 0, 4000, 0.4)]
+    lost = asr_review.choose(span, heard, [_segment('감사합니다.', 0, 1000, 0.97)])
+    assert not lost.accepted and lost.why == 'candidate lost speech'
+    stock = asr_review.choose(span, [_segment('은전을 배부러 할 수 없다', 0, 4000, 0.4)],
+                              [_segment('감사합니다.', 0, 1000, 0.97)])
+    assert not stock.accepted and 'typical hallucination' in stock.why
+    looped = [_segment('네 ' * 40, 0, 4000, 0.4)]                # 반복으로 부풀려진 글은 짧아져도 된다
+    assert asr_review.choose(span, looped, [_segment('네 알겠습니다', 0, 1000, 0.97)]).accepted
+
+
 def test_similar_names_are_reported_not_merged():
     from core.tools import asr_review
     segments = [_segment('Then Katherine left.', 0, 1000), _segment('I saw Catherine there.', 1000, 2000),
@@ -383,7 +415,12 @@ def value(flag):
 def values(flag):
     return [args[i + 1] for i, arg in enumerate(args) if arg == flag]
 log = open(values('-of')[0] + '.calls', 'a', encoding='utf-8'); log.write(json.dumps(args) + '\n'); log.close()
+failed = 0
 for audio, out in zip(values('-f'), values('-of')):
+    if os.path.getsize(audio) <= 44:          # 소리가 없는 파일: 실제 whisper-cli처럼 'processing' 줄 없이 건너뛴다
+        print("error: failed to read audio file '%s'" % audio, file=sys.stderr, flush=True)
+        failed += 1
+        continue
     print("main: processing '%s' (16000 samples, 1.0 sec), 1 threads" % audio, file=sys.stderr, flush=True)
     lang = value('-l')
     if lang == 'auto':
@@ -414,6 +451,7 @@ for audio, out in zip(values('-f'), values('-of')):
     for p in (0, 50, 100):
         print('whisper_print_progress_callback: progress = %3d%%' % p, file=sys.stderr, flush=True)
     json.dump({{'result': {{'language': lang}}, 'transcription': segments}}, open(out + '.json', 'w', encoding='utf-8'))
+sys.exit(11 if failed else 0)
 '''
 
 
@@ -504,7 +542,7 @@ def test_only_the_suspicious_range_is_recognized_again_and_the_better_candidate_
     assert len(result.decisions) == 1 and result.decisions[0].accepted
     assert result.decisions[0].range.reason in ('high compression ratio', 'low confidence', 'repetition loop')
     assert 'subtitles' in text                                 # 문제없는 구간은 그대로
-    log = next((tmp_path / 'user_data').rglob('review-balanced.json'))
+    log = next((tmp_path / 'user_data').rglob('review-*-balanced.json'))
     saved = json.loads(log.read_text(encoding='utf-8'))
     assert saved['decisions'][0]['original'].startswith('na na')   # 최초 결과와 판단 근거를 보관
     calls = next((tmp_path / 'user_data').rglob('result-cpu.calls')).read_text(encoding='utf-8')
@@ -1319,3 +1357,36 @@ def test_a_stopped_file_leaves_a_partial_result_and_resuming_finishes_it_with_th
     assert source.with_name('story.ko.txt').read_text(encoding='utf-8').splitlines() == \
         ['사이토 %d 웃었다.' % i for i in range(50)]
     assert not part.exists()
+
+
+def test_original_subtitle_made_first_is_translated_when_translation_is_turned_on(tmp_path, fake_engine):
+    """번역 없이 만든 영상.srt를 번역이 끝난 것으로 보고 건너뛰었다."""
+    from services.tools.subtitles import Options, Translate
+    media = _wav(tmp_path / 'clip.wav')
+    app, options = _service(tmp_path, fake_engine), Options(model='large-v3-turbo', quality='fast', formats=('srt', 'vtt'))
+    app.make_many([media], options)
+    original = (tmp_path / 'clip.srt').read_text(encoding='utf-8-sig')
+    job = Translate(target='한국어', model='m:1')
+    batch = app.make_many([media], options, translate=job)
+    result = batch.results[0][1]
+    assert not batch.skipped and result.reused
+    assert (tmp_path / 'clip.en.srt').read_text(encoding='utf-8-sig') == original       # 원어 자막은 그대로 보관
+    assert result.outputs == (tmp_path / 'clip.en.srt',)
+    assert result.translated_outputs == (tmp_path / 'clip.srt', tmp_path / 'clip.vtt')
+    assert '번역된' in (tmp_path / 'clip.srt').read_text(encoding='utf-8-sig')
+    assert (tmp_path / 'clip.en.vtt').exists() and not list(tmp_path.glob('* (2)*'))
+    assert [path for path, _ in app.make_many([media], options, translate=job).skipped] == [media]
+
+
+def test_a_failed_translation_leaves_the_first_original_subtitle_in_place(tmp_path, fake_engine):
+    from services.tools.subtitles import Options, Translate
+
+    class Broken(FakeTranslator):
+        def translate_file(self, *_args, **_options):
+            raise RuntimeError('Ollama is not running')
+    media, options = _wav(tmp_path / 'clip.wav'), Options(model='large-v3-turbo', quality='fast')
+    app = _service(tmp_path, fake_engine, Broken())
+    app.make_many([media], options)
+    result = app.make_many([media], options, translate=Translate(target='한국어', model='m:1')).results[0][1]
+    assert result.translation_error and result.outputs == (tmp_path / 'clip.srt',)
+    assert (tmp_path / 'clip.srt').exists() and not (tmp_path / 'clip.en.srt').exists()

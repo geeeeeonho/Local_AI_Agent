@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left
+from collections import Counter
 from itertools import accumulate
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 
-from core.tools import speech
+from core.tools import speech, subtitles
 
 from core.tools.speech import COMPRESSION_LIMIT, LOW_PROB, MAX_RATE, compression_ratio, speech_rate, too_slow
 
@@ -160,8 +161,18 @@ def _quality(segments):
                     all(item.plausible_rate for item in found), any(item.slow for item in found))
 
 
+# 잡음 섞인 짧은 토막에서 whisper가 높은 확신도로 지어내는 인사말. 실제로도 쓰는 말이라 그 자체로 지우지는
+# 않지만, 이 말뿐인 후보로 다른 말을 덮지는 않는다.
+STOCK_REPLIES = frozenset(speech.normalize(text) for text in (
+    '감사합니다', '고맙습니다', '네 감사합니다', 'Thank you', 'Thanks', 'Thank you very much', 'Bye', 'You',
+    'ありがとうございました', 'ありがとうございます', '谢谢', '謝謝', '谢谢大家', 'Gracias', 'Merci', 'Danke'))
+SHORTER = 0.5                   # 후보 글이 원래 글의 이만큼도 안 되면 말을 잃은 것으로 본다
+
+
 def choose(range_, original, candidate, *, margin=0.08):
-    """원래 구간들과 다시 인식한 후보 중 하나를 고른다. 후보는 근거가 깨끗하고 명확히 나을 때만."""
+    """원래 구간들과 다시 인식한 후보 중 하나를 고른다. 후보는 근거가 깨끗하고 명확히 나을 때만.
+    원래 글이 반복·정형 문구로 부풀려진 것이 아니면, 훨씬 짧은 후보는 말을 놓친 것이므로 쓰지 않는다
+    (실측: 잡음 섞인 문장이 확신도 높은 '감사합니다.' 한마디로 바뀌었다)."""
     original_text = ' '.join(item.text for item in original).strip()
     candidate_text = ' '.join(item.text for item in candidate).strip()
     new = _quality(candidate)
@@ -177,6 +188,12 @@ def choose(range_, original, candidate, *, margin=0.08):
                         'recovered missing speech' if accepted else 'candidate confidence too low')
     if speech.normalize(candidate_text) == speech.normalize(original_text):
         return Decision(range_, original_text, candidate_text, False, 'same text')
+    inflated = old.loop or old.filler or old.compression > COMPRESSION_LIMIT
+    if not inflated and speech.text_units(candidate_text) < speech.text_units(original_text) * SHORTER:
+        return Decision(range_, original_text, candidate_text, False, 'candidate lost speech')
+    if speech.normalize(candidate_text) in STOCK_REPLIES and not inflated:
+        return Decision(range_, original_text, candidate_text, False,
+                        'candidate also suspicious: typical hallucination')
     broken = bool(old.signals and set(old.signals) - {'low confidence'})
     if broken or new.prob >= old.prob + margin:
         return Decision(range_, original_text, candidate_text, True,
@@ -184,16 +201,36 @@ def choose(range_, original, candidate, *, margin=0.08):
     return Decision(range_, original_text, candidate_text, False, 'not clearly better; kept original')
 
 
-def replace_range(segments, range_, candidate):
-    """range_와 겹치는 원래 구간을 후보로 바꾼다(후보는 range_ 안으로 자른다)."""
-    kept = [item for item in segments if item.end <= range_.start or item.start >= range_.end]
+def covered(segments, range_, *, total=None):
+    """range_의 오디오가 처음부터 끝까지 담은 구간들: 다시 들은 결과로 바꿔도 되는 구간. 앞뒤 여유분에 조금
+    걸친 이웃은 빠진다(다시 들은 오디오에 일부만 있어, 바꾸면 나머지 말이 사라진다).
+    total: 오디오 길이. range_가 오디오 끝까지면 끝 시각이 그보다 조금 뒤로 나온 마지막 구간도 담은 것으로 본다."""
+    to_end = total is not None and range_.end >= total
+    return [item for item in segments if range_.start <= item.start < range_.end
+            and (item.end <= range_.end or to_end)]
+
+
+def within(segments, range_, candidate, *, total=None):
+    """후보에서 range_ 안의 말만 남긴다. 그대로 두는 이웃 구간의 시간에 든 단어는 이웃의 말이 여유분에
+    섞인 것이므로 뺀다."""
+    replaced = {id(item) for item in covered(segments, range_, total=total)}
+    beside = [item for item in segments if id(item) not in replaced
+              and item.end > range_.start and item.start < range_.end]
     clipped = []
     for item in candidate:
-        words = tuple(word for word in item.words if range_.start <= word.start < range_.end)
+        words = tuple(word for word in item.words if range_.start <= word.start < range_.end
+                      and not any(near.start <= (word.start + word.end) / 2 < near.end for near in beside))
         if words:
             clipped.append(speech.Segment(words[0].start, min(words[-1].end, range_.end),
                                           ''.join(word.text for word in words).strip(), words, item.prob))
-    return sorted(kept + clipped, key=lambda item: item.start)
+    return clipped
+
+
+def replace_range(segments, range_, candidate, *, total=None):
+    """range_에 온전히 든 원래 구간(covered)을 후보로 바꾼다. 일부만 걸친 이웃 구간은 그대로 둔다."""
+    replaced = {id(item) for item in covered(segments, range_, total=total)}
+    kept = [item for item in segments if id(item) not in replaced]
+    return sorted(kept + within(segments, range_, candidate, total=total), key=lambda item: item.start)
 
 
 def insert_range(segments, range_, candidate, *, margin=150):
@@ -301,37 +338,79 @@ def recognition_hint(terms, limit=HINT_CHARS):
     return ', '.join(picked) + '.' if picked else ''
 
 
+# 이름 뒤에 붙는 말. 이름만 비교하고 이 말은 그대로 둔다('김민수가'의 조사, "Johnson's"의 소유격).
+_POSSESSIVE = re.compile(r"(?:'s|')$", re.IGNORECASE)
+_ATTACHED = re.compile(r'^[가-힣ぁ-ゖ]+$')
+_PARTICLES = tuple(sorted(subtitles.KO_PARTICLES, key=len, reverse=True))
+
+
+def _name_forms(core, exact):
+    """낱말 → 비교할 (이름, 뒤에 붙은 말)들. 이미 믿을 만한 표기면 빈 목록(고치지 않는다)."""
+    lowered = core.lower()
+    if lowered in exact or (lowered.endswith('s') and lowered[:-1] in exact):
+        return []                                   # 'Smiths'는 'Smith'의 오타가 아니라 복수형이다
+    for size in range(len(core) - 1, 1, -1):
+        if lowered[:size] in exact and _ATTACHED.match(core[size:]):
+            return []                               # '김민수가' '김민수씨는' 'iPhone이': 표기가 맞고 뒷말이 붙었다
+    owner = _POSSESSIVE.search(core)
+    if owner:
+        name = core[:owner.start()]
+        return [] if name.lower() in exact else [(name, owner.group())]
+    # 조사로 끝나는 것처럼 보여도 이름의 일부일 수 있다('제주특별자치도'). 둘 다 비교해 더 비슷한 쪽을 쓴다.
+    particle = next((item for item in _PARTICLES if core.endswith(item) and len(core) - len(item) >= 3), '')
+    return [(core, '')] + ([(core[:-len(particle)], particle)] if particle else [])
+
+
 def _closest(core, terms):
-    """core와 철자가 아주 비슷한 표기 하나(Katherine → Catherine). 길이가 2자 넘게 다르거나, 둘 이상이
-    똑같이 비슷하면 고르지 않는다."""
+    """core와 철자가 아주 비슷한 표기 하나와 유사도(Katherine → Catherine). 없으면 (None, 0.0).
+    terms: ((표기, 소문자, 글자 수), …). 길이가 2자 넘게 다르거나, 둘 이상이 똑같이 비슷하면 고르지 않는다."""
     best, score, tie = None, 0.0, False
-    for term in terms:
+    lowered = core.lower()
+    letters = Counter(lowered)
+    matcher = SequenceMatcher(None, '', lowered)
+    for term, low, counts in terms:
         if term == core or abs(len(term) - len(core)) > 2:
             continue
-        ratio = SequenceMatcher(None, term.lower(), core.lower()).ratio()
+        # 같은 글자 수로 잰 유사도 상한이 기준에 못 미치면 정밀 비교를 하지 않는다(용어집이 클 때 대부분)
+        shared = sum(min(count, letters[char]) for char, count in counts.items())
+        if 2.0 * shared < NAME_MATCH * (len(low) + len(lowered)):
+            continue
+        matcher.set_seq1(low)
+        ratio = matcher.ratio()
         if ratio > score + 1e-9:
             best, score, tie = term, ratio, False
         elif abs(ratio - score) <= 1e-9:
             tie = True
-    return best if best is not None and score >= NAME_MATCH and not tie else None
+    return (best, score) if best is not None and score >= NAME_MATCH and not tie else (None, 0.0)
 
 
 def correct_names(segments, terms):
     """인식한 이름 가운데 믿을 만한 표기와 철자가 아주 비슷하게 다른 것만 그 표기로 바꾼다(단어 시각 그대로).
-    한 낱말짜리 표기(라틴 문자 4자 이상·가타카나 3자 이상)만 쓴다. → (구간들, ((시작 ms, 전, 후), …))."""
+    한 낱말짜리 표기(라틴 문자 4자 이상·가타카나 3자 이상)만 쓴다. 이름에 붙은 조사·소유격은
+    지킨다. → (구간들, ((시작 ms, 전, 후), …))."""
     single = [term for term in dict.fromkeys(terms) if _TOKEN.match(term)
               and (len(term) >= 4 if term[0].isascii() else len(term) >= 3)]
     if not single:
         return list(segments), ()
     exact = {term.lower() for term in single}
+    known = tuple((term, term.lower(), Counter(term.lower())) for term in single)
+    answers = {}                        # 같은 낱말은 한 번만 비교한다
+
+    def corrected(core):
+        if core not in answers:
+            best, answers[core] = 0.0, None
+            for name, rest in _name_forms(core, exact):
+                term, score = _closest(name, known)
+                if term and score > best:
+                    best, answers[core] = score, term + rest
+        return answers[core]
     out, changes = [], []
     for segment in segments:
         words, changed = [], False
         for word in segment.words:
             match = _TOKEN.match(word.text.strip())
             core = match.group(2) if match else ''
-            ok = core and core.lower() not in exact and (core[:1].isupper() or not core[:1].isascii())
-            term = _closest(core, single) if ok else None
+            term = corrected(core) if core and (core[:1].isupper() or not core[:1].isascii()) else None
             if term:
                 lead = word.text[:len(word.text) - len(word.text.lstrip())]
                 words.append(speech.Word(word.start, word.end, lead + match.group(1) + term + match.group(3),

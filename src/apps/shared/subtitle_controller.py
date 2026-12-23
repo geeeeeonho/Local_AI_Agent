@@ -60,6 +60,7 @@ _REASONS = {'low confidence': '인식 확신도 낮음', 'fast reading speed': '
             'AI suggests a check': 'AI가 확인을 권함(고치지 않음)'}
 _WHY = {'recovered missing speech': '누락된 발언을 찾아 넣음', 'clearly higher confidence': '확신도가 명확히 높아 교체',
         'same text': '다시 인식해도 같음', 'not clearly better; kept original': '명확히 낫지 않아 원래 결과 유지',
+        'candidate lost speech': '다시 인식한 글이 훨씬 짧아 원래 결과 유지',
         'no candidate text': '다시 인식해도 말소리 없음', 'candidate confidence too low': '확신도가 낮아 넣지 않음'}
 
 

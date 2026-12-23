@@ -54,3 +54,33 @@ def test_a_file_that_cannot_be_read_does_not_stop_the_others(tmp_path, fake_engi
     batch = _service(tmp_path, fake_engine).make_many(good + [broken], Options(model='large-v3-turbo', quality='fast'))
     assert [path.name for path, _ in batch.results] == ['a.wav', 'b.wav']
     assert [path.name for path, _ in batch.failed] == ['c.mp4']
+
+
+def test_one_unreadable_file_does_not_make_the_whole_batch_run_again(tmp_path, fake_engine, monkeypatch):
+    """읽지 못한 파일 하나 때문에 묶음 전체를 CPU로, 다시 파일마다 인식했다."""
+    from services.tools.subtitles import Options
+    files = [_wav(tmp_path / 'a.wav'), _wav(tmp_path / 'empty.wav', seconds=0), _wav(tmp_path / 'c.wav')]
+    calls = _spy(fake_engine, monkeypatch)
+    batch = _service(tmp_path, fake_engine).make_many(files, Options(model='large-v3-turbo', quality='fast'))
+    assert [path.name for path, _ in batch.results] == ['a.wav', 'c.wav']
+    assert [path.name for path, _ in batch.failed] == ['empty.wav']
+    assert calls == [3, 1]                                     # 묶음 한 번 + 읽지 못한 파일만 다시
+
+
+def test_partial_results_keep_each_files_own_speech_map(tmp_path, fake_engine, monkeypatch):
+    """읽지 못한 파일은 'processing' 줄이 없다. 순서로 세면 뒤 파일의 VAD 대응표가 한 칸씩 밀린다."""
+    import pytest
+    from core.tools import speech
+    from integrations.speech.engine import PartialTranscription, Status
+    monkeypatch.setenv('FAKE_VAD_LOG', '1')
+    monkeypatch.setattr(fake_engine, 'vad_available', lambda: True)
+    # GPU 빌드가 일부를 끝냈으면 CPU로 전체를 다시 돌리지 않는다
+    monkeypatch.setattr(fake_engine, 'status', lambda **_: Status(('cuda', 'cpu'), models=('large-v3-turbo',)))
+    cli, used = fake_engine.cli('cpu'), []
+    monkeypatch.setattr(fake_engine, 'cli', lambda build: used.append(build) or cli)
+    files = [_wav(tmp_path / 'empty.wav', seconds=0), _wav(tmp_path / 'b.wav'), _wav(tmp_path / 'c.wav')]
+    with pytest.raises(PartialTranscription) as caught:
+        fake_engine.transcribe_many(files, 'large-v3-turbo', work=tmp_path / 'w')
+    first, second, third = caught.value.transcripts
+    assert first is None and set(used) == {'cuda'}
+    assert len(second.data[speech.VAD_MAP_KEY]) == len(third.data[speech.VAD_MAP_KEY]) == 2
