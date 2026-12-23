@@ -36,7 +36,7 @@ _NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
 SENSITIVE_VAD = ('-vt', '0.35', '-vspd', '150', '-vsd', '300', '-vp', '250')
 _PROGRESS = re.compile(r'progress\s*=\s*(\d+)%')
 # 여러 파일을 한 번에 인식할 때 다음 파일로 넘어가는 줄('main: processing 'a.wav' (…)').
-_PROCESSING = re.compile(r": processing '")
+_PROCESSING = re.compile(r": processing '(.*?)' \(")
 # VAD가 무음을 잘라 낸 구간 대응표. whisper-cli의 JSON은 구간 시각만 원래 오디오 기준으로 되돌리고
 # 토큰 시각은 잘라 낸 시간 그대로 내보내므로, 이 로그로 토큰 시각을 직접 되돌린다(core.tools.speech).
 _VAD_MAP = re.compile(r'vad_segment_info: orig_start: ([\d.]+), orig_end: ([\d.]+), '
@@ -45,6 +45,13 @@ _VAD_MAP = re.compile(r'vad_segment_info: orig_start: ([\d.]+), orig_end: ([\d.]
 
 class EngineMissing(RuntimeError):
     pass
+
+
+class PartialTranscription(RuntimeError):
+    """여러 오디오 가운데 일부만 인식했다. transcripts: 입력 순서대로 Transcript 또는 None(실패)."""
+    def __init__(self, message, transcripts):
+        super().__init__(message)
+        self.transcripts = list(transcripts)
 
 
 def probe_executable(exe, *args, expect):
@@ -327,7 +334,9 @@ class SpeechEngine:
                         prompt='', gpu=True, threads=None, progress=None, cancelled=None, on_text=None,
                         sensitive=False):
         """여러 오디오를 whisper-cli 한 번에 인식한다(모델을 한 번만 올린다). 순서대로 Transcript 목록.
-        언어 자동 감지는 파일마다 따로 한다. progress는 전체 진행률(0~1)."""
+        언어 자동 감지는 파일마다 따로 한다. progress는 전체 진행률(0~1).
+        일부 파일만 실패하면 나머지까지 다른 빌드(CPU)로 다시 인식하지 않고, 끝난 결과를 담아
+        PartialTranscription을 낸다(부르는 쪽이 실패한 파일만 다시 한다)."""
         audios = list(audios)
         if not audios:
             return []
@@ -374,10 +383,13 @@ class SpeechEngine:
 
             mappings = [[] for _ in audios]
             current = [-1 if count > 1 else 0]
+            places = {str(audio): index for index, audio in enumerate(audios)}
 
-            def on_line(line, mappings=mappings, current=current):
-                if count > 1 and _PROCESSING.search(line):
-                    current[0] = min(count - 1, current[0] + 1)
+            def on_line(line, mappings=mappings, current=current, places=places):
+                opened = _PROCESSING.search(line) if count > 1 else None
+                if opened:
+                    # 읽지 못한 파일은 이 줄 없이 지나가므로, 순서를 세지 않고 이름으로 찾는다.
+                    current[0] = places.get(opened.group(1), min(count - 1, current[0] + 1))
                 index = max(0, current[0])
                 found = _PROGRESS.search(line)
                 if found and progress:
@@ -399,24 +411,30 @@ class SpeechEngine:
                 if progress:
                     progress(0.0)
                 continue
-            results = [out.with_suffix('.json') for out in outs]
-            if code == 0 and all(result.is_file() for result in results):
-                transcripts = []
-                for result, mapping in zip(results, mappings):
-                    raw = result.read_bytes().decode('utf-8', 'replace')
+            seconds = (time.monotonic() - started) / count
+            transcripts, unreadable = [], ''
+            for out, mapping in zip(outs, mappings):
+                result = out.with_suffix('.json')
+                transcript = None
+                if result.is_file():
                     try:
-                        data = json.loads(raw, strict=False)
+                        data = json.loads(result.read_bytes().decode('utf-8', 'replace'), strict=False)
+                        if mapping:
+                            data[speech.VAD_MAP_KEY] = mapping  # [원래 시작, 원래 끝, 처리 시작, 처리 끝] ms
+                        transcript = Transcript(data, build, seconds, tail)
                     except ValueError as exc:
-                        errors.append('%s: unreadable result (%s)' % (build, exc))
-                        break
-                    if mapping:
-                        data[speech.VAD_MAP_KEY] = mapping  # [원래 시작, 원래 끝, 처리 시작, 처리 끝] ms
-                    transcripts.append(data)
-                else:
-                    seconds = time.monotonic() - started
-                    return [Transcript(data, build, seconds / count, tail) for data in transcripts]
-                continue
-            errors.append('%s exit %s: %s' % (build, code, ' / '.join(line for line in tail[-4:] if line)))
+                        unreadable = unreadable or 'unreadable result (%s)' % exc
+                transcripts.append(transcript)
+            finished = sum(item is not None for item in transcripts)
+            if code == 0 and finished == count:
+                return transcripts
+            if code == 0 and unreadable:
+                errors.append('%s: %s' % (build, unreadable))
+            else:
+                errors.append('%s exit %s: %s' % (build, code, ' / '.join(line for line in tail[-4:] if line)))
+            if count > 1 and finished:
+                raise PartialTranscription('Speech recognition finished %d of %d files: %s' % (
+                    finished, count, errors[-1]), transcripts)
             if progress:
                 progress(0.0)
         raise RuntimeError('Speech recognition failed: ' + ' | '.join(errors))

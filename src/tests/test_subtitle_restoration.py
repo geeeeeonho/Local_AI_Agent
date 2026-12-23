@@ -163,3 +163,19 @@ def test_requests_pack_short_segments_and_skip_letterless_ones():
     assert len(requests) == 3 and all(len(shown['segments']) <= RESTORE_BATCH for shown, _ids in requests)
     long = [_segment(*(' word',) * 40) for _ in range(10)]                     # 구간 글 200자씩
     assert [len(shown['segments']) for shown, _ids in restoration_requests(long, range(10))] == [4, 4, 2]
+
+
+def test_particles_and_possessives_after_a_name_are_kept():
+    """'김민수가'를 '김민수'와 비슷한 오타로 보고 조사를 지웠다."""
+    def fixed(terms, *words):
+        return asr_review.correct_names([_segment(*words)], terms)[0][0].text
+    assert fixed(['김민수'], ' 김민수가', ' 왔어요') == '김민수가 왔어요'
+    assert fixed(['김민수'], ' 김민수씨를', ' 봤어요') == '김민수씨를 봤어요'
+    assert fixed(['iPhone'], ' iPhone이', ' 좋아요') == 'iPhone이 좋아요'
+    assert fixed(['Johnson'], " Johnson's", ' car') == "Johnson's car"
+    assert fixed(['Smith'], ' The', ' Smiths', ' left.') == 'The Smiths left.'
+    # 이름이 틀렸으면 이름만 고치고 뒤에 붙은 말은 지킨다
+    assert fixed(['Catherine'], " Katherine's", ' car') == "Catherine's car"
+    assert fixed(['한국과학기술원'], ' 한국과학기슬원에서', ' 만나요') == '한국과학기술원에서 만나요'
+    # 조사처럼 끝나지만 이름의 일부인 글자는 두 번 붙거나 떨어지지 않는다
+    assert fixed(['제주특별자치도'], ' 제주특벌자치도', ' 여행') == '제주특별자치도 여행'
