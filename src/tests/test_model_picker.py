@@ -70,26 +70,36 @@ def open_translation(w, svc):
 def test_table_lists_models_by_level_with_their_gpu_share(ui):
     w, svc, _ = ui
     picker = open_translation(w, svc)
-    assert picker.table.get_children() == (HIGH, MID, 'mine:latest', 'bge-m3:567m')
+    assert list(picker.buttons) == [HIGH, MID, 'mine:latest', 'bge-m3:567m']
     rows = {row['name']: row for row in picker.rows}
     assert (rows[MID]['level'], rows[MID]['roles'], rows[MID]['gpu']) == ('중', '무검열', '10.4 GiB · 65%')
     assert rows[MID]['state'] == '여유 있음'
     assert rows[HIGH]['gpu'].endswith('110%')
     assert rows[HIGH]['state'] == 'GPU 초과 · 약 12토큰/초'
-    assert rows['mine:latest']['roles'] == '분류 없음'
+    assert [row['heading'] for row in picker.rows] == [
+        '상 단계 · 13GB 초과', '중 단계 · 7~13GB', '분류표에 없는 모델', '번역에 쓰지 않는 모델']
+    assert 'disabled' in picker.buttons['bge-m3:567m'].state()
     assert rows['bge-m3:567m']['state'] == '번역 불가'
 
 
 def test_row_and_combobox_choose_the_same_model(ui):
     w, svc, _ = ui
     picker = open_translation(w, svc)
-    picker.table.selection_set(MID); pump(w, lambda: w.translation_model.get() == MID)
+    picker.buttons[MID].invoke(); pump(w)
+    assert w.translation_model.get() == MID == w.translation_model_box.get()
     assert '중 단계 · 무검열 · 예상 GPU 10.4 GiB · 65%' in picker.summary.cget('text')
     assert float(picker.bar['value']) == pytest.approx(65)
-    w.translation_model.set(HIGH); pump(w, lambda: picker.table.selection() == (HIGH,))
+    w.translation_model.set(HIGH); pump(w)
+    assert 'selected' in picker.buttons[HIGH].state() and 'selected' not in picker.buttons[MID].state()
     assert float(picker.bar['value']) == 100
-    w.translation_folds.sections['models'].toggle(); pump(w)
-    assert not picker.table.winfo_ismapped() and picker.summary.winfo_ismapped()    # 접어도 요약은 남는다
+    # 비교표는 접힌 채 시작하고 요약은 늘 보인다. 펼친 상태는 다음에 열 때도 그대로다.
+    models = w.translation_folds.sections['models']
+    assert not picker.table.winfo_ismapped() and picker.summary.winfo_ismapped()
+    models.button.invoke(); pump(w, picker.table.winfo_ismapped)
+    pump(w, lambda: svc.settings.translation_preferences().get('folded') == '+models', timeout=4)
+    models.set_expanded(False, notify=False)
+    w._translation_prefs_loaded = False
+    w.translation_opened(); pump(w, lambda: models.expanded, timeout=4)
 
 
 def test_names_stay_selectable_when_the_guide_cannot_be_read(ui):
@@ -99,7 +109,7 @@ def test_names_stay_selectable_when_the_guide_cannot_be_read(ui):
     svc.translator.local_models = lambda: [MID]
     w.navigate('tools'); w.open_tool('translate')
     pump(w, lambda: w.translation_model.get() == MID and not w.runner.busy('tools.models.guide'), timeout=5)
-    assert w.translation_model_picker.table.get_children() == (MID,)
+    assert list(w.translation_model_picker.buttons) == [MID]
 
 
 def test_model_cards_show_their_share_of_the_gpu(ui):
