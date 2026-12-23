@@ -62,6 +62,7 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         self.pages = {};self.page_scrolls = {};self.hosts = {};self.presenters = {};self.nav = {}
         self._model_records = {};self._projects = {};self.project_boxes = []
         self._stack_rows = {};self._catalog = None;self.choice_vars = {}
+        self.model_pickers = []; self._model_guide = None
         self._gpu_advisor_snapshot = None; self._gpu_inspected_model = None
         self._model_confirm_signature = None
         self._accounts = {}
@@ -1058,22 +1059,17 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
     def update_gpu_advisor_view(self):
         if not hasattr(self, 'gpu_bars'):
             return
-        from services.models.advisor import fit_for, projection, with_local
+        from services.models.advisor import is_loaded, projection
         snapshot = self._gpu_advisor_snapshot or {}
         tag = self._gpu_inspected_model
         self.gpu_selected_model.set(
             '모델: ' + model_display_name(tag, limit=30) if tag
             else '모델 카드를 선택하세요')
-        estimate = snapshot.get('estimates', {}).get(tag)
-        if estimate is None:
-            estimate = fit_for(tag, self.services.models.catalog_memory_gb(tag))
         context = self.gpu_context_tokens()
-        # A model on disk is re-estimated for the chosen context from its own
-        # GGUF numbers; nothing is read again.
-        estimate = with_local(estimate, estimate.get('local'), context)
+        estimate = self._gpu_estimate(tag)
+        self._update_gpu_card_notes()
         self.gpu_breakdown.set(self.gpu_breakdown_text(tag, estimate, context))
-        loaded = {str(name).casefold() for name in snapshot.get('loaded_tags', ())}
-        same = bool(snapshot.get('loaded_known') and tag and tag.casefold() in loaded)
+        same = is_loaded(snapshot, tag)
         values = projection(snapshot.get('gpu'), estimate, same_model_loaded=same)
         if not values['available']:
             self.gpu_hardware_line.set(values['reason'])
@@ -1124,6 +1120,34 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
             if not snapshot.get('loaded_known'):
                 note += ' · Ollama 적재 상태 미확인'
         self.gpu_fit_note.set(note + '\n실제 점유량은 컨텍스트와 다른 앱 사용량에 따라 달라집니다.')
+
+    def _gpu_estimate(self, tag):
+        """The GPU panel's estimate for one model at the chosen context."""
+        from services.models.advisor import estimate_for
+        return estimate_for(self._gpu_advisor_snapshot, tag,
+                            self.services.models.catalog_memory_gb(tag),
+                            self.gpu_context_tokens())
+
+    def _update_gpu_card_notes(self):
+        """Put each model's share of this GPU before its card note ('GPU 65% · …')."""
+        gpu = (self._gpu_advisor_snapshot or {}).get('gpu')
+        for tag, notes in getattr(self, 'gpu_card_notes', {}).items():
+            need = self._gpu_estimate(tag).get('need_gib') if gpu else None
+            share = f"GPU {need / gpu['total_gib'] * 100:.0f}%" if need else ''
+            for note, variable in notes:
+                variable.set(' · '.join(filter(None, (share, note))))
+
+    # Model pickers in the tools: classification table and GPU estimate.
+    def refresh_model_guide(self):
+        """One background read feeds every tool's model picker."""
+        self.run_task('tools.models.guide', self.services.models.choice_guide,
+                      self.show_model_guide, mutate=False, announce=False,
+                      error=lambda _error: None)      # 이름만으로도 모델은 고를 수 있다
+
+    def show_model_guide(self, guide):
+        self._model_guide = guide
+        for picker in self.model_pickers:
+            picker.set_guide(guide)
 
     @staticmethod
     def gpu_breakdown_text(tag, estimate, context):
@@ -1303,6 +1327,7 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         self.choice_statuses={}
         self.choice_status_labels={}
         self.choice_cards={}
+        self.gpu_card_notes={}
         self.catalog_detail_widgets={}
         self.catalog_groups={}
         # What the name/view filter works on: each card with its model tag,
@@ -1331,8 +1356,9 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         all_roles.pack(side='right')
         # Roles are rows and 상/중/하 are columns: one tier of every role lines
         # up under one heading, and every tier card is visible without folding.
-        levels=[tier['level_label'] for tier in (groups['roles'][0]['tiers'] if groups['roles'] else ())]
-        matrix=CatalogMatrix(self.choice_body,[label+' 단계' for label in levels] or ['상 단계','중 단계','하 단계'])
+        # Each heading says what the level means: the memory a model runs in.
+        matrix=CatalogMatrix(self.choice_body,[f'{label} 단계 · {memory}'
+                                               for _key,label,memory in catalog['levels']])
         self.catalog_matrix=matrix
         states=self._catalog_states()
 
@@ -1680,14 +1706,17 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
             # Beside the size when it fits; on its own line under it when the
             # card is narrow. Decided from the text's own width (two fixed
             # states), so re-placing the label cannot feed back into the check.
-            note_label=ttk.Label(card,text=model['note'],style='Manage.CardMuted.TLabel',
-                                 justify='left')
-            def place_note(_event=None,label=note_label,row=meta,size=size_label):
+            note_text=tk.StringVar(master=self.root,value=model['note'])
+            self.gpu_card_notes.setdefault(tag,[]).append((model['note'],note_text))
+            note_label=ttk.Label(card,textvariable=note_text,style='Manage.CardMuted.TLabel',
+                                 justify='left',wraplength=150)
+            wrap_to_parent(note_label,inset=38,minimum=110)
+            def place_note(_event=None,label=note_label,row=meta,text=note_text):
                 font=tkfont.nametofont('TkDefaultFont')
                 try:font=tkfont.Font(root=label,font=ttk.Style(label).lookup(label.cget('style'),'font'))
                 except tk.TclError:pass
                 used=sum(widget.winfo_reqwidth()+8 for widget in row.pack_slaves() if widget is not label)
-                inline=row.winfo_width()-used>=font.measure(model['note'])+12
+                inline=row.winfo_width()-used>=font.measure(text.get())+12
                 where=str(label.pack_info().get('in')) if label.winfo_manager() else ''
                 if inline and where!=str(row):
                     label.pack_forget()
@@ -1697,6 +1726,7 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
                     label.pack(in_=card,after=row,anchor='w',padx=(20,0))
             note_label.pack(in_=meta,side='left',padx=(8,0))
             meta.bind('<Configure>',place_note,add='+')
+            note_text.trace_add('write',lambda *_:place_note())
 
     def toggle_catalog_detail(self,tag):
         if not hasattr(self,'_catalog_detail_state'):

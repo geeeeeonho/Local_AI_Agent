@@ -611,6 +611,11 @@ def _job_context(units, *, think=False, audit_think=True):
     return max(8192, ctx)
 
 
+def typical_context():
+    """보통 길이 문서를 번역할 때의 문맥 창(토큰). 화면의 예상 GPU 사용량이 실제 번역과 같은 기준을 쓰게 한다."""
+    return _job_context([])
+
+
 def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,notes=None,think=None,attempt=0,think_tokens=None,drafts=None):
     # 시스템 지시문은 작업 내내 똑같이 유지한다. Ollama는 앞부분이 같은 프롬프트의 계산 결과를
     # 재사용하므로(프롬프트 캐시) 배치마다 달라지는 내용은 모두 사용자 메시지 뒤쪽에 둔다.

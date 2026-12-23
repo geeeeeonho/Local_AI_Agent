@@ -649,8 +649,10 @@ class SubtitleController:
         self.update_subtitle_destination()
 
     def refresh_subtitle_llms(self):
+        self.refresh_model_guide()
         def done(names):
             self.subtitle_llm_box.configure(values=names)
+            self.subtitle_llm_picker.set_names(names)
             if self.subtitle_llm.get() not in names:
                 self.subtitle_llm.set(self.services.translator.recommend_model(
                     names, self._subtitle_last.get('llm', '')))

@@ -375,8 +375,11 @@ def _summary_row(parent, w):
     return frame
 
 
-def _tree_frame(parent, columns, headings, widths, height):
-    """A tree with both-axis navigation and narrow-window column reflow."""
+def tree_frame(parent, columns, headings, widths, height, *, keep=()):
+    """A tree with both-axis navigation and narrow-window column reflow.
+
+    ``keep`` names short columns (numbers) that must not shrink with the rest.
+    """
     wrapper=ttk.Frame(parent)
     tree=ttk.Treeview(wrapper,columns=columns,show='headings',height=height)
     for key,title,width in zip(columns,headings,widths):
@@ -400,8 +403,10 @@ def _tree_frame(parent, columns, headings, widths, height):
         if natural<=available:
             targets=list(widths)
         else:
-            ratio=available/natural
-            targets=[max(60,int(width*ratio)) for width in widths]
+            kept=sum(width for key,width in zip(columns,widths) if key in keep)
+            ratio=max(0,available-kept)/max(1,natural-kept)
+            targets=[width if key in keep else max(60,int(width*ratio))
+                     for key,width in zip(columns,widths)]
             excess=sum(targets)-available
             if excess>0:
                 for index in sorted(range(len(targets)),key=lambda x:targets[x],reverse=True):
@@ -781,7 +786,7 @@ def _stack(parent, w):
     w.stack_summary = tk.StringVar(master=w.root,
                                    value='메모리와 설치 상태를 아직 확인하지 않았습니다.')
     layout.fixed(lambda box: _label(box, w.stack_summary))
-    w.stack_tree = layout.grows(lambda box: _tree_frame(
+    w.stack_tree = layout.grows(lambda box: tree_frame(
         box, ('role', 'model', 'need', 'disk'),
         ('역할', '지금 선택될 모델', '필요 메모리', '디스크'), (170, 430, 110, 90), 6)).tree
     w.stack_tree.bind('<<TreeviewSelect>>', lambda event: w.show_stack_detail())
@@ -832,7 +837,7 @@ def _disk(parent, w):
     layout.fixed(lambda box: _label(box, w.sharing_summary), pad=(0, 8))
     w.external_store_summary = tk.StringVar(master=w.root, value='일반 Ollama 경로 상태 미확인')
     layout.fixed(lambda box: _label(box, w.external_store_summary), pad=(0, 7))
-    w.model_tree = layout.grows(lambda box: _tree_frame(
+    w.model_tree = layout.grows(lambda box: tree_frame(
         box, ('name', 'size', 'shared', 'exclusive', 'status'),
         ('Model', 'Size (GiB)', 'Shared', 'Exclusive', 'Files'),
         (330, 100, 100, 100, 140), 7)).tree

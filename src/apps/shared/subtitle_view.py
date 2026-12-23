@@ -11,6 +11,7 @@ from services.tools.languages import SOURCE_LABELS, TARGET_LABELS
 from .translation_view import STYLES
 from .widgets import FoldGroup, ScrollArea, SideBySide, note, set_text, status_line, text_box, wrap_to_parent, stage_badge
 from .glossary_editor import GlossaryEditor
+from .model_picker import ModelPicker
 
 FORMATS = {'SRT (가장 널리 쓰임)': ('srt',), 'WebVTT (웹·유튜브)': ('vtt',), 'SRT + WebVTT': ('srt', 'vtt')}
 QUALITIES = {'최고 정확도 (정밀 단어 시각 · 느림)': 'best', '균형': 'balanced', '빠름': 'fast'}
@@ -201,6 +202,8 @@ def build(parent, w, toolbar=None):
     ttk.Button(row, text='↻', width=3, command=w.refresh_subtitle_llms).pack(side='right', padx=(4, 0))
     w.subtitle_llm_box = ttk.Combobox(row, textvariable=w.subtitle_llm, values=(), state='readonly')
     w.subtitle_llm_box.pack(side='left', fill='x', expand=True, padx=(6, 0))
+    w.subtitle_llm_picker = ModelPicker(w.subtitle_translate_options, w, w.subtitle_llm,
+        folds.add(w.subtitle_translate_options, 'models', '모델 분류표 · 예상 GPU 사용량', padding=6, pady=(8, 0)))
     _check(w.subtitle_translate_options, '번역 자막을 원본 이름으로 저장', w.subtitle_main_name,
            '번역 자막이 "영상.srt"가 되어 재생기가 바로 불러오고, 원어 자막은 "영상.<원어>.srt"(예: 영상.ja.srt)로 '
            '저장합니다. 끄면 원어 자막이 "영상.srt", 번역 자막이 "영상.<번역 언어>.srt"입니다.')

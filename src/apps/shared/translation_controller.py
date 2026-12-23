@@ -277,8 +277,10 @@ class TranslationController:
     def refresh_translation_models(self):
         self.translation_say('Working','로컬 모델 확인 중...')
         fetch=self.services.translator.local_models
+        self.refresh_model_guide()
         def done(names):
             self.translation_model_box.configure(values=names)
+            self.translation_model_picker.set_names(names)
             if self.translation_model.get() not in names:
                 # 지난번 모델 → 번역에 무난한 모델 순으로 자동 선택(직접 고를 필요 없게)
                 self.translation_model.set(self.services.translator.recommend_model(

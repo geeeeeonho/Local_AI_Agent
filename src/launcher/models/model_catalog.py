@@ -352,6 +352,16 @@ def level_label(key: str) -> str:
     return key
 
 
+def level_range(key: str) -> str:
+    """등급의 실행 메모리 범위를 화면용 글로('7~13GB'). 경계는 LEVELS 하나만 본다."""
+    for k, _label, lo, hi in LEVELS:
+        if k == key:
+            if lo <= 0:
+                return "%gGB 이하" % hi
+            return "%gGB 초과" % lo if hi >= MAX_MODEL_GB else "%g~%gGB" % (lo, hi)
+    return ""
+
+
 def by_level() -> Dict[str, List[CatalogEntry]]:
     """등급 -> 그 등급의 카탈로그 항목(무거운 것부터)."""
     out: Dict[str, List[CatalogEntry]] = {k: [] for k in LEVEL_KEYS}
@@ -457,5 +467,5 @@ __all__ = [
     "memory_gb", "install_pairs", "replaced_tags", "recommended_for", "download_gb",
     "find_installed", "is_installed", "canonicalize_installed",
     "MEMORY_BUDGET_GB", "MAX_MODEL_GB", "LEVELS", "LEVEL_KEYS",
-    "level_of", "level_label", "by_level", "plan_by_level",
+    "level_of", "level_label", "level_range", "by_level", "plan_by_level",
 ]

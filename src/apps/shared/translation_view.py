@@ -10,6 +10,7 @@ from services.tools.languages import SOURCE_LABELS, TARGET_LABELS, LANGUAGES as 
 CODES={item.label:item.code for item in _ALL if item.target}
 from .widgets import FoldGroup, note, text_box, set_text, status_line, ScrollArea, wrap_to_parent, stage_badge
 from .glossary_editor import GlossaryEditor
+from .model_picker import ModelPicker
 
 KINDS={'자동 감지':'auto','일반 문서':'general','소설':'novel','대본 / 대사':'script',
        '자막':'subtitle','코드 포함 문서':'code','구조화 데이터':'structured'}
@@ -104,6 +105,8 @@ def build(parent,w,toolbar=None):
     ttk.Button(row,text='↻',width=3,command=w.refresh_translation_models).pack(side='right',padx=(4,0))
     w.translation_model_box=ttk.Combobox(row,textvariable=w.translation_model,values=(),state='readonly',width=12)
     w.translation_model_box.pack(side='left',fill='x',expand=True,padx=(6,0))
+    w.translation_model_picker = ModelPicker(basic, w, w.translation_model,
+        folds.add(basic, 'models', '모델 분류표 · 예상 GPU 사용량', padding=6, pady=(8, 0)))
 
     # 고급 설정: 기본값으로 충분하면 열 필요가 없다. 바꾼 값은 다음에도 기억한다.
     w.translation_advanced_button=ttk.Button(body,text='고급 설정 ▸',command=w.toggle_translation_advanced)

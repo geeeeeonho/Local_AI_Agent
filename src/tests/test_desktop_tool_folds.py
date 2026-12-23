@@ -21,7 +21,7 @@ def test_translation_sections_fold_and_the_choice_is_remembered(ui):
     w, svc, _ = ui
     _open_translation(w)
     folds = w.translation_folds
-    assert set(folds.sections) == {'source', 'method', 'glossary', 'preview'}
+    assert set(folds.sections) == {'source', 'models', 'method', 'glossary', 'preview'}
     preview = folds.sections['preview']
     assert preview.expanded and preview.body.winfo_ismapped()
     preview.button.invoke(); pump(w)
@@ -50,7 +50,7 @@ def test_subtitle_sections_fold_and_are_remembered(ui, fake_engine):
     w.navigate('tools'); w.open_tool('subtitles')
     pump(w, lambda: w.subtitle_model.get() != '', timeout=5)
     folds = w.subtitle_folds
-    assert set(folds.sections) == {'source', 'script', 'resync', 'translate', 'rules', 'hint', 'preview'}
+    assert set(folds.sections) == {'source', 'script', 'resync', 'translate', 'models', 'rules', 'hint', 'preview'}
     assert folds.sections['script'].expanded                     # 파일 구획 옆에 나란히 보인다
     folds.sections['translate'].toggle(); pump(w)
     pump(w, lambda: set(svc.settings.subtitle_preferences().get('folded', '').split(',')) ==
