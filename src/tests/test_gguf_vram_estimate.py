@@ -39,11 +39,72 @@ def test_another_context_needs_no_second_read(tmp_path):
     assert longer['kv_gib'] == pytest.approx(parts['kv_gib'] * 4)
 
 
-def test_per_layer_kv_heads_use_the_largest(tmp_path):
+def test_per_layer_kv_heads_are_added_up(tmp_path):
     meta = llama_meta(kv_heads=8)
     meta['llama.attention.head_count_kv'] = [4] * 16 + [8] * 16
-    info = gguf.shape(gguf.read_metadata(write_gguf(tmp_path / 'm.gguf', meta)))
-    assert info['kv_heads'] == 8
+    parts = gguf.estimate(gguf.GIB, gguf.read_metadata(write_gguf(tmp_path / 'm.gguf', meta)),
+                          context=8192)
+    assert parts['kv_gib'] == pytest.approx(0.75)
+
+
+# Cache sizes (MiB, f16) that llama.cpp itself printed when Ollama 0.40 loaded
+# these models; the headers below hold the same numbers as the real files.
+MEASURED = {
+    # 40 window layers + 8 whole-context layers with a single KV head. Measured
+    # in q8_0 (340 + 68 and 340 + 136), converted to f16.
+    'gemma4-12b': (llama_meta('gemma4', 48, 16, [8, 8, 8, 8, 8, 1] * 8, 3840, 262144), {
+        'attention.key_length': 512, 'attention.value_length': 512,
+        'attention.key_length_swa': 256, 'attention.value_length_swa': 256,
+        'attention.sliding_window': 1024, 'attention.shared_kv_layers': 0,
+        'attention.sliding_window_pattern': [True] * 5 + [False],
+    }, {8192: 768, 16384: 896}),
+    # The last 18 layers read the cache of earlier ones.
+    'gemma4-e4b': (llama_meta('gemma4', 42, 8, 2, 2560, 131072), {
+        'attention.key_length': 512, 'attention.value_length': 512,
+        'attention.key_length_swa': 256, 'attention.value_length_swa': 256,
+        'attention.sliding_window': 512, 'attention.shared_kv_layers': 18,
+        'attention.sliding_window_pattern': [True] * 5 + [False],
+    }, {16384: 256 + 60}),
+    # The header names a window but not which layers use it.
+    'gemma3-1b': (llama_meta('gemma3', 26, 4, 1, 1152, 32768), {
+        'attention.key_length': 256, 'attention.value_length': 256,
+        'attention.sliding_window': 512,
+    }, {16384: 64 + 33}),
+    # Three of four layers are recurrent and keep a state of fixed size.
+    'qwen35-4b': (llama_meta('qwen35', 32, 16, 4, 2560, 262144), {
+        'attention.key_length': 256, 'attention.value_length': 256,
+        'full_attention_interval': 4, 'ssm.conv_kernel': 4, 'ssm.state_size': 128,
+        'ssm.group_count': 16, 'ssm.inner_size': 4096,
+    }, {4096: 128 + 50.25, 16384: 512 + 50.25}),
+}
+
+
+@pytest.mark.parametrize('name', MEASURED)
+def test_kv_cache_matches_what_the_engine_allocates(tmp_path, name):
+    base, extra, measured = MEASURED[name]
+    arch, meta = base['general.architecture'], dict(base)
+    for key, value in extra.items():
+        if isinstance(value, list):
+            value = value * (base[arch + '.block_count'] // len(value))
+        meta[arch + '.' + key] = value
+    header = gguf.read_metadata(write_gguf(tmp_path / 'm.gguf', meta))
+    parts = gguf.estimate(gguf.GIB, header)
+    for context, mib in measured.items():
+        assert gguf.at_context(parts, context)['kv_gib'] * 1024 == pytest.approx(mib)
+
+
+def test_window_layers_without_a_known_pattern_count_in_full(tmp_path):
+    meta = llama_meta()
+    meta['llama.attention.sliding_window'] = 1024
+    parts = gguf.estimate(gguf.GIB, gguf.read_metadata(write_gguf(tmp_path / 'm.gguf', meta)),
+                          context=8192)
+    assert parts['kv_gib'] == pytest.approx(1.0)
+
+
+def test_per_layer_array_shorter_than_the_model_is_an_error():
+    meta = llama_meta(kv_heads=[8] * 4)
+    with pytest.raises(gguf.GgufError):
+        gguf.shape(meta)
 
 
 @pytest.mark.parametrize('payload', [b'', b'GGU', b'NOPE' + b'\0' * 64,

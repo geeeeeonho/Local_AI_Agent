@@ -20,6 +20,9 @@ def _value(value):
         if value and isinstance(value[0], str):
             body = b''.join(_string(item) for item in value)
             return struct.pack('<I', 9) + struct.pack('<IQ', 8, len(value)) + body
+        if value and isinstance(value[0], bool):
+            body = b''.join(struct.pack('<?', item) for item in value)
+            return struct.pack('<I', 9) + struct.pack('<IQ', 7, len(value)) + body
         body = b''.join(struct.pack('<I', item) for item in value)
         return struct.pack('<I', 9) + struct.pack('<IQ', 4, len(value)) + body
     raise TypeError(value)
