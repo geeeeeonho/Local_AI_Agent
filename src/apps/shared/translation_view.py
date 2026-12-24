@@ -13,6 +13,7 @@ CODES={item.label:item.code for item in _ALL if item.target}
 from .widgets import FieldGrid, FoldGroup, OptionList, note, text_box, set_text, status_line, ScrollArea, wrap_to_parent, stage_badge
 from .glossary_editor import GlossaryEditor
 from .model_picker import ModelPicker
+from .reference_picker import ReferencePicker
 
 KINDS={'자동 감지':'auto','일반 문서':'general','소설':'novel','대본 / 대사':'script',
        '자막':'subtitle','코드 포함 문서':'code','구조화 데이터':'structured'}
@@ -43,6 +44,7 @@ def _variables(w):
 
 
 def build(parent,w,toolbar=None):
+    from .translation_controller import DOCUMENT_PATTERN,friendly_error     # 컨트롤러가 이 모듈을 먼저 읽는다
     _variables(w)
 
     # ── 상단 고정: 실행 버튼(도구 목록 줄) · 상태 · 진행률 ──
@@ -85,6 +87,8 @@ def build(parent,w,toolbar=None):
     path_entry.bind('<Return>',lambda _e:w.analyze_translation_file())
     w.translation_destination=ttk.Label(basic,text='',style='Muted.TLabel',justify='left',wraplength=600)
     w.translation_destination.pack(anchor='w',fill='x',pady=(8,0));wrap_to_parent(w.translation_destination,inset=40)
+    w.translation_reference=ReferencePicker(basic,w,key='tools.translate.reference',pattern=DOCUMENT_PATTERN,
+        target=w.translation_language,friendly=friendly_error,on_change=w.update_translation_steps)
 
     # ── 2단계: 무엇으로 어떻게 번역할지 ──
     setup=folds.step(body,'setup','언어와 모델',number=2).body

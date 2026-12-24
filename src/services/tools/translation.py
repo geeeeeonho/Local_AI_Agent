@@ -29,6 +29,7 @@ from .translation_memory import (Checkpoint, TranslationMemory, default_protecto
                                  job_key, json_object, prune, strip_reasoning, update_rolling, ROLLING_PAIRS,
                                  term_candidate)
 
+from . import translation_reference
 from .translation_metrics import TranslationMetrics, RequestStats, BudgetExceeded
 from .languages import (LANGUAGES as LANGUAGE_TABLE, ReviewError, check_output, check_numbers, detect_language,
                         leftover_fragments,
@@ -81,6 +82,7 @@ class Result:
     revision: object = field(default=None, compare=False, repr=False)
     metrics: dict = field(default_factory=dict, compare=False, repr=False)
     pre_review: tuple = ()             # 번역 전 용어 검토로 고친 용어(TermAdvice)
+    reference: tuple = ()              # 맥락을 이어받은 이전 회차 번역본의 파일 이름
 
 # 모델 응답 형식을 Ollama 문법 제약(format)으로 강제한다.
 # 각 항목을 {id, text} 객체로 받는다. 문자열 안에 'id: 0, text:'를 흉내 내는 대신 구조로 답하게 하고,
@@ -1487,7 +1489,7 @@ def _save_partial(output,doc,state,encoding,source_path):
 REVISION_RECORD = 1
 
 
-def _folder_key(folder,output,plan,options,labels=None,*,shared=True):
+def _folder_key(folder,output,plan,options,labels=None,*,shared=True,reference=None):
     """폴더 작업 기록 이름. 같은 폴더·결과 폴더·모델·언어·문체·파일 목록이면 다시 실행해도 같다.
     shared=False(폴더 맥락 공유 끔)는 이어하기용 파일 기록만 담으므로 공유 메모리 기록과 이름을 나눈다."""
     labels=labels or {}
@@ -1498,6 +1500,8 @@ def _folder_key(folder,output,plan,options,labels=None,*,shared=True):
     for name in ('kind','stage','precise','source_language','glossary','pre_review'):
         if options.get(name):
             fields[name]=options[name]
+    if reference is not None:
+        fields['reference']=reference.key
     if not shared:
         fields['shared']=False
     material=json.dumps(fields,ensure_ascii=False,sort_keys=True)
@@ -1700,6 +1704,7 @@ class FolderResult:
     # ((상대 경로, Result), ...): 중단 전 실행에서 끝내 이번에 건너뛴 파일(skipped에도 있다). 이어서 끝낸
     # 폴더도 용어 검토·수정이 폴더 전체에 미치게 한다. 결과 파일이 그 뒤에 바뀐 파일은 넣지 않는다.
     earlier: tuple = ()
+    reference: tuple = ()       # 맥락을 이어받은 이전 회차 번역본의 파일 이름(폴더 맥락 공유 시)
 
 
 def language_suffix(name):
@@ -1892,6 +1897,16 @@ class _Combined:
     source: str
     segments: tuple
     selected: str
+
+
+def _before_waiting(finished, waiting):
+    """이미 번역된 파일 [(상대 경로, 번역본, 원문)] → [(번역본, 원문, 줄거리를 이어받을지)]. 번역할 파일이 없으면 [].
+    이름 표기는 모든 번역본에서 찾고, 줄거리는 처음 번역할 파일보다 앞선 회차까지만 이어받는다."""
+    if not waiting:
+        return []
+    first = min(natural_key(path) for path in waiting)
+    return [(done, original, natural_key(rel) < first)
+            for rel, done, original in sorted(finished, key=lambda item: natural_key(item[0]))]
 
 
 def scan_folder(folder, exclude=None):
@@ -2114,6 +2129,7 @@ class TranslationService:
         self.last_metrics={}
         self.last_review_status={}
         self._ready_cache=None
+        self._stories={}        # (이전 회차 번역본, 모델) → 지난 줄거리: 여러 파일이 같은 번역본을 참고할 때
 
     recommend_model=staticmethod(recommend_model)
 
@@ -2205,7 +2221,7 @@ class TranslationService:
                        output_path=None,progress:Callable[[int,int],None]|None=None,
                        cancelled:Callable[[],bool]|None=None, resume=True,
                        keep_failed=False, glossary=None, precise=False,
-                       source_language='auto', shared=None, translate_name=False, pre_review=False,
+                       source_language='auto', shared=None, translate_name=False, pre_review=False, reference=(),
                        phase:Callable[[str,int,int],None]|None=None, partial=False) -> Result:
         """shared: 폴더 맥락 공유용 {'memory','lead_in','label','key','reviewed'}. 주면 문서 메모리를 새로
         만들지 않고 폴더 메모리(용어·인물·문체·앞 파일까지의 줄거리)를 이어받는다.
@@ -2213,6 +2229,7 @@ class TranslationService:
         번역한다(폴더 메모리를 받으면 폴더 쪽에서 이미 검토했다).
         phase(단계, 끝낸 수, 전체 수): 구간 번역(progress) 밖에서 시간이 드는 단계를 알린다. 단계는
         PHASES의 키다. 이게 없으면 화면은 0%(번역 전 검토)나 100%(마무리 검수)에서 멈춘 것처럼 보였다.
+        reference: 이미 번역된 앞 회차의 파일·폴더 경로들. 그 줄거리·말투·이름 표기를 이어받는다.
         partial: 중지·실패로 끝나면 그때까지 번역한 구간과 나머지 원문을 합친 '부분 번역' 파일
         (partial_output)을 남기고, 그 경로를 예외의 partial 속성에 붙인다. 끝까지 마치면 지운다.
         이어하기는 이 파일이 아니라 체크포인트에서 이어 간다(내용은 같다)."""
@@ -2257,6 +2274,7 @@ class TranslationService:
         units,prefixes,maps=_units(doc,frozenset(user_terms),cjk)
         if not units:
             raise ValueError('No translation units were found')
+        previous=self._load_reference(reference,target,exclude=(path,output),cancelled=cancelled)
         endpoint=self._ready(model)
         client=self._counted(self.client_factory(endpoint),cancelled)
         floor=_job_context(units,think=precise,audit_think=self.audit_think)
@@ -2281,6 +2299,8 @@ class TranslationService:
             extra['pre_review']=True
         if shared:
             extra['context']=shared['key']
+        if previous is not None:
+            extra['reference']=previous.key
         # 예전 체크포인트 키와 호환: 용어집만 있으면 예전 형식 그대로
         extra=(extra['terms'] if set(extra)=={'terms'} else extra) or None
         key=job_key(path,output,source,model,target,doc.selected,style,stage,extra=extra)
@@ -2305,17 +2325,23 @@ class TranslationService:
                                          speakers=dict(base.speakers),rolling=base.rolling)
                 checkpoint.save_memory(memory)
             if memory is None:
-                memory=initial_memory(client,model,doc,target,style,cancelled=cancelled)
+                learned=self._learn(client,model,previous,source,target,cancelled,phase)
+                memory=initial_memory(client,model,doc,target,style,cancelled=cancelled,
+                                      previous=learned and learned.for_planning())
+                self._inherit(memory,learned,checkpoint)
                 checkpoint.save_memory(memory)
+            settled,lead_in,_names=self._inherited(checkpoint)
+            if shared:
+                lead_in=list(shared.get('lead_in') or ())
             pre_advice,reviewed=(),frozenset(shared.get('reviewed',())) if shared else frozenset()
             client.metrics.stage='pre_review'
             if pre_review and not shared:
                 pre_advice,reviewed=self._pre_review(client,model,memory,[unit.text for unit in units],
-                                                     target,source_name,checkpoint,cancelled,skip=user_terms,
+                                                     target,source_name,checkpoint,cancelled,skip=set(user_terms)|settled,
                                                      fresh=not complete,
                                                      progress=lambda done,total:tell('pre_review',done,total))
+            reviewed|=settled
             memory.file_label=shared['label'] if shared else ''
-            lead_in=list(shared.get('lead_in') or ()) if shared else []
             # 사용자 용어가 모델이 만든 용어보다 우선한다(저장하지 않고 실행마다 적용).
             memory.terms.update(user_terms)
             memory.enforced=dict(user_terms)
@@ -2672,7 +2698,8 @@ class TranslationService:
             return Result(output,output_text,doc.detected,doc.selected,len(units),
                           memory.summary,memory.style,dict(memory.terms),resumed,client.calls,kept,
                           lines(review-failures),memory.rolling,tail,audit,fixed,len(alias),
-                          revision=revision,pre_review=pre_advice,metrics=client.metrics.report())
+                          revision=revision,pre_review=pre_advice,metrics=client.metrics.report(),
+                          reference=previous.names if previous is not None else ())
         except Exception as exc:
             if partial and progress_state.get('complete'):
                 saved=_save_partial(output,doc,progress_state,encoding,path)
@@ -2936,11 +2963,81 @@ class TranslationService:
         finally:
             point.close()
 
-    def _folder_memory(self,folder,output,plan,options,cancelled,labels=None):
+    # ── 이전 회차 번역본 ──
+    @staticmethod
+    def _load_reference(paths,target,*,exclude=(),cancelled=None):
+        """사용자가 고른 이전 회차 번역본(파일·폴더 경로들) → Reference. 고르지 않았으면 None.
+        폴더는 하위 폴더까지 이름의 자연 순서로 읽는다. 번역 언어로 된 글이 하나도 없으면 오류로 알린다."""
+        paths=[Path(item) for item in ([paths] if isinstance(paths,(str,Path)) else paths or ())]
+        if not paths:
+            return None
+        files=[]
+        for item in paths:
+            files+=scan_folder(item)[0] if item.is_dir() else [item]
+        skip={Path(item).resolve() for item in exclude}
+        files=[(item,None) for item in dict.fromkeys(files) if item.resolve() not in skip]
+        found=translation_reference.load(files,LANGUAGES[target],cancelled=cancelled)
+        if found is None:
+            raise ValueError('No usable previous translation: nothing in the target language was found')
+        return found
+
+    @staticmethod
+    def _with_finished(reference,finished,target,cancelled):
+        """고른 번역본에 결과 폴더의 끝난 회차(_before_waiting)를 이어 붙인다. 둘 다 없으면 None."""
+        found=translation_reference.load([(done,original) for done,original,_story in finished],LANGUAGES[target],
+                                         story={done for done,_original,story in finished if story},
+                                         cancelled=cancelled) if finished else None
+        if reference is None or found is None:
+            return reference or found
+        return translation_reference.Reference(reference.episodes+found.episodes,reference.story+found.story)
+
+    def _learn(self,client,model,reference,new_source,target,cancelled,phase=None):
+        """이전 회차에서 이어받을 것(Learned). 참고할 번역본이 없으면 None. 같은 번역본의 줄거리는 한 번만 요약한다."""
+        if reference is None:
+            return None
+        tell=(lambda done,total:phase('reference',done,total)) if phase else None
+        if tell:
+            tell(0,0)
+        key=(reference.key,model)
+        learned=translation_reference.learn(client,model,reference,new_source,LANGUAGES[target],
+                                            summary=self._stories.get(key),cancelled=cancelled,progress=tell)
+        if learned.summary:
+            self._stories[key]=learned.summary
+        return learned
+
+    @staticmethod
+    def _inherit(memory,learned,point):
+        """이어받은 것을 메모리에 얹고, 확정된 용어와 앞 회차의 마지막 줄을 작업 기록에 남긴다(이어하기용)."""
+        if learned is not None:
+            settled=learned.apply(memory)
+            point.set_secret('reference',json.dumps({'settled':sorted(settled),'tail':list(learned.tail),
+                                                     'names':list(learned.names)},ensure_ascii=False))
+
+    @staticmethod
+    def _inherited(point):
+        """_inherit로 남긴 (다시 검토하지 않을 용어, 앞 문맥 줄들, 참고한 파일 이름들)."""
+        data=json.loads(point.get_secret('reference') or '{}')
+        return frozenset(data.get('settled',())),list(data.get('tail',())),tuple(data.get('names',()))
+
+    def inspect_reference(self,paths,target,source=None):
+        """화면용: 고른 이전 회차 번역본에서 읽을 수 있는 회차 수와 원문 짝을 찾은 회차 수."""
+        found=self._load_reference(paths,target,exclude=(source,) if source else ())
+        return len(found.episodes),sum(item.original is not None for item in found.episodes)
+
+    @staticmethod
+    def previous_episodes(path,target):
+        """번역할 파일·폴더의 앞 회차로 보이는 번역본(이름이 번호만 다른 것)."""
+        try:
+            return translation_reference.find_previous(path,LANGUAGES[target])
+        except OSError:
+            return ()
+
+    def _folder_memory(self,folder,output,plan,options,cancelled,labels=None,reference=None,finished=()):
         """폴더 전체 표본·반복 고유명사로 공유 메모리를 한 번 만든다(중단 후 재실행 시 재사용).
-        labels: 원본 폴더 밖에 있는 파일(영상·음성에서 만든 자막)의 폴더 기준 이름."""
+        labels: 원본 폴더 밖에 있는 파일(영상·음성에서 만든 자막)의 폴더 기준 이름.
+        reference: 사용자가 고른 이전 회차 번역본. finished: 결과 폴더에 이미 번역돼 있는 파일(_before_waiting)."""
         model=local_model_name(options['model'])
-        key=_folder_key(folder,output,plan,options,labels)
+        key=_folder_key(folder,output,plan,options,labels,reference=reference)
         point=Checkpoint(self.checkpoint_dir,key,protector=self.protector)
         try:
             memory=point.memory()
@@ -2971,12 +3068,17 @@ class TranslationService:
                                segments=tuple(samples),
                                selected=max(set(kinds),key=kinds.count) if kinds else 'general')
             client=self._counted(self.client_factory(endpoint),cancelled)
-            memory=initial_memory(client,model,combined,options.get('target','한국어'),
-                                  options.get('style','natural'),cancelled=cancelled,entities=entities)
+            target=options.get('target','한국어')
+            previous=self._with_finished(reference,finished,target,cancelled)
+            learned=self._learn(client,model,previous,combined.source,target,cancelled,options.get('phase'))
+            memory=initial_memory(client,model,combined,target,
+                                  options.get('style','natural'),cancelled=cancelled,entities=entities,
+                                  previous=learned and learned.for_planning())
+            self._inherit(memory,learned,point)
             point.save_memory(memory)
         return key,point,memory
 
-    def _folder_pre_review(self,point,memory,plan,options,cancelled,fresh=True):
+    def _folder_pre_review(self,point,memory,plan,options,cancelled,fresh=True,settled=frozenset()):
         """폴더 메모리의 용어를 번역 전에 한 번 검토한다(파일마다 하지 않는다). 예문은 파일 표본에서 찾는다."""
         model=local_model_name(options['model'])
         lines=[]
@@ -2989,7 +3091,7 @@ class TranslationService:
         self._active=client
         try:
             return self._pre_review(client,model,memory,lines,options.get('target','한국어'),
-                                    getattr(memory,'source_language',''),point,cancelled,skip=user_terms,
+                                    getattr(memory,'source_language',''),point,cancelled,skip=set(user_terms)|settled,
                                     fresh=fresh,progress=(lambda done,total:phase('pre_review',done,total))
                                     if (phase:=options.get('phase')) else None)
         finally:
@@ -2998,7 +3100,7 @@ class TranslationService:
     def translate_folder(self,folder,*,output_dir=None,copy_others=True,shared_context=True,
                          progress:Callable[[int,int],None]|None=None,
                          on_file:Callable[[int,int,str],None]|None=None,
-                         cancelled:Callable[[],bool]|None=None,media=None,**options) -> FolderResult:
+                         cancelled:Callable[[],bool]|None=None,media=None,reference=(),**options) -> FolderResult:
         """폴더 안의 지원 파일을 모두 번역해 '폴더이름.언어코드' 폴더에 같은 구조·같은 파일 이름으로 만든다.
 
         - 결과 폴더에 이미 있는 파일은 건너뛴다(중단 후 다시 실행하면 남은 파일만 번역).
@@ -3010,6 +3112,9 @@ class TranslationService:
           앞 파일까지의 줄거리 요약과 마지막 문장들을 다음 파일로 넘긴다.
         - media(services.tools.subtitles.FolderMedia)를 주면 영상·음성 파일은 복사하지 않고, 먼저 자막을
           만들어(결과 폴더에 원어 자막) 그 자막을 다른 파일과 같은 폴더 메모리로 번역한다.
+        - reference(이미 번역된 앞 회차의 파일·폴더)를 주면 줄거리·말투·이름 표기를 이어받는다. 폴더를 한
+          작품으로 볼 때는 결과 폴더에 이미 번역돼 있는 회차도 함께 참고한다(번역을 마친 폴더에 다음 회차를
+          더해 다시 실행하는 경우). 이어하기 기록이 있으면 그 기록을 쓴다.
         """
         self._contexts.clear()
         folder=Path(folder).resolve()
@@ -3029,8 +3134,10 @@ class TranslationService:
             raise ValueError('No translatable files (TXT/JSON/MD/SRT/VTT/CSV/TSV/XLSX) in the folder')
         if len(files)>MAX_FOLDER_FILES:
             raise ValueError('Too many files in the folder (%d maximum)'%MAX_FOLDER_FILES)
+        previous=self._load_reference(reference,target,exclude=(folder,output),cancelled=cancelled)
         output.mkdir(parents=True,exist_ok=True)
         translated,skipped,failed=[],[],[]
+        done_files=[]       # 결과 폴더에 이미 있는 (상대 경로, 번역본, 원문 또는 None)
         user_terms=(parse_glossary(options['glossary']) if isinstance(options.get('glossary'),str)
                     else dict(options.get('glossary') or {}))
         # 하위 폴더 이름 번역(선택): 결과 폴더 안의 폴더 이름만 바꾸고 원본 폴더는 그대로 둔다.
@@ -3071,7 +3178,9 @@ class TranslationService:
             except (OSError,ValueError,RuntimeError) as exc:
                 failed.append((str(rel),str(exc)));continue
             if job.skip:
-                skipped.append((str(rel),job.skip));continue
+                skipped.append((str(rel),job.skip))
+                done_files+=[(rel,item,None) for item in getattr(job,'destinations',{}).values() if item.exists()][:1]
+                continue
             jobs[job.source]=(rel,job)
             files.append(job.source)
         if not files:
@@ -3087,20 +3196,30 @@ class TranslationService:
         total=max(total,1)
         labels={source:rel for source,(rel,_job) in jobs.items()}
         # pre/reviewed: 번역 전 폴더 용어 검토 결과(_translate_plan이 파일과 결과에 넘긴다)
-        point=None;folder_memory=None;carry={'rolling':'','tail':(),'pre':(),'reviewed':frozenset()}
+        point=None;folder_memory=None;carry={'rolling':'','tail':(),'pre':(),'reviewed':frozenset(),'reference':reference,'names':()}
         if shared_context and any(size for _path,size,error in plan if not error):
             if options.get('phase'):        # 폴더 요약·용어 준비: 파일 번역 전 단계로 화면에 보인다
                 options['phase']('prepare',0,0)
-            _key,point,folder_memory=self._folder_memory(folder,output,plan,options,cancelled,labels)
+            if not options.get('translate_name'):       # 이름을 번역하면 결과 이름을 아직 모른다
+                done_files+=[(path.relative_to(folder),place(path.relative_to(folder))/path.name,path)
+                           for path,size,error in plan if size and not error and path not in jobs]
+            waiting=[labels.get(path) or path.relative_to(folder) for path,size,error in plan if size and not error
+                     and not any(original==path and done.exists() for _rel,done,original in done_files)]
+            done_files=_before_waiting([item for item in done_files if item[1].exists()],waiting)
+            _key,point,folder_memory=self._folder_memory(folder,output,plan,options,cancelled,labels,previous,done_files)
             carry['rolling']=folder_memory.rolling
+            settled,carry['tail'],carry['names']=self._inherited(point)
+            carry['reviewed']=settled
             if options.get('pre_review'):
                 # 앞선 실행에서 이미 파일을 번역하기 시작했으면 용어를 새로 바꾸지 않는다(파일마다 표기가 갈린다)
                 carry['pre'],carry['reviewed']=self._folder_pre_review(point,folder_memory,plan,options,cancelled,
-                                                                       fresh=point.get('started') is None)
+                                                                       fresh=point.get('started') is None,
+                                                                       settled=settled)
+                carry['reviewed']|=settled
             point.set('started','1')
         elif any(not error for _path,_size,error in plan):
             # 맥락 공유를 꺼도 이어하기 때 지난 실행의 파일을 용어 검토에 넣을 수 있게 파일 기록만 남긴다.
-            point=Checkpoint(self.checkpoint_dir,_folder_key(folder,output,plan,options,labels,shared=False),
+            point=Checkpoint(self.checkpoint_dir,_folder_key(folder,output,plan,options,labels,shared=False,reference=previous),
                              protector=self.protector)
         def remember(rel,result,keep=True):
             carry['rolling'],carry['tail']=result.rolling,tuple(result.tail)
@@ -3208,6 +3327,8 @@ class TranslationService:
                             'key':point.path.stem,'reviewed':carry['reviewed']}
                 file_options=dict(options)
                 file_options.pop('translate_dirs',None)       # 폴더 단위 선택(파일 번역에는 넘기지 않는다)
+                if shared is None:      # 파일마다 따로 번역: 이전 회차도 파일마다 참고한다
+                    file_options['reference']=carry['reference']
                 if job:     # 임시 자막을 번역한다: 부분 번역 파일은 결과 폴더에 남기지 않는다
                     file_options.update(kind='subtitle',source_language=job[1].language,partial=False)
                 def file_progress(n,_t,base=base):
@@ -3253,4 +3374,4 @@ class TranslationService:
                 shutil.copy2(path,dest);copied+=1
         return FolderResult(output,tuple(translated),tuple(skipped),tuple(failed),copied,
                             sum(result.count for _,result in translated),folder_memory,carry['pre'],
-                            tuple((rel,replace(result,text=result.text[:12000])) for rel,result in earlier))
+                            tuple((rel,replace(result,text=result.text[:12000])) for rel,result in earlier),carry['names'])
