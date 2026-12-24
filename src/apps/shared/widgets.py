@@ -399,28 +399,136 @@ class FoldSection:
         self.button.configure(text=('▼ ' if self.expanded else '▶ ') + title)
 
 
+class StepSection(FoldSection):
+    """차례로 이어지는 작업의 한 단계: [번호] ▼ 제목 — 지금 고른 내용. 테두리 하나가 한 단계다.
+
+    구획 제목만으로는 어느 것이 서로 고르는 것이고 어느 것이 다음 단계인지 보이지 않았다. 번호로 순서를,
+    제목 옆 글(set_hint)로 그 단계에서 할 일이나 이미 고른 값을 말해, 접어 두어도 무엇이 정해졌는지 보인다.
+    number가 없으면 순서에 들지 않는 구획(선택 사항·결과)이다.
+    """
+    def __init__(self, parent, title, *, number=None, hint='', key='', expanded=True, on_change=None):
+        self.title, self.key, self._on_change = title, key, on_change
+        self.frame = ttk.Frame(parent, style='Step.TFrame', padding=self._padding(True))
+        self.frame.pack(fill='x', pady=(0, 10))
+        self.head = ttk.Frame(self.frame)
+        self.head.pack(fill='x')
+        if number is not None:
+            ttk.Label(self.head, text=str(number), style='Step.TLabel').pack(side='left', padx=(0, 6))
+        self.button = ttk.Button(self.head, style='Step.TButton', command=self.toggle, takefocus=True)
+        self.button.pack(side='left')
+        self._hint = ttk.Label(self.head, text=hint, style='Muted.TLabel')
+        self._hint.pack(side='left', padx=(8, 0))
+        self.body = ttk.Frame(self.frame, padding=(0, 8, 0, 0))
+        self._stub = ttk.Frame(self.frame, height=1)
+        self.expanded = not expanded
+        self.set_expanded(expanded, notify=False)
+
+    def _padding(self, expanded):
+        return (12, 8, 12, 12) if expanded else (12, 8, 12, 6)
+
+    def set_hint(self, text, *, needed=False):
+        """제목 옆 글. needed=True면 아직 사용자가 골라야 할 것이 있다는 뜻으로 강조한다."""
+        self._hint.configure(text=text if len(text) <= 80 else text[:79] + '…',
+                             style='Mode.TLabel' if needed else 'Muted.TLabel')
+
+
+class OptionList:
+    """켜고 끄는 선택지 묶음. 넓으면 두 줄로 나란히, 긴 설명은 [설명]을 눌렀을 때만 펼친다.
+
+    모든 선택지 아래에 두세 줄짜리 설명을 늘 보여 주면 정작 무엇을 켤 수 있는지 한눈에 들어오지 않았다.
+    만들 때의 값을 기본값으로 기억해, changed_text()가 사용자가 바꾼 항목만 말한다.
+    """
+    def __init__(self):
+        self._defaults = []
+
+    def watch(self, text, variable):
+        self._defaults.append((text, variable, variable.get()))
+
+    def group(self, parent, title=''):
+        if title:
+            ttk.Label(parent, text=title, style='Mode.TLabel').pack(anchor='w', pady=(8, 0))
+        return ResponsiveGrid(parent, slot_padding=(0, 0))
+
+    def add(self, grid, text, variable, detail, *, watch=True):
+        if watch:
+            self.watch(text, variable)
+        slot = grid.add()
+        row = ttk.Frame(slot)
+        row.pack(fill='x')
+        ttk.Checkbutton(row, text=text, variable=variable).pack(side='left')
+        label = ttk.Label(slot, text=detail, style='Muted.TLabel', justify='left', wraplength=300)
+        wrap_to_parent(label, inset=40, minimum=220)
+
+        def toggle():
+            shown = bool(label.winfo_manager())
+            label.pack_forget() if shown else label.pack(anchor='w', padx=(26, 0), pady=(0, 4))
+            button.configure(text='설명 ▾' if shown else '설명 ▴')
+        button = ttk.Button(row, text='설명 ▾', style='Help.TButton', command=toggle)
+        button.pack(side='left', padx=(4, 0))
+
+    def variables(self):
+        return [variable for _text, variable, _default in self._defaults]
+
+    def enabled_text(self):
+        return ' · '.join(text for text, variable, _default in self._defaults if variable.get()) or '하지 않음'
+
+    def changed_text(self):
+        changed = [text for text, variable, default in self._defaults if variable.get() != default]
+        return '바꾼 항목 %d개: %s' % (len(changed), ', '.join(changed)) if changed else '기본값 그대로 써도 됩니다'
+
+
+class FieldGrid(ResponsiveGrid):
+    """이름을 위에 둔 입력 칸들. 창 폭에 따라 한 줄에 네 칸 · 두 칸 · 한 칸."""
+    STEPS = (4, 2, 1)
+    MIN_COLUMN_WIDTH = 170
+
+    def choice(self, title, variable, values):
+        slot = self.add()
+        ttk.Label(slot, text=title, style='Muted.TLabel').pack(anchor='w')
+        ttk.Combobox(slot, textvariable=variable, values=values, state='readonly', width=10).pack(
+            fill='x', pady=(2, 0))
+
+
 class FoldGroup:
-    """한 화면의 접는 구획들. 접힌 구획 이름을 'a,b' 글로 저장하고 다시 적용한다."""
+    """한 화면의 접는 구획들. 처음 상태와 달라진 구획만 'a,+b' 글로 저장하고 다시 적용한다.
+
+    'a'는 처음에 펼쳐져 있던 구획을 접은 것, '+b'는 처음에 접혀 있던 구획을 펼친 것이다.
+    """
     def __init__(self, on_change=None):
         self.sections = {}
         self._on_change = on_change
+        self._closed = set()            # 처음에 접혀 있는 구획
+        self._separate = set()          # 펼침 상태를 다른 설정('advanced')으로 저장하는 구획
 
-    def add(self, parent, key, title, **options):
-        section = FoldSection(parent, title, key=key, on_change=self._changed, **options)
-        self.sections[key] = section
+    def _register(self, section, expanded):
+        self.sections[section.key] = section
+        if not expanded:
+            self._closed.add(section.key)
         return section
+
+    def add(self, parent, key, title, *, expanded=True, **options):
+        return self._register(FoldSection(parent, title, key=key, expanded=expanded, on_change=self._changed,
+                                          **options), expanded)
+
+    def step(self, parent, key, title, *, expanded=True, separate=False, **options):
+        if separate:
+            self._separate.add(key)
+        return self._register(StepSection(parent, title, key=key, expanded=expanded, on_change=self._changed,
+                                          **options), expanded)
 
     def _changed(self, _section):
         if self._on_change:
             self._on_change()
 
     def folded_text(self):
-        return ','.join(key for key, section in self.sections.items() if not section.expanded)
+        return ','.join(('+' if section.expanded else '') + key for key, section in self.sections.items()
+                        if section.expanded == (key in self._closed) and key not in self._separate)
 
     def apply(self, text):
-        folded = {part.strip() for part in str(text or '').split(',') if part.strip()}
+        saved = {part.strip() for part in str(text or '').split(',') if part.strip()}
         for key, section in self.sections.items():
-            section.set_expanded(key not in folded, notify=False)
+            if key not in self._separate:
+                section.set_expanded('+' + key in saved if key in self._closed else key not in saved, notify=False)
 
     def set_all(self, expanded):
         for section in self.sections.values():
@@ -440,7 +548,19 @@ class SideBySide:
         self.frame.columnconfigure(0, weight=1)
         self.min_width, self.gap = min_width, gap
         self.items, self.wide = [], None
+        self.hidden = set()
         self.frame.bind('<Configure>', lambda event: self.layout(event.width), add='+')
+
+    def show(self, widget, visible=True):
+        """구획 하나를 숨기거나 다시 보인다. 남은 구획이 폭을 나눠 쓴다(하나면 전체 폭)."""
+        if (widget not in self.hidden) == bool(visible):
+            return
+        if visible:
+            self.hidden.discard(widget)
+        else:
+            self.hidden.add(widget)
+            widget.place_forget(); widget.grid_forget()
+        self.layout(self.frame.winfo_width(), force=True)
 
     def add(self, widget):
         self.items.append(widget)
@@ -450,25 +570,29 @@ class SideBySide:
 
     def _fit_height(self):
         if self.wide:
-            height = max((widget.winfo_reqheight() for widget in self.items), default=1)
+            height = max((widget.winfo_reqheight() for widget in self._shown()), default=1)
             if int(self.frame.cget('height') or 0) != height:
                 self.frame.configure(height=height)
+
+    def _shown(self):
+        return [widget for widget in self.items if widget not in self.hidden]
 
     def layout(self, width, force=False):
         wide = width >= self.min_width
         if wide == self.wide and not force:
             return
         self.wide = wide
-        half = self.gap // 2
-        for index, widget in enumerate(self.items):
+        shown = self._shown()
+        half = self.gap // 2 if len(shown) > 1 else 0
+        for index, widget in enumerate(shown):
             if wide:
                 widget.grid_forget()
-                widget.place(in_=self.frame, relx=0.5 * index, x=half if index else 0, y=0,
-                             relwidth=1.0 / len(self.items), width=-half)
+                widget.place(in_=self.frame, relx=index / len(shown), x=half if index else 0, y=0,
+                             relwidth=1.0 / len(shown), width=-half)
             else:
                 widget.place_forget()
                 widget.grid(row=index, column=0, sticky='new',
-                            pady=(0, self.gap) if index + 1 < len(self.items) else 0)
+                            pady=(0, self.gap) if index + 1 < len(shown) else 0)
         if wide:
             self._fit_height()
 

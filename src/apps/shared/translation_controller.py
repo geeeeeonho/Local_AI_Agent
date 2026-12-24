@@ -7,6 +7,7 @@ from tkinter import filedialog
 from .translation_view import KINDS, STYLES, LANGUAGES as TARGETS
 from services.tools.languages import SOURCE_LABELS as SOURCES
 from .widgets import set_text, set_status, finished_level, watch_text_edits, show_steps
+from .models_view import model_display_name
 from .glossary_editor import AutoReview
 from core.tools.speech import MEDIA
 from services.tools.subtitles import Translate, scan as scan_media
@@ -99,7 +100,7 @@ class TranslationController:
         saved=getattr(self,'_translation_media_saved',None)
         if saved and is_media(self.translation_path.get()):
             values['kind'],values['style']=saved
-        values['advanced']=bool(getattr(self,'_translation_advanced_open',False))
+        values['advanced']=self.translation_folds.sections['options'].expanded
         values['folded']=self.translation_folds.folded_text()
         values['last_dir']=getattr(self,'_translation_last_dir','') or ''
         values['glossary']=self.translation_glossary_text.get('1.0','end').strip()[:20000]
@@ -121,19 +122,21 @@ class TranslationController:
             self.schedule_translation_save()
 
     def toggle_translation_advanced(self,show=None,*,save=True):
-        visible=bool(getattr(self,'_translation_advanced_open',False))
-        show=not visible if show is None else bool(show)
-        self._translation_advanced_open=show
-        if show and not visible:
-            self.translation_advanced.pack(fill='x',before=self.translation_tabs_widget)
-        elif not show and visible:
-            self.translation_advanced.pack_forget()
-        self.translation_advanced_button.configure(text='고급 설정 ▾' if show else '고급 설정 ▸')
-        scroller=self.page_scrolls.get('tools.translate')
-        if scroller is not None:
-            scroller.bind_content()
-        if save:
-            self.schedule_translation_save()
+        """세부 옵션 단계를 펼치거나 접는다."""
+        section=self.translation_folds.sections['options']
+        section.set_expanded(not section.expanded if show is None else show,notify=save)
+        self._translation_rebind()
+
+    def update_translation_steps(self):
+        """단계 제목 옆에 이미 고른 값을 적는다(접어 두어도 무엇이 정해졌는지 보이게)."""
+        steps=self.translation_folds.sections
+        path=self.translation_path.get().strip()
+        steps['source'].set_hint(Path(path).name or path if path else '번역할 파일이나 폴더를 고르세요',needed=not path)
+        model=self.translation_model.get()
+        steps['setup'].set_hint(' · '.join(filter(None,(
+            '%s → %s'%(self.translation_source_language.get(),self.translation_language.get()),
+            model_display_name(model) if model else '모델을 고르세요'))),needed=not model)
+        steps['options'].set_hint(self.translation_options.changed_text())
 
     def update_translation_destination(self):
         """결과가 어디에 생기는지 미리 보여 주고, 시작 가능 여부에 맞춰 버튼을 켜고 끈다."""
@@ -145,7 +148,7 @@ class TranslationController:
         else:
             path=Path(raw)
             if custom:
-                text='→ 결과: '+custom+'  (고급 설정에서 지정)'
+                text='→ 결과: '+custom+'  (세부 옵션에서 지정)'
             elif is_media(path) and self.translation_main_name.get():
                 text=('→ 결과: 원본 옆 "%s.srt"(번역 자막, 원본과 같은 이름)와 "%s.<원어>.srt"(원어 자막). '
                       '음성 인식 설정은 [자막 만들기] 도구의 값을 씁니다.'%(path.stem,path.stem))
@@ -277,8 +280,10 @@ class TranslationController:
     def refresh_translation_models(self):
         self.translation_say('Working','로컬 모델 확인 중...')
         fetch=self.services.translator.local_models
+        self.refresh_model_guide()
         def done(names):
             self.translation_model_box.configure(values=names)
+            self.translation_model_picker.set_names(names)
             if self.translation_model.get() not in names:
                 # 지난번 모델 → 번역에 무난한 모델 순으로 자동 선택(직접 고를 필요 없게)
                 self.translation_model.set(self.services.translator.recommend_model(

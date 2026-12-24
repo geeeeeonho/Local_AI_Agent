@@ -193,7 +193,6 @@ class ModelService:
     def catalog(self, *, installed=None, budget_gb=None):
         """Catalog rows for the selection view, each with its install state."""
         from launcher.models import model_catalog as catalog
-        from launcher.models import model_roles as roles, model_classes as classes
         budget = catalog.MEMORY_BUDGET_GB if budget_gb is None else float(budget_gb)
         present = catalog.canonicalize_installed(
             self.installed_tags() if installed is None else installed)
@@ -234,9 +233,37 @@ class ModelService:
                 'installed': entry.tag in present,
                 'recommended': entry.tag in recommended,
             })
-        # Role/tier data is read from TIERS, not inferred from catalog.group.
-        # Shared models can serve several roles without becoming duplicate
-        # installation choices on the desktop.
+        role_tiers = self._role_tiers()
+        return {
+            'budget_gb': budget, 'models': models, 'role_tiers': role_tiers,
+            'recommended': sorted(recommended),
+            # Models the user pulled themselves. Listed so unchecking one is a
+            # deliberate removal rather than an invisible leftover.
+            'extra_installed': sorted(present - catalog.catalog_tags()),
+            # Remote tags occupy no disk, so the store never sees them; report
+            # them separately rather than letting them look like local models.
+            'cloud_installed': sorted(tag for tag in present if is_cloud_tag(tag)),
+            'plan': {key: [tag for tag in tags if tag in recommended]
+                     for key, tags in catalog.plan_by_level(budget).items()},
+            'levels': self._levels(),
+        }
+
+    @staticmethod
+    def _levels():
+        """[(key, label, memory range text)], heaviest level first."""
+        from launcher.models import model_catalog as catalog
+        return [(key, catalog.level_label(key), catalog.level_range(key))
+                for key in catalog.LEVEL_KEYS]
+
+    @staticmethod
+    def _role_tiers():
+        """Every role's tiers, read from TIERS and not inferred from catalog.group.
+
+        Shared models can serve several roles without becoming duplicate
+        installation choices on the desktop.
+        """
+        from launcher.models import model_catalog as catalog
+        from launcher.models import model_roles as roles, model_classes as classes
         role_tiers = []
         for key, title, description in classes.CLASSES:
             tier_rows = []
@@ -250,19 +277,35 @@ class ModelService:
             role_tiers.append({
                 'key': key, 'title': title, 'desc': description, 'tiers': tier_rows,
             })
-        return {
-            'budget_gb': budget, 'models': models, 'role_tiers': role_tiers,
-            'recommended': sorted(recommended),
-            # Models the user pulled themselves. Listed so unchecking one is a
-            # deliberate removal rather than an invisible leftover.
-            'extra_installed': sorted(present - catalog.catalog_tags()),
-            # Remote tags occupy no disk, so the store never sees them; report
-            # them separately rather than letting them look like local models.
-            'cloud_installed': sorted(tag for tag in present if is_cloud_tag(tag)),
-            'plan': {key: [tag for tag in tags if tag in recommended]
-                     for key, tags in catalog.plan_by_level(budget).items()},
-            'levels': [(key, catalog.level_label(key)) for key in catalog.LEVEL_KEYS],
-        }
+        return role_tiers
+
+    def choice_guide(self):
+        """What a tool's model picker shows beside each installed name.
+
+        The same classification as the Models screen (level, roles, note) plus
+        the GPU snapshot. LLMfit's answer is cached and shared with that screen.
+        """
+        from launcher.models import model_catalog as catalog
+        roles_of = {}
+        for role in self._role_tiers():
+            title = role['title'].split(' (', 1)[0]
+            for tier in role['tiers']:
+                for tag in (tier['primary'], *tier['alts']):
+                    titles = roles_of.setdefault(tag, [])
+                    if title not in titles:
+                        titles.append(title)
+        models = {}
+        for entry in catalog.all_entries():
+            level = catalog.level_of(entry.tag) if entry.kind == 'chat' else None
+            models[entry.tag.casefold()] = {
+                'tag': entry.tag, 'kind': entry.kind, 'level': level or '',
+                'level_label': catalog.level_label(level) if level else '',
+                'roles': roles_of.get(entry.tag, []) or (
+                    ['RAG 임베딩'] if entry.kind == 'embed' else []),
+                'note': entry.note, 'memory_gb': float(entry.memory_gb),
+            }
+        return {'models': models, 'levels': self._levels(),
+                'snapshot': self.gpu_advisor_snapshot()}
 
     def gpu_advisor_snapshot(self):
         """Explicit Models-page GPU usage + read-only fit recommendations.

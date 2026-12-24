@@ -12,9 +12,10 @@ from tkinter import filedialog
 from core.progress import Snapshot, StageTracker
 from core.tools import speech
 from services.tools.subtitles import Options, Translate, language_code, media_for_subtitle, scan_subtitles
-from .subtitle_view import FORMATS, LINES, MEDIA_PATTERN, MODEL_LABELS, QUALITIES
+from .subtitle_view import FORMATS, LINES, MEDIA_PATTERN, MODEL_LABELS, QUALITIES, SOURCE_KINDS
 from .translation_view import STYLES
 from .widgets import set_status, set_text, finished_level, watch_text_edits, show_steps
+from .models_view import model_display_name
 from .glossary_editor import AutoReview
 from .job_stages import translation_activity, STAGES, TRANSLATE_PHASES, review_plan, subtitle_plan  # noqa: F401 (TRANSLATE_PHASES: 번역 화면)
 
@@ -318,7 +319,7 @@ class SubtitleController:
         chars = self.subtitle_chars.get().strip()
         values['max_chars'] = int(chars) if chars.isdigit() else 0
         values['prompt'] = self.subtitle_prompt_text.get('1.0', 'end').strip()[:2000]
-        values['advanced'] = bool(getattr(self, '_subtitle_advanced_open', False))
+        values['advanced'] = self.subtitle_folds.sections['rules'].expanded
         values['folded'] = self.subtitle_folds.folded_text()
         values['last_dir'] = self._subtitle_last.get('last_dir', '')
         return values
@@ -335,8 +336,8 @@ class SubtitleController:
             self.schedule_subtitle_save()
 
     def choose_subtitle_script_home(self):
-        """① 대본과 영상이 한 폴더에: 대본 폴더 안에 영상·음성이 있으면 그것들로 바로 준비한다.
-        없으면 짝이 되는 영상·음성이 있는 폴더를 따로 묻는다(②)."""
+        """대본과 영상이 한 폴더에: 대본 폴더 안에 영상·음성이 있으면 그것들로 바로 준비한다.
+        없으면 짝이 되는 영상·음성이 있는 폴더를 따로 묻는다('따로')."""
         value = filedialog.askdirectory(parent=self.root, title='대본과 영상·음성이 함께 있는 폴더',
                                         mustexist=True, initialdir=self._subtitle_start_dir())
         if not value:
@@ -393,7 +394,7 @@ class SubtitleController:
         self._show_subtitle_script_mode(script)
 
     def subtitle_script_mode(self, script=None):
-        """지금 쓰는 대본 맞추기 방식: 'home'(① 대본과 영상이 한 폴더), 'split'(② 대본 폴더와 영상·음성 폴더를
+        """지금 쓰는 대본 맞추기 방식: 'home'(대본과 영상이 한 폴더), 'split'(대본 폴더와 영상·음성 폴더를
         따로), 'file'(대본 파일 하나), ''(대본 없음). 고른 단추가 아니라 실제 경로로 정한다(직접 입력해도 맞다)."""
         script = (self.subtitle_script.get() if script is None else script).strip()
         if not script:
@@ -410,8 +411,8 @@ class SubtitleController:
             same = False
         return 'home' if same else 'split'
 
-    _SCRIPT_MODES = {'home': '선택한 방식: ① 한 폴더 — 대본과 영상이 함께',
-                     'split': '선택한 방식: ② 따로 — 대본 폴더 + 왼쪽의 영상·음성',
+    _SCRIPT_MODES = {'home': '선택한 방식: 한 폴더 — 대본과 영상이 함께',
+                     'split': '선택한 방식: 따로 — 대본 폴더 + 왼쪽의 영상·음성',
                      'file': '선택한 방식: 대본 파일 하나 — 영상·음성 하나에'}
 
     def _show_subtitle_script_mode(self, script):
@@ -425,31 +426,76 @@ class SubtitleController:
             else:
                 button.configure(style='Mode.Selected.TButton' if mode == key else 'Mode.TButton')
         self.subtitle_mode_label.configure(
-            text=self._SCRIPT_MODES.get(mode, '대본을 쓰지 않습니다(음성 인식 글로 자막을 만듭니다).'),
+            text=self._SCRIPT_MODES.get(mode, '대본을 아직 고르지 않았습니다. 위 방식 중 하나로 대본을 고르세요.'),
             style='Mode.TLabel' if mode else 'Muted.TLabel')
 
     # ── 기존 자막 검수 모드 ──
     def subtitle_reviewing(self):
         return self.subtitle_mode.get() == 'review'
 
-    def apply_subtitle_mode(self):
-        """작업 방식에 맞게 단추·왼쪽 구획 제목을 바꾸고, 고른 파일을 그 방식으로 다시 살핀다."""
-        reviewing = self.subtitle_reviewing()
+    _SUBTITLE_PICK = {False: '자막을 만들 영상이나 음성 파일을 선택하세요.',
+                      True: '다듬을 자막 파일(.srt·.vtt)이나 폴더를 선택하세요.'}
+
+    def subtitle_source_kind(self):
+        """1단계에서 고른 자막 원본: 'make'(음성만으로 새로 만들기), 'script'(대본으로 시간 맞추기),
+        'review'(기존 자막 다듬기). 'script'는 'make' 작업에 대본을 더한 것이라 저장하는 작업 방식은 둘뿐이다."""
+        if self.subtitle_reviewing():
+            return 'review'
+        return 'script' if getattr(self, '_subtitle_use_script', False) else 'make'
+
+    def choose_subtitle_source_kind(self, kind):
+        """1단계 단추. '음성만으로'를 고르면 골라 둔 대본을 지운다(숨긴 채 몰래 쓰이지 않게)."""
+        if kind == 'review':
+            self.subtitle_mode.set('review')
+            return
+        self._subtitle_use_script = kind == 'script'
+        if kind == 'make' and self.subtitle_script.get().strip():
+            self.subtitle_script.set('')
+        self.subtitle_mode.set('make')
+
+    def subtitle_script_changed(self):
+        """대본을 직접 입력하거나 불러와도 1단계 선택이 '대본으로 시간 맞추기'로 따라간다."""
+        if self.subtitle_script.get().strip() and not getattr(self, '_subtitle_use_script', False):
+            self._subtitle_use_script = True
+            self._show_subtitle_source_kind()
+
+    def _show_subtitle_source_kind(self):
+        """1단계 단추·설명, 대본 구획, 2단계 검수 선택지를 고른 자막 원본에 맞춘다."""
+        kind = self.subtitle_source_kind()
         for key, button in getattr(self, 'subtitle_mode_switch', {}).items():
-            button.configure(style='Mode.Selected.TButton' if (key == 'review') == reviewing else 'Mode.TButton')
+            button.configure(style='Mode.Selected.TButton' if key == kind else 'Mode.TButton')
+        hint = getattr(self, 'subtitle_kind_hint', None)
+        if hint is not None:
+            hint.configure(text='→ ' + {key: text for key, _name, text in SOURCE_KINDS}[kind])
+        folds = getattr(self, 'subtitle_folds', None)
+        side = getattr(self, 'subtitle_source_side', None)
+        if folds is not None and side is not None:
+            side.show(folds.sections['script'].frame, kind == 'script')
+        make, review = getattr(self, 'subtitle_check_make', None), getattr(self, 'subtitle_check_review', None)
+        if make is not None and review is not None:
+            shown, hidden = (review, make) if kind == 'review' else (make, review)
+            hidden.pack_forget()
+            if not shown.winfo_manager():
+                shown.pack(fill='x')
+            self.update_subtitle_steps()
+        self._subtitle_rebind()
+
+    def apply_subtitle_mode(self):
+        """작업 방식에 맞게 단추·구획을 바꾸고, 고른 파일을 그 방식으로 다시 살핀다."""
+        reviewing = self.subtitle_reviewing()
         self.subtitle_start_button.configure(text='검수 시작' if reviewing else '자막 만들기')
         section = getattr(self, 'subtitle_source_section', None)
         if section is not None:
             section.set_title('기존 자막 (파일 · 폴더)' if reviewing else '영상 · 음성 파일')
-        script = getattr(self, 'subtitle_folds', None) and self.subtitle_folds.sections.get('script')
-        if script is not None:
-            script.set_title('대본으로 시간 맞추기 (새로 만들기에서만)' if reviewing else '대본으로 시간 맞추기 (선택)')
+        self._show_subtitle_source_kind()
         if getattr(self, '_subtitle_mode_shown', None) != reviewing:
             self._subtitle_mode_shown = reviewing
             if self.subtitle_path.get().strip():
                 self.analyze_subtitle_input()            # 같은 경로를 이 방식으로 다시 살핀다
             else:
                 self._subtitle_files = []
+                if self.subtitle_status.get() in self._SUBTITLE_PICK.values():   # 안내 문구만 방식에 맞게 바꾼다
+                    self.subtitle_say('Waiting', self._SUBTITLE_PICK[reviewing])
         self.update_subtitle_destination()
 
     def _analyze_review_input(self, keep=False):
@@ -477,7 +523,7 @@ class SubtitleController:
     def start_subtitle_review(self):
         files = list(getattr(self, '_subtitle_files', []))
         if not files:
-            self.subtitle_say('Failed', '검수할 자막 파일이나 폴더를 왼쪽에서 고르세요.')
+            self.subtitle_say('Failed', '다듬을 자막 파일이나 폴더를 위에서 고르세요.')
             return
         sync, fix = self.subtitle_resync_sync.get(), self.subtitle_resync_fix.get()
         prefs = self.subtitle_preferences_now()
@@ -597,19 +643,24 @@ class SubtitleController:
                            mutate=False)
 
     def toggle_subtitle_advanced(self, show=None, *, save=True):
-        visible = bool(getattr(self, '_subtitle_advanced_open', False))
-        show = not visible if show is None else bool(show)
-        self._subtitle_advanced_open = show
-        if show and not visible:
-            self.subtitle_advanced.pack(fill='x', after=self.subtitle_advanced_button)
-        elif not show and visible:
-            self.subtitle_advanced.pack_forget()
-        self.subtitle_advanced_button.configure(text='고급 설정 ▾' if show else '고급 설정 ▸')
-        scroller = self.page_scrolls.get('tools.subtitles')
-        if scroller is not None:
-            scroller.bind_content()
-        if save:
-            self.schedule_subtitle_save()
+        """인식 · 자막 세부 규칙을 펼치거나 접는다."""
+        section = self.subtitle_folds.sections['rules']
+        section.set_expanded(not section.expanded if show is None else show, notify=save)
+        self._subtitle_rebind()
+
+    def update_subtitle_steps(self):
+        """단계 제목 옆에 이미 고른 값을 적는다(접어 두어도 무엇이 정해졌는지 보이게)."""
+        steps, kind = self.subtitle_folds.sections, self.subtitle_source_kind()
+        path = self.subtitle_path.get().strip()
+        name = {key: text for key, text, _hint in SOURCE_KINDS}[kind]
+        steps['start'].set_hint(name + ' · ' + (Path(path).name or path if path else '파일이나 폴더를 고르세요'),
+                                needed=not path)
+        steps['check'].set_hint(self.subtitle_checks['review' if kind == 'review' else 'make'].enabled_text())
+        llm = self.subtitle_llm.get()
+        steps['translate'].set_hint(
+            '꺼짐 · 번역 자막이 필요할 때만 켜세요' if not self.subtitle_translate.get() else
+            '%s · %s' % (self.subtitle_target.get(), model_display_name(llm) if llm else '모델을 고르세요'))
+        steps['rules'].set_hint(self.subtitle_rules.changed_text())
 
     def toggle_subtitle_translation(self):
         if self.subtitle_translate.get():
@@ -644,13 +695,15 @@ class SubtitleController:
                                         '(관리자, 권장: large-v3-turbo).', action=shortcut)
         else:
             self.subtitle_say('Waiting' if not self._subtitle_files else 'Ready',
-                              '자막을 만들 영상이나 음성 파일을 선택하세요.' if not self._subtitle_files else
+                              self._SUBTITLE_PICK[self.subtitle_reviewing()] if not self._subtitle_files else
                               '준비됨 · [자막 만들기]를 누르세요.')
         self.update_subtitle_destination()
 
     def refresh_subtitle_llms(self):
+        self.refresh_model_guide()
         def done(names):
             self.subtitle_llm_box.configure(values=names)
+            self.subtitle_llm_picker.set_names(names)
             if self.subtitle_llm.get() not in names:
                 self.subtitle_llm.set(self.services.translator.recommend_model(
                     names, self._subtitle_last.get('llm', '')))
@@ -762,7 +815,7 @@ class SubtitleController:
                     ' · 폴더 이름 번역' if self.subtitle_translate_dirs.get() else '')
         if self.subtitle_reviewing():
             folder = Path(self.subtitle_path.get().strip())
-            text = ('기존 자막 검수: 왼쪽에서 자막 파일(.srt·.vtt)이나 폴더를 고르세요. 이름이 같은 영상·음성이 있으면 '
+            text = ('기존 자막 다듬기: 위에서 자막 파일(.srt·.vtt)이나 폴더를 고르세요. 이름이 같은 영상·음성이 있으면 '
                     '싱크까지 맞춥니다.' if not files else
                     ('→ 결과 폴더 "%s.%s"에 검수한 자막%s과 영상·음성 사본을 같은 구조로 둡니다. 원본 폴더는 그대로입니다.' % (
                         folder.name, language_code(self.subtitle_target.get()), '·번역 자막' if translate else ''))
@@ -849,6 +902,10 @@ class SubtitleController:
         prefs = self.subtitle_preferences_now()
         options = options_from(prefs, language=self.subtitle_language.get(), model=prefs['model'])
         script = self.subtitle_script.get().strip()
+        if not script and self.subtitle_source_kind() == 'script':
+            self.subtitle_say('Failed', '[대본으로 시간 맞추기]를 골랐습니다. 대본 파일이나 폴더를 먼저 고르세요. '
+                                        '대본 없이 만들려면 [음성만으로 새로 만들기]를 고르세요.')
+            return
         if script:
             if Path(script).is_dir():
                 pass                    # 대본 폴더: 영상·음성마다 같은 이름의 대본을 쓴다

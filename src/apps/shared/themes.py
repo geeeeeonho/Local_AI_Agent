@@ -276,12 +276,26 @@ class ThemeController:
                         darkcolor=p.chat, font=('Segoe UI', 10, 'bold'))
         style.map('Mode.Selected.TButton', background=[('active', p.chat_soft)], foreground=[('active', p.chat)])
         style.configure('Mode.TLabel', foreground=p.chat, font=('Segoe UI', 10, 'bold'))
+        # 여러 단계로 이어지는 화면의 단계 번호(widgets.StepSection): 채운 작은 칸에 숫자.
+        style.configure('Step.TFrame', background=p.bg, borderwidth=1, relief='solid', bordercolor=p.border,
+                        lightcolor=p.bg, darkcolor=p.bg)
+        style.configure('Step.TButton', anchor='w', background=p.bg, foreground=p.fg,
+                        font=('Segoe UI', 12, 'bold'), padding=(4, 1), width=0, borderwidth=0, focuscolor=p.chat)
+        style.map('Step.TButton', background=[('active', p.hover), ('focus', p.hover)])
+        style.configure('Help.TButton', background=p.bg, foreground=p.muted, font=('Segoe UI', 9),
+                        padding=(4, 1), width=0, borderwidth=0, focuscolor=p.chat)
+        style.map('Help.TButton', background=[('active', p.hover), ('focus', p.hover)],
+                  foreground=[('active', p.fg)])
+        style.configure('Step.TLabel', background=p.chat, foreground=p.solid_ink, anchor='center',
+                        padding=(7, 1), font=('Segoe UI', 10, 'bold'))
         style.configure('TEntry', fieldbackground=p.input, foreground=p.fg,
                         insertcolor=p.fg, padding=7)
         style.configure('TCombobox', fieldbackground=p.input, background=p.surface, foreground=p.fg, padding=7)
         style.map('TCombobox', fieldbackground=[('readonly', p.input)], foreground=[('readonly', p.fg)])
         style.configure('TRadiobutton', background=p.bg, foreground=p.fg, padding=8)
         style.map('TRadiobutton', background=[('active', p.hover)], foreground=[('disabled', p.muted)])
+        style.configure('Pick.TRadiobutton', background=p.bg, foreground=p.fg, padding=(4, 3),
+                        font=('Segoe UI', 10, 'bold'))
         style.configure('Card.TRadiobutton', background=p.manage_soft, foreground=p.fg, padding=4)
         style.map('Card.TRadiobutton', background=[('active', p.manage_soft)],
                   foreground=[('disabled', p.muted)])
@@ -348,6 +362,12 @@ class ThemeController:
         # Clam의 기본 진행 막대는 베이지 바탕에 흰 막대라 어두운 테마에서 진행이 거의 안 보인다.
         style.configure('Horizontal.TProgressbar', background=p.chat, troughcolor=p.surface,
                         bordercolor=p.border, lightcolor=p.chat, darkcolor=p.chat, thickness=14)
+        # 모델 표의 예상 GPU 막대와 상태 글: 올라가는지를 색으로도 알 수 있게(글은 늘 함께 적는다).
+        for state, color in (('fits', p.success), ('loaded', p.info), ('busy', p.warning), ('over', p.danger),
+                             ('unknown', p.muted), ('embed', p.muted)):
+            style.configure(state + '.Load.TLabel', foreground=color)
+            style.configure(state + '.Horizontal.TProgressbar', background=color, troughcolor=p.surface,
+                            bordercolor=p.border, lightcolor=color, darkcolor=color, thickness=8)
         for orientation in ('Vertical', 'Horizontal'):
             style.configure(orientation + '.TScrollbar', background=p.border, troughcolor=p.bg,
                             arrowcolor=p.muted, bordercolor=p.border, lightcolor=p.border,
