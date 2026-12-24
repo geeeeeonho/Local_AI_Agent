@@ -124,3 +124,29 @@ def test_percent_encoded_secret_name_is_blocked_before_dns_or_http(monkeypatch):
 
     assert result["isError"] is True
     assert "secret" in result["content"][0]["text"].lower()
+
+
+def _serve(monkeypatch, raw, content_type="text/html; charset=utf-8"):
+    monkeypatch.setenv("LOCAL_AI_NETWORK_MODE", "direct")
+    monkeypatch.setattr(web_safety.LocalResolver, "resolve", FakeResolver().resolve)
+    monkeypatch.setattr(
+        search_mcp.web_safety, "direct_request",
+        lambda validated, *, timeout, max_bytes: web_safety.ProtectedResponse(
+            200, {"content-type": content_type}, raw[:max_bytes]))
+
+
+def test_a_long_script_before_the_body_does_not_hide_the_page(monkeypatch):
+    page = "<html><head><script>" + "var a=1;" * 40000 + "</script></head><body><p>본문입니다</p></body></html>"
+    _serve(monkeypatch, page.encode("utf-8"))
+
+    result = _call("https://example.com/page")
+
+    assert result["isError"] is False
+    assert "본문입니다" in result["content"][0]["text"]
+
+
+def test_a_page_cut_inside_a_character_keeps_its_encoding():
+    raw = "서울의 날씨".encode("utf-8")
+
+    for cut in (1, 2):
+        assert search_mcp._decode_body(raw[:-cut], "text/html; charset=utf-8") == "서울의 날"

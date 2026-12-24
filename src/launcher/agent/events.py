@@ -11,6 +11,7 @@ class AgentEventType(str, Enum):
     WARNING = "warning"
     ERROR = "error"
     TERMINATED = "terminated"
+    TURN_FAILED = "turn_failed"
     STARTED = "started"
     SESSION_STARTED = "session_started"
     TEXT_DELTA = "text_delta"

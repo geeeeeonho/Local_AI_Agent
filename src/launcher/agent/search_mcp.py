@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import html
 import json
 import os
@@ -33,6 +34,9 @@ PROTOCOL_VERSION = "2025-06-18"
 DEFAULT_SEARXNG_URL = "http://127.0.0.1:8888"
 DEFAULT_TIMEOUT = 25.0
 DEFAULT_PAGE_LIMIT = 12000
+# 본문 글자 수(위)와 별개로 내려받을 HTML 의 상한. 요즘 페이지는 머리말의 스크립트와
+# 스타일만으로 수백 KB 라, 글자 수에 맞춰 받으면 본문에 닿기 전에 끊긴다.
+MAX_PAGE_BYTES = 2 * 1024 * 1024
 _CHARSET_RE = re.compile(rb"(?i)charset\s*=\s*[\"']?\s*([a-z0-9._-]+)")
 _CHARSET_ALIASES = {"euc-kr": "cp949", "euckr": "cp949", "ks_c_5601-1987": "cp949", "ks_c_5601-1989": "cp949", "ms949": "cp949", "x-windows-949": "cp949", "shift_jis": "cp932", "sjis": "cp932", "gb2312": "gbk"}
 _REDIRECT_STATUS = {301, 302, 303, 307, 308}
@@ -94,7 +98,9 @@ def _decode_body(raw: bytes, content_type: str = "") -> str:
             continue
         seen.add(encoding)
         try:
-            return raw.decode(encoding)
+            # 받은 양의 상한이나 제한 시간에 걸리면 글자 중간에서 끝날 수 있다. 끝의
+            # 미완성 글자 하나 때문에 맞는 인코딩을 버리지 않게 한다.
+            return codecs.getincrementaldecoder(encoding)("strict").decode(raw)
         except (LookupError, UnicodeDecodeError):
             continue
     return raw.decode("utf-8", "replace")
@@ -181,7 +187,7 @@ def _fetch_with_request(url: str, *, mode: str, timeout: float, limit: int, reso
             return validated.reason
         try:
             request_fn = web_safety.protected_request if mode in {"warp", "tor"} else web_safety.direct_request
-            response = request_fn(validated, timeout=timeout, max_bytes=max(limit * 4, limit))
+            response = request_fn(validated, timeout=timeout, max_bytes=max(limit * 4, MAX_PAGE_BYTES))
         except Exception as exc:
             return f"page fetch failed: {type(exc).__name__}: {exc}"
         if response.status in _REDIRECT_STATUS:

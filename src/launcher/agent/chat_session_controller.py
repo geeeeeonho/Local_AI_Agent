@@ -6,6 +6,7 @@ routing. UI construction stays in ``launcher.actions.agent_chat``.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Callable
 
 from .events import AgentEvent, AgentEventType
@@ -15,6 +16,32 @@ DispatchFn = Callable[[str, Callable[[], None]], None]
 BoolCallback = Callable[[], bool | None]
 ModelCallback = Callable[[str], bool | None]
 ApprovalCallback = Callable[[AgentEvent], bool]
+
+#: Events that carry a fragment of a longer text, and the level each is shown at.
+_STREAM_LEVELS = {
+    AgentEventType.TEXT_DELTA: "stdout",
+    AgentEventType.REASONING: "info",
+    AgentEventType.TOOL_PROGRESS: "system",
+}
+
+
+def _stream_key(event: AgentEvent):
+    """Which running text a fragment belongs to; None for whole messages."""
+    if event.type not in _STREAM_LEVELS:
+        return None
+    return event.type, str((event.data or {}).get("itemId") or "")
+
+
+def _merge_fragments(events: list[AgentEvent]) -> list[AgentEvent]:
+    """Join neighbouring fragments of one text: one update per poll, not per token."""
+    merged: list[AgentEvent] = []
+    for event in events:
+        key = _stream_key(event)
+        if key is not None and merged and _stream_key(merged[-1]) == key:
+            merged[-1] = replace(merged[-1], content=merged[-1].content + event.content)
+        else:
+            merged.append(event)
+    return merged
 
 
 class ChatSessionController:
@@ -31,6 +58,8 @@ class ChatSessionController:
         stop_service: Callable[[], None] | None = None,
         approval_decider: ApprovalCallback | None = None,
         on_terminated: Callable[[], None] | None = None,
+        post_stream: PostFn | None = None,
+        on_rejected: Callable[[str], None] | None = None,
     ) -> None:
         self.service = service
         self._post = post
@@ -42,6 +71,9 @@ class ChatSessionController:
         self._stop_service = stop_service
         self._approval_decider = approval_decider
         self._on_terminated = on_terminated
+        self._post_stream = post_stream or post
+        self._on_rejected = on_rejected
+        self._streaming = None
 
     def _run(self, name: str, fn: Callable[[], None]) -> None:
         self._dispatch(name, fn)
@@ -216,7 +248,11 @@ class ChatSessionController:
 
         def send() -> None:
             if not self.service.send(text):
-                self._post("warn", "에이전트가 실행 중이 아니거나 현재 turn이 처리 중입니다")
+                notice = "에이전트가 실행 중이 아니거나 현재 turn이 처리 중입니다"
+                if self._on_rejected is not None:
+                    notice += " — 보내지 못한 글은 입력창에 되돌려 놓았습니다"
+                    self._on_rejected(text)
+                self._post("warn", notice)
 
         self._run("send", send)
 
@@ -258,20 +294,28 @@ class ChatSessionController:
         else:
             self._post("error", "승인 응답 전송 실패")
 
+    def _handle_fragment(self, event: AgentEvent, key) -> None:
+        # Two answers in a row have no whole message between them to break the line.
+        previous = self._streaming
+        new_text = previous is not None and previous != key and previous[0] is key[0]
+        self._streaming = key
+        self._post_stream(_STREAM_LEVELS[event.type],
+                          ("\n" if new_text else "") + event.content)
+
     def handle_event(self, event: AgentEvent) -> None:
+        key = _stream_key(event)
+        if key is not None:
+            self._handle_fragment(event, key)
+            return
+        self._streaming = None
         if event.type is AgentEventType.APPROVAL_REQUIRED:
             self._handle_approval(event)
         elif event.type is AgentEventType.TERMINATED:
             self._post("terminated", event.content)
             if self._on_terminated is not None:
                 self._on_terminated()
-        elif event.type is AgentEventType.TEXT_DELTA:
-            self._post("stdout", event.content)
-        elif event.type is AgentEventType.REASONING:
-            self._post("info", event.content)
         elif event.type in (
             AgentEventType.TOOL_STARTED,
-            AgentEventType.TOOL_PROGRESS,
             AgentEventType.TOOL_COMPLETED,
             AgentEventType.FILE_CHANGED,
             AgentEventType.SESSION_STARTED,
@@ -279,7 +323,7 @@ class ChatSessionController:
             AgentEventType.STATUS,
         ):
             self._post("system", event.content)
-        elif event.type is AgentEventType.ERROR:
+        elif event.type in (AgentEventType.ERROR, AgentEventType.TURN_FAILED):
             self._post("error", event.content)
         elif event.type is AgentEventType.WARNING:
             self._post("warn", event.content)
@@ -292,7 +336,7 @@ class ChatSessionController:
         except Exception:
             return 0
         count = 0
-        for event in events:
+        for event in _merge_fragments(events):
             try:
                 self.handle_event(event)
             except Exception as exc:

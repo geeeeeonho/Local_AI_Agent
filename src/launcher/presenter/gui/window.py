@@ -29,6 +29,7 @@ class PanelHost:
     def __init__(self, parent: tk.Widget):
         self.frame = tk.Frame(parent, bg=Theme.BG)
         self._current = None
+        self._covered: list = []
 
     def replace(self, build_panel: Callable[[tk.Widget], object]):
         """기존 패널 제거하고 새 패널을 만들어 표시.
@@ -36,23 +37,48 @@ class PanelHost:
         build_panel: parent_frame 을 받아 panel 객체 반환.
                      panel 객체는 .pack(...) 와 .destroy() 메서드 보유.
         """
+        while self._covered:
+            self._drop(self._covered.pop())
         if self._current is not None:
-            # v4_lifecycle: 기존 패널에 on_destroy hook 있으면 먼저 호출
-            _on_destroy = getattr(self._current, 'on_destroy', None)
-            if callable(_on_destroy):
-                try:
-                    _on_destroy()
-                except Exception:
-                    pass
-            try:
-                self._current.destroy()
-            except Exception:
-                pass
+            self._drop(self._current)
             self._current = None
+        return self._place(build_panel)
+
+    def cover(self, build_panel: Callable[[tk.Widget], object]):
+        """현재 패널을 없애지 않고 그 위에 질문 패널을 표시 (대화 중 승인 등)."""
+        if self._current is not None:
+            self._current.frame.pack_forget()
+            self._covered.append(self._current)
+            self._current = None
+        return self._place(build_panel)
+
+    def uncover(self, panel) -> None:
+        """cover 로 띄운 패널을 치우고 가려 둔 패널을 되돌림. 이미 교체됐으면 무시."""
+        if self._current is not panel or not self._covered:
+            return
+        panel.destroy()
+        self._current = self._covered.pop()
+        self._current.pack(fill="both", expand=True)
+
+    def _place(self, build_panel):
         panel = build_panel(self.frame)
         panel.pack(fill="both", expand=True)
         self._current = panel
         return panel
+
+    @staticmethod
+    def _drop(panel) -> None:
+        # v4_lifecycle: 기존 패널에 on_destroy hook 있으면 먼저 호출
+        _on_destroy = getattr(panel, 'on_destroy', None)
+        if callable(_on_destroy):
+            try:
+                _on_destroy()
+            except Exception:
+                pass
+        try:
+            panel.destroy()
+        except Exception:
+            pass
 
 
 class MainWindow:

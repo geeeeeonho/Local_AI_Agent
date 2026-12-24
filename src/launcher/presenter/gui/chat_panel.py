@@ -46,6 +46,12 @@ class ChatPanel:
         self._on_close: Optional[Callable[[], None]] = None
         self._close_fired = False
         self._current_model: str | None = None
+        self._stream_level: str | None = None
+        self._stream_text: list[str] = []
+        self._files: list[str] | None = None
+        # 상세 기록을 끄면 대화 내용은 실행 로그에도 남기지 않는다(설정은 세션 시작 때 읽는다).
+        from launcher.agent.agent_trace import detailed_logging_enabled
+        self._log_conversation = detailed_logging_enabled()
 
         self._build_header(title, subtitle)
         self._build_body()
@@ -289,20 +295,47 @@ class ChatPanel:
             except Exception as exc:
                 self.append_message("error", "폴더 열기 실패: " + str(exc))
 
-    def append_message(self, level: str, text: str) -> None:
+    def _log_line(self, level: str, text: str) -> None:
+        if not self._log_conversation:
+            return
         try:
-            lifelog = None
-            for module_name in ("launcher.core.lifelog", "launcher.lifelog"):
-                try:
-                    lifelog = __import__(module_name, fromlist=["log"])
-                    break
-                except Exception:
-                    lifelog = None
-            if lifelog is not None:
-                clipped = text if len(text) <= 4000 else text[:4000] + " ...(생략)"
-                lifelog.log("CHAT", "[%s] %s" % (level, clipped))
+            from launcher.core import lifelog
+            clipped = text if len(text) <= 4000 else text[:4000] + " ...(생략)"
+            lifelog.log("CHAT", "[%s] %s" % (level, clipped))
         except Exception:
             pass
+
+    def _write(self, text: str, level: str) -> None:
+        self._log.configure(state="normal")
+        self._log.insert("end", text, level)
+        self._log.see("end")
+        self._log.configure(state="disabled")
+
+    def append_stream(self, level: str, text: str) -> None:
+        """이어지는 글 조각을 줄바꿈 없이 붙인다. 로그에는 글이 끝난 뒤 한 번만 남긴다."""
+        if not text:
+            return
+        if level not in _LEVEL_COLORS:
+            level = "stdout"
+        if self._stream_level != level:
+            self._end_stream()
+            self._stream_level = level
+        self._stream_text.append(text)
+        self._write(text, level)
+
+    def _end_stream(self) -> None:
+        level, self._stream_level = self._stream_level, None
+        if level is None:
+            return
+        text = "".join(self._stream_text)
+        self._stream_text = []
+        self._log_line(level, text)
+        if not text.endswith("\n"):
+            self._write("\n", level)
+
+    def append_message(self, level: str, text: str) -> None:
+        self._end_stream()
+        self._log_line(level, text)
 
         try:
             if "[모델 자동 강등]" in text and "->" in text:
@@ -315,12 +348,15 @@ class ChatPanel:
 
         if level not in _LEVEL_COLORS:
             level = "stdout"
-        self._log.configure(state="normal")
-        self._log.insert("end", text + "\n", level)
-        self._log.see("end")
-        self._log.configure(state="disabled")
+        self._write(text + "\n", level)
+
+    def restore_input(self, text: str) -> None:
+        """보내지 못한 글을 입력창에 되돌린다. 그새 쓴 글이 있으면 그 앞에 둔다."""
+        written = self._input.get("1.0", "end-1c")
+        self._input.insert("1.0", text + ("\n" if written else ""))
 
     def clear(self) -> None:
+        self._end_stream()
         self._log.configure(state="normal")
         self._log.delete("1.0", "end")
         self._log.configure(state="disabled")
@@ -415,10 +451,14 @@ class ChatPanel:
             entries = sorted(folder.iterdir(), key=lambda path: (not path.is_dir(), path.name.lower()))
         except (OSError, PermissionError):
             return
+        rows = [("📁 " if path.is_dir() else "📄 ") + path.name for path in entries[:200]]
+        if rows == self._files:
+            return      # 주기적으로 불리므로 그대로면 스크롤·선택을 건드리지 않는다
+        self._files = rows
+        top = self._file_list.yview()[0]
         self._file_list.delete(0, "end")
-        for path in entries[:200]:
-            icon = "📁 " if path.is_dir() else "📄 "
-            self._file_list.insert("end", icon + path.name)
+        self._file_list.insert("end", *rows)
+        self._file_list.yview_moveto(top)
 
     def set_status(self, text: str) -> None:
         try:
@@ -445,6 +485,9 @@ class ChatPanel:
             pass
 
     def destroy(self) -> None:
+        if self._stream_level is not None:
+            self._log_line(self._stream_level, "".join(self._stream_text))
+            self._stream_level, self._stream_text = None, []
         self._fire_close_once()
         try:
             self.frame.destroy()

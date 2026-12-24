@@ -34,6 +34,43 @@ def test_due_not_before_reminder_and_skip_old(tmp_path):
     assert service.claim_due(now=datetime(2026, 11, 25, 12, 00)) == []
 
 
+def test_a_long_missed_reminder_still_fires_while_the_event_is_ahead(tmp_path):
+    service = CalendarService(tmp_path / 'items.json')
+    service.add(title='병원', start_at='2026-12-25 09:00', remind_minutes=1440)
+    # 알림 시각(전날 09:00)에 PC 가 꺼져 있었고 13시간 뒤에 켰다.
+    due = service.claim_due(now=datetime(2026, 12, 24, 22, 0))
+    assert [item['title'] for item in due] == ['병원']
+    assert service.claim_due(now=datetime(2026, 12, 25, 8, 59)) == []
+
+
+def test_reminder_popups_stay_until_confirmed_and_do_not_overlap():
+    tk = pytest.importorskip('tkinter')
+    from services.tools.reminder_worker import ReminderPopups
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip('Real Tk requires DISPLAY; run with Xvfb on Linux')
+    try:
+        root.withdraw()
+        delays = []
+        after = root.after
+        root.after = lambda ms, *a: delays.append(ms) or after(ms, *a)
+        popups = ReminderPopups(root)
+        long_one = popups.show({'id': 'a', 'title': '아주 긴 제목 ' * 15, 'occurrence_at': '2026-12-25T09:00'})
+        second = popups.show({'id': 'b', 'title': '회의', 'occurrence_at': '2026-12-25T10:00'})
+        root.update()
+        assert delays == []
+        assert long_one.winfo_height() >= long_one.winfo_reqheight()
+        assert second.winfo_y() + second.winfo_height() <= long_one.winfo_y()
+        # 같은 일정의 다음 회차는 확인하지 않은 창을 대신한다.
+        popups.show({'id': 'a', 'title': '운동', 'occurrence_at': '2026-12-26T09:00'})
+        assert not long_one.winfo_exists()
+        popups.close('b')
+        assert list(popups.active) == ['a']
+    finally:
+        root.destroy()
+
+
 def test_daily_weekly_and_monthly_boundaries():
     start = datetime(2026, 1, 31, 9, 0)
     assert latest_occurrence(start, 'monthly', datetime(2026, 2, 28, 10, 0)) == datetime(2026, 2, 28, 9, 0)

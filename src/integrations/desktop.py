@@ -486,7 +486,7 @@ class DesktopBackend:
         factory = self.load('launcher.agent.chat_session_controller').ChatSessionController
         risk = self.load('launcher.presenter.base').RISK_HIGH
         def approve(event):
-            return presenter.confirm_dangerous(label='Open Interpreter approval',
+            return presenter.confirm_during_session(label='Open Interpreter approval',
                 description=agent_ui._approval_description(event, Path(workspace)), risk=risk)
         return AgentBinding(instance, factory, approve, {
             'workspace': str(workspace), 'mode': mode, 'network': chosen_network.value,

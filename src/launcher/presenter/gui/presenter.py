@@ -488,8 +488,11 @@ class TkPresenter(Presenter):
         self, title: str, subtitle: str,
         items: List[MenuItem],
         last_choice: Optional[str] = None,
+        keep_current: bool = False,
     ) -> str:
         """메인 루프 외부에서 호출되는 하위 메뉴 (액션 내부).
+
+        keep_current: 현재 패널을 없애지 않고 덮어 두었다가 답한 뒤 되돌린다.
 
         백그라운드 스레드에서 호출 가능 — 메인 스레드에 마샬링.
         사이드바 클릭으로 취소되면 _ActionCancelled 예외 발생.
@@ -503,37 +506,44 @@ class TkPresenter(Presenter):
 
         result_holder = {"value": "q"}
         done_event = threading.Event()
+        host = self._window.host
 
-        def _setup():
-            result_var = tk.StringVar(value="")
-            self._window.host.replace(
+        def _show(result_var):
+            return (host.cover if keep_current else host.replace)(
                 lambda parent: MenuPanel(
                     parent, title=title, subtitle=subtitle,
                     items=items, last_choice=last_choice,
                     on_select=lambda k: result_var.set(k),
                 )
             )
+
+        def _setup():
+            result_var = tk.StringVar(value="")
+            panel = _show(result_var)
             self._register_wait(result_var)
 
             def _on_set(*_a):
+                if done_event.is_set():
+                    return
                 result_holder["value"] = result_var.get() or "q"
-                done_event.set()
+                self._unregister_wait(result_var)
+                try:
+                    if keep_current:
+                        host.uncover(panel)
+                finally:
+                    done_event.set()
             result_var.trace_add("write", _on_set)
 
         if threading.current_thread() is threading.main_thread():
             result_var = tk.StringVar(value="")
-            self._window.host.replace(
-                lambda parent: MenuPanel(
-                    parent, title=title, subtitle=subtitle,
-                    items=items, last_choice=last_choice,
-                    on_select=lambda k: result_var.set(k),
-                )
-            )
+            panel = _show(result_var)
             self._register_wait(result_var)
             try:
                 self._window.root.wait_variable(result_var)
             finally:
                 self._unregister_wait(result_var)
+                if keep_current:
+                    host.uncover(panel)
 
             if self._action_cancel.is_set():
                 raise _ActionCancelled()
@@ -634,6 +644,15 @@ class TkPresenter(Presenter):
         self, label: str, description: str, risk: int,
     ) -> bool:
         """Confirm risk inside the current application panel, never a popup."""
+        return self._confirm(label, description, risk)
+
+    def confirm_during_session(
+        self, label: str, description: str, risk: int,
+    ) -> bool:
+        """Same question, but the conversation it interrupts comes back after it."""
+        return self._confirm(label, description, risk, keep_current=True)
+
+    def _confirm(self, label, description, risk, *, keep_current=False) -> bool:
         badge = "위험" if risk >= 2 else "주의"
         choice = self.show_menu(
             title=label,
@@ -653,6 +672,7 @@ class TkPresenter(Presenter):
                     separator_above=True,
                 ),
             ],
+            keep_current=keep_current,
         )
         return choice == "yes"
 

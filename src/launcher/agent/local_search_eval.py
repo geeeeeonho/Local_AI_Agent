@@ -60,7 +60,8 @@ def collect_turn(
         batch = service.poll_events(max_n=500)
         events.extend(batch)
         if any(
-            event.type == AgentEventType.STATUS and event.content == "Turn completed"
+            event.type == AgentEventType.TURN_FAILED
+            or (event.type == AgentEventType.STATUS and event.content == "Turn completed")
             for event in batch
         ):
             return events

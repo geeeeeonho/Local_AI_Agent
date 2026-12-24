@@ -124,10 +124,12 @@ def test_gui_idle_tick_uses_250ms_and_agent_tick_uses_100ms(monkeypatch):
     w._next_health_at = float("inf")
     w._next_theme_at = float("inf")
     w.agent_session = None
+    w.agent_panel = None
     w._tick()
     assert w.root.intervals[-1] == 250
 
     w.agent_session = SimpleNamespace(poll_once=lambda: None)
+    w.agent_panel = None
     w._tick()
     assert w.root.intervals[-1] == 100
 
@@ -165,6 +167,7 @@ def test_a_minimized_window_ticks_slowly_and_defers_status_probes():
     w._next_theme_at = float("inf")
     w.refresh_health = lambda: probes.append("health")
     w.agent_session = None
+    w.agent_panel = None
 
     w._tick()
     assert w.root.intervals[-1] == DesktopWindow.MINIMIZED_TICK_MS
@@ -178,6 +181,7 @@ def test_a_minimized_window_ticks_slowly_and_defers_status_probes():
     # A running Agent keeps its fast poll even while minimized.
     w.root.state_value = "iconic"
     w.agent_session = SimpleNamespace(poll_once=lambda: None)
+    w.agent_panel = None
     w._tick()
     assert w.root.intervals[-1] == 100
 

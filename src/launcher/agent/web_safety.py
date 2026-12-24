@@ -13,6 +13,7 @@ import os
 import socket
 import ssl
 import struct
+import time
 import urllib.parse
 from dataclasses import dataclass
 from typing import Protocol
@@ -381,11 +382,44 @@ def _host_header(validated: ValidationResult) -> str:
     return host
 
 
+#: Images, archives and the like carry no text to extract; do not download them.
+_NON_TEXT_MAX_BYTES = 48000
+_READ_CHUNK = 64 * 1024
+
+
+def _is_text(content_type: str) -> bool:
+    kind = content_type.split(";", 1)[0].strip().lower()
+    return not kind or kind.startswith("text/") or kind.endswith(("xml", "json"))
+
+
+def _read_body(response, max_bytes: int, timeout: float) -> bytes:
+    """Up to ``max_bytes``, or what has arrived when ``timeout`` seconds are up.
+
+    The socket timeout only limits the wait for the next packet, so a slow route
+    (Tor) could keep one large page downloading for minutes. The start of a page
+    is still an answer; a tool call that never returns is not.
+    """
+    deadline = time.monotonic() + timeout
+    body = bytearray()
+    while len(body) < max_bytes and time.monotonic() < deadline:
+        try:
+            chunk = response.read1(min(_READ_CHUNK, max_bytes - len(body)))
+        except (OSError, http.client.HTTPException):
+            if body:
+                break
+            raise
+        if not chunk:
+            break
+        body.extend(chunk)
+    return bytes(body)
+
+
 def _http_get_over_stream(
     validated: ValidationResult,
     stream,
     *,
     max_bytes: int,
+    timeout: float = 25.0,
 ) -> ProtectedResponse:
     request = (
         f"GET {_request_target(validated)} HTTP/1.1\r\n"
@@ -398,7 +432,9 @@ def _http_get_over_stream(
     response = http.client.HTTPResponse(stream)
     response.begin()
     headers = {str(k).lower(): str(v) for k, v in response.getheaders()}
-    body = response.read(max(1, int(max_bytes)))
+    if not _is_text(headers.get("content-type", "")):
+        max_bytes = min(int(max_bytes), _NON_TEXT_MAX_BYTES)
+    body = _read_body(response, max(1, int(max_bytes)), timeout)
     return ProtectedResponse(int(response.status), headers, body)
 
 
@@ -420,7 +456,7 @@ def direct_request(
                 sock,
                 server_hostname=validated.hostname,
             )
-        return _http_get_over_stream(validated, stream, max_bytes=max_bytes)
+        return _http_get_over_stream(validated, stream, max_bytes=max_bytes, timeout=timeout)
     finally:
         try:
             stream.close()
@@ -456,7 +492,7 @@ def protected_request(
                 sock,
                 server_hostname=validated.hostname,
             )
-        return _http_get_over_stream(validated, stream, max_bytes=max_bytes)
+        return _http_get_over_stream(validated, stream, max_bytes=max_bytes, timeout=timeout)
     finally:
         try:
             stream.close()
