@@ -63,6 +63,14 @@ def runtime_interpreter_home(project_root: Path | None = None) -> Path:
     return path
 
 
+def _error_text(value: Any) -> str:
+    """The readable part of an App Server error, which nests its message."""
+    if isinstance(value, dict):
+        nested = value.get("error")
+        return str(value.get("message") or (_error_text(nested) if nested else "") or value)
+    return str(value or "")
+
+
 def _merge_no_proxy(env: dict[str, str]) -> None:
     required = ["localhost", "127.0.0.1", "::1"]
     current = env.get("NO_PROXY") or env.get("no_proxy") or ""
@@ -508,6 +516,15 @@ class OpenInterpreterBackend:
             self._flush_stream_counts(current_turn_id)
             self._trace_record("turn_completed", params, turn_id=current_turn_id, detailed=True)
             self._turn_id = None
+            turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+            if str(turn.get("status") or "").lower() == "failed":
+                detail = _error_text(turn.get("error"))
+                return AgentEvent(
+                    AgentEventType.TURN_FAILED,
+                    "작업 실패" + (": " + detail if detail else ""),
+                    "error",
+                    data=params,
+                )
             return AgentEvent(AgentEventType.STATUS, "Turn completed", "info", data=params)
         if method == "local/stderr":
             return AgentEvent(AgentEventType.WARNING, str(params.get("text") or ""), "warn", data=params)
@@ -526,7 +543,7 @@ class OpenInterpreterBackend:
             )
         if method == "error":
             self._trace_record("app_server_error", params, turn_id=current_turn_id)
-            return AgentEvent(AgentEventType.ERROR, str(params.get("message") or params), "error", data=params)
+            return AgentEvent(AgentEventType.ERROR, _error_text(params), "error", data=params)
         if method:
             return AgentEvent(AgentEventType.STATUS, method, "info", data=params)
         return None

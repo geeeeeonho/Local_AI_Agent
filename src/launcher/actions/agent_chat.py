@@ -243,6 +243,16 @@ def _launch_panel(
             return
         ui(lambda: panel.append_message(level, str(text)))
 
+    def post_stream(level: str, text: str) -> None:
+        panel = panel_holder.get("panel")
+        if panel is not None:
+            ui(lambda: panel.append_stream(level, str(text)))
+
+    def rejected(text: str) -> None:
+        panel = panel_holder.get("panel")
+        if panel is not None:
+            ui(lambda: panel.restore_input(text))
+
     def dispatch(name: str, fn) -> None:
         def worker():
             try:
@@ -282,7 +292,7 @@ def _launch_panel(
     def approve(event) -> bool:
         try:
             return bool(
-                p.confirm_dangerous(
+                p.confirm_during_session(
                     label="Open Interpreter 작업 승인",
                     description=_approval_description(event, workspace),
                     risk=RISK_HIGH,
@@ -307,6 +317,8 @@ def _launch_panel(
         stop_service=stop_service,
         approval_decider=approve,
         on_terminated=on_terminated,
+        post_stream=post_stream,
+        on_rejected=rejected,
     )
 
     profile_label = getattr(profile, "label", None) or getattr(profile, "name", "에이전트")

@@ -128,6 +128,12 @@ class Presenter(ABC):
     ) -> bool:
         """위험 옵션 활성화 동의. risk: RISK_MEDIUM/HIGH."""
 
+    def confirm_during_session(
+        self, label: str, description: str, risk: int,
+    ) -> bool:
+        """진행 중인 대화 화면을 유지한 채 묻는 승인. 화면을 갈아끼우는 GUI 만 재정의."""
+        return self.confirm_dangerous(label, description, risk)
+
     # ── 진행 표시 ──
     def progress(self, msg: str) -> None:
         """진행 상황 한 줄. info 와 동일하게 동작 가능."""

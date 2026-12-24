@@ -22,10 +22,19 @@ class AgentSession:
             restart_service=lambda: self.ready(self.coordinator.restart_service()),
             new_session=lambda: self.ready(self.coordinator.new_session()),
             stop_service=self.stop_turn, approval_decider=self.approve,
-            on_terminated=lambda: self.ready(False))
+            on_terminated=lambda: self.ready(False),
+            post_stream=self.post_stream, on_rejected=self.rejected)
 
     def post(self, level, message):
         self.events.emit('agent.event', {'session': self.id, 'level': level, 'message': str(message)})
+
+    def post_stream(self, level, text):
+        """A fragment that continues the text before it, not a line of its own."""
+        self.events.emit('agent.stream', {'session': self.id, 'level': level, 'text': str(text)})
+
+    def rejected(self, text):
+        """Input the Agent did not take; the person should not have to retype it."""
+        self.events.emit('agent.rejected', {'session': self.id, 'text': str(text)})
 
     def ready(self, value):
         self.events.emit('agent.ready', {'session': self.id, 'ready': bool(value),

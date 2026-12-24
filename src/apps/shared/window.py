@@ -58,6 +58,7 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         # 타이머 횟수가 아니라 실제 경과 시간으로 예약합니다. 유휴 시 타이머를
         # 느리게 해도 상태 점검 간격이 의도치 않게 늘어나지 않습니다.
         self._next_health_at = 0.0
+        self._next_files_at = 0.0
         self._next_theme_at = time.monotonic() + 60.0
         self.pages = {};self.page_scrolls = {};self.hosts = {};self.presenters = {};self.nav = {}
         self._model_records = {};self._projects = {};self.project_boxes = []
@@ -352,6 +353,8 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
             if data.get('session')!=self.agent_session.id:return
             if self.agent_panel is not None:
                 if event.topic=='agent.event':self.agent_panel.append_message(data.get('level','system'),data.get('message',''))
+                if event.topic=='agent.stream':self.agent_panel.append_stream(data.get('level','stdout'),data.get('text',''))
+                if event.topic=='agent.rejected':self.agent_panel.restore_input(data.get('text',''))
                 if event.topic=='agent.ready':
                     (self.agent_panel.enable_send if data.get('ready') else self.agent_panel.disable_send)()
                     self.agent_panel.set_current_model(data.get('model',''))
@@ -737,7 +740,10 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
             self.agent_session=session
             self.set_agent_state('Ready','준비 완료 · 아래 대화 패널에서 지시를 입력하세요 · 모델 '
                                  +str(session.metadata.get('model','')))
-            callbacks={'input':lambda text:self.run_task('agent.input',lambda:session.handle_input(text)),
+            def send(text):
+                # The previous input is still being handed over: keep this one.
+                if not self.run_task('agent.input',lambda:session.handle_input(text)):session.rejected(text)
+            callbacks={'input':send,
                 'stop':lambda:self.run_task('agent.stop_turn',session.stop),
                 'restart':lambda:self.run_task('agent.restart',session.restart)}
             self.agent_panel=self.hosts['agent'].replace(lambda parent:
@@ -2221,7 +2227,11 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         for _ in range(100):
             try:event=self.events.get_nowait()
             except queue.Empty:break
-            self._handle_event(event)
+            try:self._handle_event(event)
+            except Exception as exc:
+                # One message that cannot be drawn must not end this loop: it
+                # also finishes every task and closes the window.
+                self.log('화면 표시 오류('+event.topic+'): '+str(exc),level='error')
         if self.closed:return
         self.runner.drain()
         if self.closed:return
@@ -2257,11 +2267,18 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
                 self.refresh_health()
             session = self.agent_session
             if session is not None:
+                if (self.agent_panel is not None and now >= self._next_files_at
+                        and not self._minimized()):
+                    self._next_files_at = now + self.AGENT_FILES_SECONDS
+                    self.agent_panel.refresh_files()
                 # Agent 진행 중에는 100ms 지연을 유지; 중복 제출은 TaskRunner가 억제.
                 self.runner.submit('agent.poll',session.poll_once,lambda _:None,
                                    lambda exc:self.log(str(exc),level='error'),mutate=False)
         if not self.closed:
             self._timer = self.root.after(self._tick_interval(), self._tick)
+
+    #: Agent 가 만든 파일이 작업 폴더 목록에 나타나는 간격(초).
+    AGENT_FILES_SECONDS = 2.0
 
     #: 최소화된 창의 유휴 틱. 작업 진행 이벤트는 그대로 쌓였다가 1초 안에 반영된다.
     MINIMIZED_TICK_MS = 1000

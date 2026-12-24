@@ -166,7 +166,8 @@ class CalendarService:
         if occurrence is None or item.get('last_alert') == occurrence.isoformat(timespec='minutes'):
             return None
         alert_at = occurrence - timedelta(minutes=lead)
-        if timedelta(0) <= now - alert_at <= grace:
+        # 늦었더라도 일정이 아직 시작 전이면 알린다. 유예 시간은 이미 시작한 일정에만 적용한다.
+        if alert_at <= now and (now <= occurrence or now - alert_at <= grace):
             return occurrence, alert_at
         return None
 

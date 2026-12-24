@@ -42,6 +42,7 @@ class FakeHTTPResponse:
     def __init__(self, stream):
         self.stream = stream
         self.status = 200
+        self.body = b"ok"
 
     def begin(self):
         return None
@@ -49,8 +50,9 @@ class FakeHTTPResponse:
     def getheaders(self):
         return [("Content-Type", "text/plain")]
 
-    def read(self, count):
-        return b"ok"[:count]
+    def read1(self, count):
+        body, self.body = self.body[:count], self.body[count:]
+        return body
 
 
 def test_direct_validation_accepts_public_resolution(monkeypatch):
@@ -224,3 +226,42 @@ def test_direct_https_uses_original_normalized_hostname_for_sni(monkeypatch):
     assert fake_socket.connected == ("93.184.216.34", 443)
     assert captured["server_hostname"] == validated.hostname
     assert f"Host: {validated.hostname}\r\n".encode("ascii") in bytes(fake_socket.sent)
+
+
+class _Served:
+    """A server's answer as the stream http.client reads it from."""
+
+    def __init__(self, content_type, body):
+        import io
+        head = "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n" % (
+            content_type, len(body))
+        self.reply = io.BytesIO(head.encode("ascii") + body)
+
+    def sendall(self, data):
+        pass
+
+    def makefile(self, *args, **kwargs):
+        return self.reply
+
+
+def _served(content_type, body, **kwargs):
+    validated = web_safety.ValidationResult(
+        True, url="http://example.com/", scheme="http", hostname="example.com",
+        port=80, addresses=("93.184.216.34",))
+    return web_safety._http_get_over_stream(validated, _Served(content_type, body), **kwargs)
+
+
+def test_a_page_is_read_up_to_the_limit_but_binary_files_are_not_downloaded():
+    body = b"x" * 300_000
+
+    assert len(_served("text/html; charset=utf-8", body, max_bytes=250_000).body) == 250_000
+    assert len(_served("application/zip", body, max_bytes=250_000).body) == 48_000
+
+
+def test_a_slow_page_returns_what_arrived_in_time(monkeypatch):
+    clock = iter(range(0, 1000, 10))
+    monkeypatch.setattr(web_safety.time, "monotonic", lambda: next(clock))
+
+    body = _served("text/html", b"x" * 1_000_000, max_bytes=1_000_000, timeout=25.0).body
+
+    assert 0 < len(body) < 1_000_000

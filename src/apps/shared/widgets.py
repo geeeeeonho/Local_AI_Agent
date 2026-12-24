@@ -273,6 +273,7 @@ class PanelHost:
     def __init__(self,parent,*,show=None,hide=None):
         self.frame=themed(tk.Frame(parent), background='bg')
         self._current=None
+        self._covered=[]
         self._show=show if show is not None else (
             lambda frame: frame.pack(fill='both',expand=True,pady=(12,0)))
         self._hide=hide if hide is not None else (lambda frame: frame.pack_forget())
@@ -282,11 +283,47 @@ class PanelHost:
         # used to take half the page before a session or action existed.
         if not self.frame.winfo_ismapped():
             self._show(self.frame)
+        self._drop_covered()
         if self._current is not None:
             hook=getattr(self._current,'on_destroy',None)
             if callable(hook): hook()
             self._current.destroy()
             self._current=None
+        return self._place(builder)
+
+    def cover(self, builder):
+        """Show a question over the current panel without destroying it.
+
+        An Agent approval arrives in the middle of a conversation. ``replace``
+        would destroy the conversation the answer has to return to.
+        """
+        if not self.frame.winfo_ismapped():
+            self._show(self.frame)
+        if self._current is not None:
+            self._current.frame.pack_forget()
+            self._covered.append(self._current)
+            self._current=None
+        return self._place(builder)
+
+    def uncover(self, panel):
+        """Take ``panel`` down and bring back the panel it covered.
+
+        Does nothing once something else has replaced ``panel``.
+        """
+        if self._current is not panel or not self._covered:
+            return
+        panel.destroy()
+        self._current=self._covered.pop()
+        self._current.pack(fill='both',expand=True)
+
+    def _drop_covered(self):
+        while self._covered:
+            panel=self._covered.pop()
+            hook=getattr(panel,'on_destroy',None)
+            if callable(hook): hook()
+            panel.destroy()
+
+    def _place(self, builder):
         panel=builder(self.frame)
         panel.pack(fill='both',expand=True)
         self._current=panel
@@ -302,6 +339,8 @@ class PanelHost:
         "준비 중..." progress screen on the page with nothing left to finish it,
         which is indistinguishable from a hang.
         """
+        try: self._drop_covered()
+        except Exception: pass
         if self._current is not None:
             hook=getattr(self._current,'on_destroy',None)
             if callable(hook):
