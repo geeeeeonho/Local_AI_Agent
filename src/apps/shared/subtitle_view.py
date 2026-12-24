@@ -19,6 +19,7 @@ from .widgets import (FieldGrid, FoldGroup, OptionList, ScrollArea, SideBySide, 
                       status_line, text_box, wrap_to_parent)
 from .glossary_editor import GlossaryEditor
 from .model_picker import ModelPicker
+from .reference_picker import ReferencePicker
 
 FORMATS = {'SRT (가장 널리 쓰임)': ('srt',), 'WebVTT (웹·유튜브)': ('vtt',), 'SRT + WebVTT': ('srt', 'vtt')}
 QUALITIES = {'최고 정확도 (정밀 단어 시각 · 느림)': 'best', '균형': 'balanced', '빠름': 'fast'}
@@ -66,6 +67,7 @@ def _variables(w):
 
 
 def build(parent, w, toolbar=None):
+    from .translation_controller import friendly_error      # 컨트롤러가 이 모듈을 먼저 읽는다
     _variables(w)
     w._subtitle_files = []
 
@@ -222,6 +224,9 @@ def build(parent, w, toolbar=None):
     w.subtitle_llm_picker = ModelPicker(w.subtitle_translate_options, w, w.subtitle_llm,
         folds.add(w.subtitle_translate_options, 'models', '설치된 모델 비교 · 예상 GPU', expanded=False, padding=8, pady=(8, 0)),
         on_render=w._subtitle_rebind)
+    w.subtitle_reference = ReferencePicker(
+        w.subtitle_translate_options, w, key='tools.subtitles.reference', pattern='*.srt *.vtt',
+        target=w.subtitle_target, friendly=friendly_error, on_change=w.update_subtitle_steps)
     grid = translating.group(w.subtitle_translate_options, '저장 이름과 용어')
     translating.add(grid, '번역 자막을 원본 이름으로 저장', w.subtitle_main_name,
            '번역 자막이 "영상.srt"가 되어 재생기가 바로 불러오고, 원어 자막은 "영상.<원어>.srt"(예: 영상.ja.srt)로 '

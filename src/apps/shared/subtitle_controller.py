@@ -168,6 +168,8 @@ def report_text(result):
     if answer is not None:
         kept = getattr(answer, 'kept_lines', ())
         audit = getattr(answer, 'audit', ())
+        if getattr(answer, 'reference', ()):
+            lines += ['', '이전 회차 참고 %d개: %s' % (len(answer.reference), ', '.join(answer.reference))]
         lines += ['', '번역 검수: 원문 유지 %d줄 · 확인 필요 %d줄' % (len(kept), len(audit))]
         untranslated = getattr(result, 'untranslated', ())
         if untranslated:
@@ -518,7 +520,14 @@ class SubtitleController:
             self.subtitle_say('Ready', '준비됨 · 자막 %d개 (이름이 같은 영상·음성 %d개) · [검수 시작]을 누르세요.'
                               % (len(files), paired))
             set_text(self.subtitle_preview_text, '\n'.join(str(path) for path in files[:200]))
+        self._suggest_subtitle_reference()
         self.update_subtitle_destination()
+
+    def _suggest_subtitle_reference(self):
+        """고른 폴더나 첫 파일의 앞 회차 번역 자막을 찾아 3단계에 알려 준다."""
+        folder = self.subtitle_path.get().strip()
+        files = self._subtitle_files
+        self.subtitle_reference.suggest(folder if folder and Path(folder).is_dir() else files[0] if files else '')
 
     def start_subtitle_review(self):
         files = list(getattr(self, '_subtitle_files', []))
@@ -535,7 +544,8 @@ class SubtitleController:
                 self.subtitle_say('Failed', '번역 모델을 먼저 고르세요.')
                 return
             translate = Translate(target=self.subtitle_target.get(), model=self.subtitle_llm.get(),
-                                  style=prefs['style'], main_name=self.subtitle_main_name.get())
+                                  style=prefs['style'], main_name=self.subtitle_main_name.get(),
+                                  reference=self.subtitle_reference.paths)
         if not sync and not fix and translate is None:
             self.subtitle_say('Failed', '[싱크 다시 맞추기]·[끊김·겹침 검수 교정]·[번역 자막] 가운데 하나는 켜세요.')
             return
@@ -552,6 +562,7 @@ class SubtitleController:
         current = {'file': ''}
         steps = self._subtitle_steps = StageTracker(review_plan(
             sync=options is not None, translate=translate is not None,
+            reference=bool(translate and translate.reference),
             pre_review=bool(translate and translate.pre_review)))
         self.show_subtitle_steps(steps.snapshot(), '준비 중')
 
@@ -659,7 +670,8 @@ class SubtitleController:
         llm = self.subtitle_llm.get()
         steps['translate'].set_hint(
             '꺼짐 · 번역 자막이 필요할 때만 켜세요' if not self.subtitle_translate.get() else
-            '%s · %s' % (self.subtitle_target.get(), model_display_name(llm) if llm else '모델을 고르세요'))
+            '%s · %s%s' % (self.subtitle_target.get(), model_display_name(llm) if llm else '모델을 고르세요',
+                           ' · 이전 회차 참고' if self.subtitle_reference.paths else ''))
         steps['rules'].set_hint(self.subtitle_rules.changed_text())
 
     def toggle_subtitle_translation(self):
@@ -784,6 +796,7 @@ class SubtitleController:
         else:
             self.subtitle_say('Ready', '준비됨 · 파일 %d개 · [자막 만들기]를 누르세요.' % len(files))
         set_text(self.subtitle_preview_text, '\n'.join(str(path) for path in files[:200]))
+        self._suggest_subtitle_reference()
         self.update_subtitle_destination()
 
     def update_subtitle_destination(self):
@@ -928,7 +941,8 @@ class SubtitleController:
             translate = Translate(target=self.subtitle_target.get(), model=self.subtitle_llm.get(),
                                   style=prefs['style'], main_name=self.subtitle_main_name.get(),
                                   translate_name=self.subtitle_translate_name.get(),
-                                  pre_review=self.subtitle_auto_term_review.get())
+                                  pre_review=self.subtitle_auto_term_review.get(),
+                                  reference=self.subtitle_reference.paths)
         self.save_subtitle_preferences()
         self._subtitle_cancel = Event()
         self.subtitle_start_button.configure(state='disabled')
@@ -942,7 +956,8 @@ class SubtitleController:
         current = {'file': '', 'started': time.monotonic()}
         auto_review = translate is not None and self.subtitle_auto_term_review.get()
         steps = self._subtitle_steps = StageTracker(subtitle_plan(
-            translate=translate is not None, pre_review=bool(translate and translate.pre_review),
+            translate=translate is not None, reference=bool(translate and translate.reference),
+            pre_review=bool(translate and translate.pre_review),
             auto_review=auto_review))
         self.show_subtitle_steps(steps.snapshot(), '준비 중')
 

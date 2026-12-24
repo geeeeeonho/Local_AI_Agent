@@ -131,7 +131,8 @@ class TranslationController:
         """단계 제목 옆에 이미 고른 값을 적는다(접어 두어도 무엇이 정해졌는지 보이게)."""
         steps=self.translation_folds.sections
         path=self.translation_path.get().strip()
-        steps['source'].set_hint(Path(path).name or path if path else '번역할 파일이나 폴더를 고르세요',needed=not path)
+        steps['source'].set_hint((Path(path).name or path)+(' · 이전 회차 참고' if self.translation_reference.paths else '')
+                                 if path else '번역할 파일이나 폴더를 고르세요',needed=not path)
         model=self.translation_model.get()
         steps['setup'].set_hint(' · '.join(filter(None,(
             '%s → %s'%(self.translation_source_language.get(),self.translation_language.get()),
@@ -228,6 +229,7 @@ class TranslationController:
         path=self.translation_path.get().strip()
         if not path:
             self.translation_say('Waiting','파일을 먼저 선택하세요.');return
+        self.translation_reference.suggest(path)
         # 자막·영상·음성(대본)과 폴더는 번역본이 원본 이름을 쓰는 것이 기본, 일반 문서는 원본을 그대로 둔다.
         self.translation_main_name.set(is_media(path) or Path(path).is_dir()
                                        or Path(path).suffix.lower() in ('.srt','.vtt'))
@@ -319,7 +321,8 @@ class TranslationController:
                  'glossary':self.translation_glossary_text.get('1.0','end'),
                  'output_path':self.translation_output.get().strip() or None,
                  'translate_name':self.translation_translate_name.get(),
-                 'pre_review':self.translation_auto_term_review.get()}
+                 'pre_review':self.translation_auto_term_review.get(),
+                 'reference':self.translation_reference.paths}
         if is_media(path):
             return self.start_media_translation(options)
         clock={}
@@ -344,7 +347,7 @@ class TranslationController:
         # 폴더는 영상·음성이 있는지 작업 스레드에서 확인한 뒤 단계 목록을 바꾼다(work)
         steps=self._translation_steps=StageTracker(
             folder_plan(auto_review=auto_review) if folder_mode else
-            document_plan(pre_review=options['pre_review'],auto_review=auto_review))
+            document_plan(reference=bool(options['reference']),pre_review=options['pre_review'],auto_review=auto_review))
         self.show_translation_steps(steps.snapshot(),'준비 중')
         def progress(n,total):
             # 작업 스레드에서 호출된다. 화면 갱신은 이벤트로 Tk 스레드에 넘긴다.
@@ -436,7 +439,7 @@ class TranslationController:
             set_text(self.translation_result_text,result.text[:12000])
             glossary='\n'.join(f'{source} → {target}' for source,target in result.glossary.items())
             set_text(self.translation_memory_text,
-                     '문서 요약\n'+result.memory_summary+'\n\n문체\n'+result.memory_style+
+                     reference_text(result)+'문서 요약\n'+result.memory_summary+'\n\n문체\n'+result.memory_style+
                      '\n\n고정 용어집\n'+(glossary or '(추출된 항목 없음)')+
                      ('\n\n원문 유지(검증 실패) 줄\n'+', '.join(map(str,kept)) if kept else '')+
                      ('\n\n검토 필요(원문 단어 일부 남음) 줄\n'+', '.join(map(str,review)) if review else '')+
@@ -491,7 +494,7 @@ class TranslationController:
                        '  문체: '+memory.style,'  공유 용어집:',glossary,'']+lines
             else:
                 lines=['파일마다 따로 번역했습니다(폴더 맥락 공유 꺼짐).','']+lines
-            set_text(self.translation_memory_text,'\n'.join(lines))
+            set_text(self.translation_memory_text,reference_text(result)+'\n'.join(lines))
             first=result.translated[0][1].text if result.translated else ''
             set_text(self.translation_result_text,first[:12000] or '번역한 파일이 없습니다.')
             self.translation_tabs.select(2)
@@ -560,7 +563,8 @@ class TranslationController:
         self.set_translation_progress(0,100,'준비 중')
         events=self.services.events
         auto_review=self.translation_auto_term_review.get()
-        steps=self._translation_steps=StageTracker(subtitle_plan(translate=True,pre_review=options['pre_review'],
+        steps=self._translation_steps=StageTracker(subtitle_plan(translate=True,reference=bool(options['reference']),
+                                                                  pre_review=options['pre_review'],
                                                                   auto_review=auto_review))
         self.show_translation_steps(steps.snapshot(),'준비 중')
         def progress(stage,fraction,note):
@@ -580,7 +584,7 @@ class TranslationController:
             recognition=options_from(prefs,language=source if source in SOURCES else '자동 감지',model=model)
             job=Translate(target=options['target'],model=options['model'],style=options['style'],main_name=main_name,
                           glossary=options['glossary'],precise=options['precise'],keep_failed=options['keep_failed'],
-                          pre_review=options['pre_review'])
+                          pre_review=options['pre_review'],reference=options['reference'])
             # 앞선 실행이 원어 자막만 남겼으면(번역 실패) 그 자막을 다시 쓰지 않고 번역만 한다.
             _done,reuse=self.services.subtitles.already_done(path,recognition,job)
             result=self.services.subtitles.make(path,recognition,translate=job,progress=progress,cancelled=stop,
@@ -859,6 +863,12 @@ class TranslationController:
         self.translation_progress_label.configure(text=text)
 
 
+def reference_text(result):
+    """맥락을 이어받은 이전 회차 번역본(검토 탭 맨 위)."""
+    names=getattr(result,'reference',())
+    return '이전 회차 참고 %d개\n%s\n\n'%(len(names),', '.join(names)) if names else ''
+
+
 def is_media(path):
     """영상·음성 파일이면 번역 전에 자막을 먼저 만든다."""
     path=Path(str(path).strip())
@@ -875,6 +885,7 @@ def _duration(seconds):
 # 서비스의 영어 오류를 사용자가 할 일 중심의 한국어로 바꾼다(원문은 괄호에 남겨 신고 시 참고).
 _FRIENDLY=(
     ('source and target language are the same','원문과 번역 언어가 같습니다. [원문 언어]나 [번역 언어]를 바꾸세요.'),
+    ('no usable previous translation','번역 언어로 된 글을 찾지 못했습니다. 원문이 아니라 번역된 파일이나 폴더를 고르세요.'),
     ('unsupported language','지원하지 않는 언어입니다.'),
     ('not available locally','선택한 모델이 이 PC에 없습니다. [새로고침] 후 다시 고르세요.'),
     ('already exists','같은 이름의 결과 파일이 이미 있습니다. 출력 파일 위치나 이름을 바꾸세요.'),

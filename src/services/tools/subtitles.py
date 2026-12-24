@@ -31,7 +31,7 @@ from typing import Callable
 from core.tools import asr_review, restoration, script_align, speech, subtitle_sync, subtitles
 from core.tools.translation import read_source
 from integrations.speech.engine import EngineMissing, PartialTranscription, SpeechEngine
-from services.tools.languages import LANGUAGES, detect_language
+from services.tools.languages import LANGUAGES, detect_language, untagged_stem
 from services.tools.translation import (folder_output, language_suffix, mapped_dir, natural_key, parse_glossary,
                                        set_aside, unique_path)
 
@@ -78,6 +78,8 @@ class Translate:
     translate_name: bool = False
     # True: 번역을 시작하기 전에 용어를 추론 모드로 검토해 고친 뒤 번역한다([번역 후 AI 용어 검토 자동 진행]).
     pre_review: bool = False
+    # 이미 번역된 앞 회차(파일·폴더 경로). 줄거리·말투·이름 표기를 이어받는다.
+    reference: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -359,20 +361,10 @@ def _code_rules(data, options):
     return code, subtitles.rules_for(code, max_chars=options.max_chars, max_lines=options.max_lines)
 
 
-def _base_stem(subtitle):
-    """자막 이름에서 언어 표시를 뗀 이름: '영상.ja.srt' → '영상', '영상.srt' → '영상', '영상.og.srt' → '영상'."""
-    stem = Path(subtitle).stem
-    head, _, tail = stem.rpartition('.')
-    known = {item.code.lower() for item in LANGUAGES} | {item.code.split('-')[0].lower() for item in LANGUAGES}
-    if head and (tail.lower() in known or tail.lower() in ('og', 'und', 'zh-hant')):
-        return head
-    return stem
-
-
 def media_for_subtitle(subtitle):
     """자막과 이름이 같은 영상·음성(영상.srt·영상.ko.srt ↔ 영상.mp4). 없거나 여럿이면 None."""
     subtitle = Path(subtitle)
-    stems = {subtitle.stem, _base_stem(subtitle)}
+    stems = {subtitle.stem, untagged_stem(subtitle)}
     folder = subtitle.parent
     found = [path for path in folder.iterdir()
              if path.is_file() and path.suffix.lower() in speech.MEDIA and path.stem in stems] \
@@ -991,7 +983,7 @@ class SubtitleService:
                     results.append((path, replace(result, outputs=(answer.subtitle,))))
                     continue
                 out_dir = output / path.resolve().relative_to(root).parent
-                base = _base_stem(path)
+                base = untagged_stem(path)
                 checked = self._check_subtitle(path, media, options, fix=fix, report=report, cancelled=stop)
                 result = self._reviewed_result(out_dir / (base + '.media'), checked['cues'], checked['sync'],
                                                checked['fixes'], checked['name'])
@@ -1455,7 +1447,7 @@ class SubtitleService:
             source, model=options.model, target=options.target, kind='subtitle', style=options.style,
             output_path=translated, resume=True, keep_failed=options.keep_failed,
             glossary=options.glossary, precise=options.precise, source_language=source_language,
-            pre_review=options.pre_review,
+            pre_review=options.pre_review, **({'reference': options.reference} if options.reference else {}),
             phase=lambda key, done, total: report(key, done / total if total else 0.0,
                                                   '%d/%d' % (done, total) if total else ''),
             progress=translation_progress,

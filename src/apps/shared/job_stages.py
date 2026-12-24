@@ -9,7 +9,8 @@ from core.progress import Stage, StagePlan
 # 번역 중 구간 번역 밖에서 시간이 드는 단계(services.tools.translation.PHASES). 번역·자막 화면이 함께 쓴다.
 TRANSLATE_PHASES = {'recovery': '보류 구간 복구', 'pre_review': '번역 전 용어 검토(선별 추론)', 'audit_think': '마무리 검수 · 문제 줄 추론 재번역',
                     'audit': '마무리 검수 · 문제 줄 다시 번역', 'repair': '마무리 · 남은 원문 조각 고치기',
-                    'verify': '저장 전 검사', 'prepare': '폴더 요약·용어 준비'}
+                    'verify': '저장 전 검사', 'prepare': '폴더 요약·용어 준비',
+                    'reference': '이전 회차 읽기 · 줄거리와 이름 표기'}
 STAGES = {'activity': '번역', 'audio': '오디오 추출', 'speech': '음성 인식', 'review': '의심 구간 재확인', 'write': '자막 쓰기',
           'translate': '번역', **TRANSLATE_PHASES}
 # 마무리 검수에 드는 세부 단계 키
@@ -23,9 +24,13 @@ def _pre_review(on, weight=0.08, per_item=False):
     return Stage('pre_review', '번역 전 용어 검토', weight, per_item=per_item) if on else None
 
 
-def document_plan(*, pre_review=False, auto_review=False):
-    """문서 하나 번역: (번역 전 용어 검토) → 구간 번역 → 마무리 검수 → (AI 용어 검토)."""
-    return StagePlan([_pre_review(pre_review),
+def _reference(on, weight=0.06, per_item=False):
+    return Stage('reference', '이전 회차 읽기', weight, per_item=per_item) if on else None
+
+
+def document_plan(*, reference=False, pre_review=False, auto_review=False):
+    """문서 하나 번역: (이전 회차 읽기) → (번역 전 용어 검토) → 구간 번역 → 마무리 검수 → (AI 용어 검토)."""
+    return StagePlan([_reference(reference), _pre_review(pre_review),
                       Stage('translate', '구간 번역', 0.74, notes=RECOVERY_NOTES),
                       Stage('finish', '마무리 검수', 0.06, also=FINISH_KEYS),
                       TERM_REVIEW if auto_review else None])
@@ -37,12 +42,12 @@ def folder_plan(*, media=False, auto_review=False):
     파일마다의 용어 검토·마무리 검수는 '파일 번역' 단계 안의 세부 설명으로 보인다(전체 진행률은
     서비스가 폴더 전체 분량으로 알린다)."""
     return StagePlan([Stage('media', '영상·음성 자막 만들기', 0.3) if media else None,
-                      Stage('prepare', '폴더 요약·용어 준비', 0.06, also=('pre_review',)),
+                      Stage('prepare', '폴더 요약·용어 준비', 0.06, also=('reference', 'pre_review')),
                       Stage('translate', '파일 번역', 0.8, notes=RECOVERY_NOTES + FINISH_KEYS),
                       TERM_REVIEW if auto_review else None])
 
 
-def subtitle_plan(*, translate=False, pre_review=False, auto_review=False, item='파일'):
+def subtitle_plan(*, translate=False, reference=False, pre_review=False, auto_review=False, item='파일'):
     """영상·음성 → 자막(→ 번역).
 
     여러 파일이면 오디오 추출·인식·재확인은 모든 파일을 한꺼번에 하고(서비스의 warm), 자막 쓰기부터
@@ -54,17 +59,19 @@ def subtitle_plan(*, translate=False, pre_review=False, auto_review=False, item=
     return StagePlan([Stage('audio', STAGES['audio'], 0.04), Stage('speech', STAGES['speech'], 0.46),
                       Stage('review', STAGES['review'], 0.12),
                       Stage('write', STAGES['write'], 0.02, per_item=True),
+                      _reference(reference, 0.03, per_item=True),
                       _pre_review(pre_review, 0.03, per_item=True),
                       Stage('translate', STAGES['translate'], 0.3, notes=RECOVERY_NOTES, per_item=True),
                       Stage('finish', '마무리 검수', 0.03, also=FINISH_KEYS, per_item=True),
                       TERM_REVIEW if auto_review else None], item=item)
 
 
-def review_plan(*, sync=True, translate=False, pre_review=False, auto_review=False):
+def review_plan(*, sync=True, translate=False, reference=False, pre_review=False, auto_review=False):
     """기존 자막 검수: (싱크용 오디오 추출·인식) → 파일마다 검수(→ 번역) → (AI 용어 검토)."""
     return StagePlan([Stage('audio', STAGES['audio'], 0.05) if sync else None,
                       Stage('speech', STAGES['speech'], 0.35) if sync else None,
                       Stage('review', '자막 검수', 0.1, also=('write',), per_item=True),
+                      _reference(translate and reference, 0.03, per_item=True),
                       _pre_review(translate and pre_review, 0.03, per_item=True),
                       Stage('translate', STAGES['translate'], 0.4, notes=RECOVERY_NOTES, per_item=True) if translate else None,
                       Stage('finish', '마무리 검수', 0.03, also=FINISH_KEYS, per_item=True) if translate else None,

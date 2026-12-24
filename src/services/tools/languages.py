@@ -13,6 +13,7 @@ from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
+from pathlib import Path
 
 # ── 문자 체계 ──
 SCRIPTS = {
@@ -112,6 +113,14 @@ TRAD_ONLY = frozenset('們這說來時會為國個學對過還沒樣開問關裡
 SIMP_ONLY = frozenset('们这说来时会为国个学对过还没样开问关话认见动让实经从现点长电间题亲听')
 # 간체 전용 글자 중 일본어 신자체와 모양이 같은 글자를 뺀 것(일본어 번역문에 있으면 중국어 잔류)
 SIMP_NOT_JA = SIMP_ONLY - frozenset('来国学会点没')
+
+
+def untagged_stem(path):
+    """파일 이름에서 언어 표시를 뗀 이름: '영상.ja.srt' → '영상', '영상.srt' → '영상', '영상.og.srt' → '영상'."""
+    stem = Path(path).stem
+    head, _, tail = stem.rpartition('.')
+    known = {item.code.lower() for item in LANGUAGES} | {item.code.split('-')[0].lower() for item in LANGUAGES}
+    return head if head and (tail.lower() in known or tail.lower() in ('og', 'und')) else stem
 
 
 def detect_language(text):
