@@ -74,6 +74,9 @@ def replay(tmp_path, monkeypatch, difficult=None, *, omit_once=False):
              expected(i)+(' SF' if i<30 else '') for i in range(76)}
     monkeypatch.setattr(Checkpoint,'completed',lambda self:dict(saved))
     monkeypatch.setattr(Checkpoint,'memory',lambda self:TranslationMemory(terms={'佐藤':'사토'}))
+    # 이 재현은 이전 회차에서 실제로 사용된 표기를 이어받은 상황이다.
+    monkeypatch.setattr(tr.TranslationService, '_inherited',
+                        staticmethod(lambda _point: (frozenset({'佐藤'}), [], ())))
     boundaries = (76,84,103,123,141,160,172)
     monkeypatch.setattr(tr,'_adaptive_groups',lambda *_:
                         [range(a,b) for a,b in zip(boundaries,boundaries[1:])])
@@ -207,6 +210,7 @@ def test_all_short_name_corrections_can_still_escalate(tmp_path,monkeypatch):
 def test_a_name_can_move_but_not_cover_two_mentions():
     from core.tools.translation import Piece
     memory=TranslationMemory(terms={'佐藤':'사토'})
+    memory.enforced={'佐藤':'사토'}
     memory.source_language, memory.target, memory.allow_sentence_moves='Japanese','Korean',True
     units=[Piece(0,'佐藤は、','',joins=1),Piece(1,'行った。','',joined=1)]
     answer={0:'그때',1:'사토가 갔다.'}

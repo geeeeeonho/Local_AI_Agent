@@ -214,3 +214,65 @@ def test_rejected_stream_option_retries_once_without_disabling_on_crash():
     with pytest.raises(ModelServerError):
         client.chat('m', [], think=True)
     assert not getattr(client, '_no_think', False)
+
+
+
+def test_automatic_terms_are_suggestions_but_reviewed_terms_are_mandatory():
+    memory = TranslationMemory(terms={'佐藤': '사토'})
+    memory.source_language, memory.target = 'Japanese', 'Korean'
+
+    # 모델이 문맥에 맞춰 다른 표기를 택해도 자동 용어만으로는 재번역하지 않는다.
+    assert tr._validate('佐藤が来た。', '사또가 왔다。', memory, {}) == '사또가 왔다。'
+
+    # 사용자가 검토·확정한 표기는 계속 강제한다.
+    memory.enforced = {'佐藤': '사토'}
+    with pytest.raises(ReviewError, match='Enforced glossary'):
+        tr._validate('佐藤が来た。', '사또가 왔다。', memory, {})
+
+
+def test_only_mixed_automatic_name_spellings_are_soft_reviewed():
+    from core.tools.translation import Piece
+
+    memory = TranslationMemory(terms={'佐藤': '사토'})
+    memory.source_language, memory.target = 'Japanese', 'Korean'
+    units = [Piece(0, '佐藤が来た。', '\n'), Piece(1, '佐藤が笑った。', '\n')]
+
+    mixed = {0: '사토가 왔다.', 1: '사또가 웃었다.'}
+    assert tr._soft_term_variants(units, mixed, memory, set()) == {1}
+
+    consistent_alternative = {0: '사또가 왔다.', 1: '사또가 웃었다.'}
+    assert tr._soft_term_variants(units, consistent_alternative, memory, set()) == set()
+
+
+def test_auto_terms_are_not_used_for_unconditional_local_replacement():
+    from services.tools.translation import _apply_known_terms
+
+    memory = TranslationMemory(terms={'佐藤': '사토'})
+    source, answer = '佐藤が来た。', '佐藤가 왔다.'
+    assert _apply_known_terms(source, answer, memory) == answer
+
+    memory.enforced = {'佐藤': '사토'}
+    assert _apply_known_terms(source, answer, memory) == '사토가 왔다.'
+
+
+def test_translation_prompt_separates_suggested_and_mandatory_terms():
+    from core.tools.translation import Piece, prepare
+
+    class Capture:
+        def chat(self, model, messages, **options):
+            self.system = messages[0]['content']
+            self.data = json.loads(messages[-1]['content'])
+            return json.dumps({'translations': [{'id': 0, 'text': '사토가 왔다.'}], 'new_terms': {}},
+                              ensure_ascii=False)
+
+    memory = TranslationMemory(terms={'佐藤': '사또', '高橋': '다카하시'})
+    memory.enforced = {'高橋': '다카하시'}
+    text = '佐藤が来た。高橋も来た。'
+    doc = prepare(text + '\n', '.txt')
+    client = Capture()
+    tr._ask(client, 'm', [(0, Piece(0, text, '\n'))], memory, '한국어',
+            'natural', 'general', [], doc, think=False)
+
+    assert 'context-aware suggestions' in client.system
+    assert client.data['mandatory_terminology'] == {'高橋': '다카하시'}
+    assert client.data['document_memory']
