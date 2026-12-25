@@ -232,8 +232,13 @@ def test_the_audit_of_some_lines_matches_the_full_audit():
     complete = {0: '사토가 왔다.', 1: '雨だ。', 2: '사또가 웃었다.'}
     memory = TranslationMemory(terms={'佐藤': '사토'})
     memory.enforced, memory.target, memory.source_language = {}, 'Korean', 'Japanese'
+    automatic = translation._audit(units, complete, memory, set())
+    assert set(automatic) == {1}  # 자동 용어의 표기 차이는 강제 재번역하지 않는다
+    assert translation._audit(units, complete, memory, set(), only=[2]) == {}
+
+    memory.enforced = {'佐藤': '사토'}
     full = translation._audit(units, complete, memory, set())
-    assert set(full) == {1, 2}
+    assert set(full) == {1, 2}  # 확정된 표기만 기존처럼 강제한다
     assert translation._audit(units, complete, memory, set(), only=[2]) == {2: full[2]}
 
 

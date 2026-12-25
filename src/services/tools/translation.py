@@ -71,7 +71,7 @@ class Result:
     resumed_units: int = 0
     model_calls: int = 0
     kept_lines: tuple[int, ...] = ()   # 검증에 실패해 원문을 유지한 줄 번호(1부터)
-    review_lines: tuple[int, ...] = () # 원문 단어가 일부 남아 검토가 필요한 줄 번호
+    review_lines: tuple[int, ...] = () # 원문 잔류 또는 자동 용어 표기 불일치로 검토가 필요한 줄 번호
     rolling: str = ''                  # 이 파일까지의 줄거리 요약(폴더 맥락 공유 시 다음 파일로 넘김)
     tail: tuple = ()                   # 마지막 번역 몇 구간(다음 파일 첫 배치의 앞 문맥)
     audit: tuple = ()                  # 최종 검수 후에도 남은 문제 ((줄 번호, 사유), ...)
@@ -319,23 +319,39 @@ def _chain(units, index):
     return chain
 
 
-def _dedupe_key(units, index, groups=None, positions=None):
-    """같은 문장을 한 번만 번역할 때의 열쇠. 이어지는 문장의 조각('and then')은 앞뒤 줄에 따라 번역이
-    달라지므로 문장 전체를 열쇠에 넣는다."""
+def _short_context_sensitive(text):
+    """짧은 대사·응답은 주변 문맥에 따라 뜻이 달라질 수 있다."""
+    value = text.strip()
+    return len(value) <= 24 and len(re.findall(r"[\w'-]+", value, re.UNICODE)) <= 3
+
+
+def _dedupe_context(units, index):
+    before = units[index - 1].text[-120:] if index > 0 else ''
+    after = units[index + 1].text[:120] if index + 1 < len(units) else ''
+    return before, after
+
+
+def _dedupe_key(units, index, groups=None, positions=None, *, contextual=False):
+    """같은 문장은 재사용하되, 짧은 대사는 주변 문맥이 다르면 별도로 번역한다."""
     unit = units[index]
     if not (unit.joins or unit.joined):
-        return unit.text
-    if positions is not None and index in positions:
-        return positions[index]
-    chain = _chain(units, index)
-    text = tuple(units[i].text for i in chain)
-    if positions is None:
-        return (chain.index(index), text)
-    # Intern the tuple once per sentence. Rehashing the entire tuple per line is quadratic.
-    group = groups.setdefault(text, len(groups))
-    for pos, i in enumerate(chain):
-        positions[i] = (pos, group)
-    return positions[index]
+        key = unit.text
+    elif positions is not None and index in positions:
+        key = positions[index]
+    else:
+        chain = _chain(units, index)
+        text = tuple(units[i].text for i in chain)
+        if positions is None:
+            key = (chain.index(index), text)
+        else:
+            # Intern the tuple once per sentence. Rehashing the entire tuple per line is quadratic.
+            group = groups.setdefault(text, len(groups))
+            for pos, i in enumerate(chain):
+                positions[i] = (pos, group)
+            key = positions[index]
+    if contextual and _short_context_sensitive(unit.text):
+        return key, _dedupe_context(units, index)
+    return key
 
 
 def _batch_ranges(units, max_items=MAX_BATCH_ITEMS, max_chars=MAX_BATCH_CHARS):
@@ -494,15 +510,11 @@ def _validate(unit_text, answer, memory, tokens, sentence=None):
             continue
         if re.search(r'(?<!\w)'+re.escape(source)+r'(?!\w)',unit_text) and target not in answer:
             raise ValueError('Fixed terminology mismatch: '+source)
-    # 사용자 용어집은 반드시 지킨다. 한중일 원문은 단어 경계가 없으므로 포함 여부로 본다.
+    # 사용자 지정·사전 검토·이전 회차에서 확정한 용어만 강제한다.
+    # 자동 계획·학습 용어는 프롬프트의 참고 자료로 남기고, 문맥에 맞는 다른 표기는 허용한다.
     for source,target in memory.enforced.items():
-        if source in unit_text and target not in answer:
-            raise ValueError('User glossary term not used: '+source+' → '+target)
-    # 이미 정해진 한중일 인명·용어(계획·학습)가 이 구간에 나오면 같은 번역을 써야 한다(재시도 후 검토 표시).
-    for source,target in memory.terms.items():
-        if (len(source)>=2 and _CJK_TERM.search(source) and source in unit_text and target
-                and source not in memory.enforced and not _term_present(source,target,answer,sentence)):
-            raise ReviewError('Inconsistent term: '+source+' → '+target)
+        if source in unit_text and not _term_present(source,target,answer,sentence):
+            raise ReviewError('Enforced glossary term not used: '+source+' → '+target)
     check_output(unit_text,answer,getattr(memory,'source_language',''),getattr(memory,'target',''),
                  ' '.join(memory.terms.values()),sentence=sentence)
     return answer
@@ -638,9 +650,12 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
               'where it reads naturally in the target language (an item need not match its source line word '
               'for word). Every item gets a part and keeps its own placeholders: never leave one empty, never '
               'put the whole sentence in one item, never repeat a part. '
-              'Use the given terminology consistently; list in new_terms only proper nouns or key terms you '
-              'translated for the first time, never slang, idioms or ordinary words whose translation '
-              'depends on context. '
+              'Treat automatic document terminology as context-aware suggestions: use a form when it matches '
+              'this occurrence, but do not force it when the sense or grammar differs. '
+              'The mandatory_terminology field contains user-specified, explicitly reviewed or established '
+              'previous-episode forms and must be followed. '
+              'List in new_terms only proper nouns or key terms you translated for the first time, never slang, '
+              'idioms or ordinary words whose translation depends on context. '
               + STYLES[style] + '. Content type: ' + CONTEXT[kind] + '. '
               + (memory.guide + ' ' if memory.guide else '')
               + ('Glossary terms are mandatory. ' if memory.enforced else ''))
@@ -668,7 +683,8 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
     if drafts:
         system+=' Correct all listed problems together. Preserve accurate parts of previous_translation. '
     relevant=' '.join(item['text']+' '+item['speaker'] for item in unit_details)
-    data = {'target_language':LANGUAGES[target], 'document_memory':memory.prompt(relevant)}
+    data = {'target_language':LANGUAGES[target], 'document_memory':memory.prompt(relevant),
+            'mandatory_terminology':{key:value for key,value in memory.enforced.items() if key in relevant}}
     if getattr(memory,'file_label',''):
         # 폴더 전체를 한 작품으로 번역할 때: 지금 파일과, story_so_far가 앞 파일들의 줄거리임을 알린다.
         data['current_file']=memory.file_label
@@ -934,8 +950,9 @@ def _passes(unit,answer,memory,tokens):
 
 
 def _apply_known_terms(source,answer,memory):
-    """번역문에 남은 원문 표기 중 문서 용어집에 정해진 것은 그 번역으로 바꾼다(모델 없이)."""
-    terms={k:v for k,v in memory.terms.items() if v and k!=v and len(k)>=2 and k in answer and k in source}
+    """번역문에 남은 원문 표기 중 확정 용어·안정적 식별자만 모델 없이 복구한다."""
+    terms={k:v for k,v in memory.terms.items()
+           if (k in memory.enforced or _term_applies(k)) and v and k!=v and len(k)>=2 and k in answer and k in source}
     if not terms:
         return answer
     # Do not rewrite substrings of Latin words, protected placeholders or a
@@ -1004,9 +1021,9 @@ def _repair_leftovers(client,model,units,complete,indexes,memory,tokens_for_segm
 
 
 def _consistency_terms(memory):
-    """표기를 맞춰야 하는 한중일 인명·용어(모델이 정한 것; 사용자 용어는 따로 강제한다)."""
-    return [(key,value) for key,value in memory.terms.items()
-            if len(key)>=2 and _CJK_TERM.search(key) and value and key not in memory.enforced]
+    """표기를 강제할 한중일 인명·용어: 사용자 지정·검토 완료·이전 회차에서 확정한 항목만."""
+    return [(key,value) for key,value in memory.enforced.items()
+            if len(key)>=2 and _CJK_TERM.search(key) and value]
 
 
 def _term_present(key,value,answer,sentence):
@@ -1020,20 +1037,41 @@ def _term_present(key,value,answer,sentence):
 
 
 def _inconsistent_term(source,answer,memory,sentence=None):
-    """원문에 있는 정해진 이름을 번역문이 다르게 옮겼으면 (원문 표기, 정해진 번역), 아니면 None."""
+    """확정된 이름을 다르게 옮겼으면 (원문 표기, 정해진 번역), 아니면 None."""
     return next(((key,value) for key,value in _consistency_terms(memory)
                  if key in source and not _term_present(key,value,answer,sentence)), None)
 
 
 def _inconsistent_units(units,complete,memory,failures,only=None):
-    """나중에 정해진 한중일 인명·용어와 다르게 옮겨진(정해지기 전에 번역된) 구간 번호."""
-    terms=_consistency_terms(memory)          # 줄마다 다시 만들지 않는다(줄 수 × 용어 수)
+    """확정된 한중일 인명·용어와 다르게 옮겨진 구간 번호."""
+    terms=_consistency_terms(memory)
     if not terms:
         return []
     indexes=range(len(units)) if only is None else sorted(set(only))
     return [index for index in indexes
             if index in complete and index not in failures
             and any(key in units[index].text and value not in complete[index] for key,value in terms)]
+
+
+def _soft_term_variants(units,complete,memory,failures,skip=()):
+    """자동 용어의 표기가 문서 안에서 실제로 갈린 줄만 검토 대상으로 표시한다(재번역하지 않는다)."""
+    terms=[(key,value) for key,value in memory.terms.items()
+           if key not in memory.enforced and len(key)>=2 and _CJK_TERM.search(key) and value]
+    if not terms:
+        return set()
+    skipped=set(skip)
+    indexes=[i for i in complete if i not in failures and i not in skipped]
+    linked=[(i,units[i]) for i in indexes if units[i].joins or units[i].joined]
+    sentences=_sentence_pairs(linked,[complete[i] for i,_ in linked],memory)
+    flagged=set()
+    for key,value in terms:
+        occurrences=[i for i in indexes if key in units[i].text]
+        if len(occurrences)<2:
+            continue
+        matches={i:_term_present(key,value,complete[i],sentences.get(i)) for i in occurrences}
+        if any(matches.values()) and not all(matches.values()):
+            flagged.update(i for i,present in matches.items() if not present)
+    return flagged
 
 
 def _learn_terms(memory,learned,items,values):
@@ -1228,7 +1266,7 @@ def _run_batch(client,model,items,memory,target,style,kind,recent,tokens_for_seg
             try:
                 _validate(item[1].text,value,memory,tokens_for_segment[item[1].segment_index],sentences.get(item[0]))
                 conflict=next((key for key,term in provisional.items()
-                               if learned.get(key)==term and key in item[1].text
+                               if key in memory.enforced and learned.get(key)==term and key in item[1].text
                                and term not in sentences.get(item[0],(None,value))[1]),None)
                 if conflict:
                     raise ReviewError('Translation conflicts with repeated new_terms entry: '+conflict)
@@ -1336,7 +1374,7 @@ def _run_batch(client,model,items,memory,target,style,kind,recent,tokens_for_seg
                 if metrics:
                     metrics.check_batch()
                 value=_translate_single(client,model,item,memory,target,doc,tokens_for_segment,last,
-                                        stop_if_cancelled,failures,review,think=False)[0]
+                                        stop_if_cancelled,failures,review,think=False,recent=recent)[0]
             except (TimeoutError,BudgetExceeded):
                 if failures is None:
                     raise
@@ -1347,7 +1385,7 @@ def _run_batch(client,model,items,memory,target,style,kind,recent,tokens_for_seg
 
 
 def _translate_single(client,model,item,memory,target,doc,tokens_for_segment,last,stop_if_cancelled,
-                      failures,review,think=None):
+                      failures,review,think=None,recent=None):
     """배치로 끝내 통과하지 못한 한 줄을 단일 요청으로 번역한다."""
     # 일부 소형 모델은 단일 문장에서도 배열형 JSON 출력 계약을 지키지 못한다.
     idx,unit=item
@@ -1355,7 +1393,24 @@ def _translate_single(client,model,item,memory,target,doc,tokens_for_segment,las
             +('Copy every __LOCALAI_KEEP_…__ placeholder exactly once. ' if '__LOCALAI_KEEP_' in unit.text else '')+
             'No explanations. '
             +(memory.guide+' ' if memory.guide else '')+
+            'Automatic terminology is context-aware guidance, not an unconditional replacement. '
+            'Only mandatory terminology is binding. '
             'Use this document terminology and style: '+memory.prompt(unit.text+' '+_speaker(doc,unit)))
+    context={'speaker':_speaker(doc,unit),'section':_section(doc,unit),'setup':_setup(doc,unit)}
+    if recent:
+        context['recent_translations']=[{'before':str(row.get('before',''))[:120],
+                                         'after':str(row.get('after',''))[:140]} for row in recent[-2:]]
+    if unit.following:
+        context['next_source_text']=unit.following[:160]
+    if unit.joins:
+        context['continues_in']=unit.joins
+    if unit.joined:
+        context['continues_from']=unit.joined
+    mandatory={key:value for key,value in memory.enforced.items() if key in unit.text}
+    if mandatory:
+        context['mandatory_terminology']=mandatory
+    if any(context.values()):
+        system+='\nContext for disambiguation only; do not translate or reproduce it: '+json.dumps(context,ensure_ascii=False)
     think=getattr(memory,'think',False) if think is None else think
     for attempt in range(TRANSPORT_RETRIES+1):
         ctx,predict=_budget(len(system)+len(unit.text)+40,len(unit.text),think,
@@ -2344,7 +2399,10 @@ class TranslationService:
             memory.file_label=shared['label'] if shared else ''
             # 사용자 용어가 모델이 만든 용어보다 우선한다(저장하지 않고 실행마다 적용).
             memory.terms.update(user_terms)
-            memory.enforced=dict(user_terms)
+            # 자동 계획·학습 용어는 참고 자료로만 둔다. 사용자가 지정했거나 명시적으로 검토했거나
+            # 이전 회차에서 실제 번역 표기로 확인된 항목만 강제한다.
+            memory.enforced={key:memory.terms[key] for key in reviewed if key in memory.terms}
+            memory.enforced.update(user_terms)
             memory.guide=_language_guide(source_name,LANGUAGES[target],
                                          source_name=='Japanese' and source_profile(doc)[1])
             memory.think=bool(precise)
@@ -2373,7 +2431,8 @@ class TranslationService:
             first_seen,alias,copies_by_origin={},{},{}
             groups,positions={},{}
             for index,unit in enumerate(units):
-                key=_dedupe_key(units,index,groups,positions)
+                contextual=doc.selected in ('novel','script','subtitle') or bool(doc.segments[unit.segment_index].speaker)
+                key=_dedupe_key(units,index,groups,positions,contextual=contextual)
                 if doc.selected in ('novel','script','subtitle') or doc.segments[unit.segment_index].speaker:
                     key=(key,_speaker(doc,unit),_section(doc,unit),_setup(doc,unit))
                 origin=first_seen.setdefault(key,index)
@@ -2658,6 +2717,9 @@ class TranslationService:
             # 고쳐진 줄은 뺀다.
             review.intersection_update(remaining)
             review.update(remaining)
+            soft_variants=_soft_term_variants(units,complete,memory,failures,skip=alias)
+            review.update(soft_variants)
+            metrics.stages['audit']['soft_term_variants']=len(soft_variants)
             client.metrics.stage='names'
             names=_translate_names(client,model,_foreign_names(doc,target),memory,target) \
                 if doc.labels and memory.target else {}
@@ -2689,8 +2751,10 @@ class TranslationService:
                 return tuple(sorted({line_number(i) for i in indexes if i<len(units)}))
             kept=lines(failures)
             tail=tuple({'before':units[i].text[:170],'after':complete[i][:180]} for i in latest[-4:])
-            audit=tuple(sorted({(line_number(i),reason)
-                                for i,reason in remaining.items()}))
+            audit_rows={(line_number(i),reason) for i,reason in remaining.items()}
+            audit_rows.update((line_number(i),'possible automatic terminology variation; LLM wording kept')
+                              for i in soft_variants)
+            audit=tuple(sorted(audit_rows))
             revision={'doc':doc,'units':units,'prefixes':prefixes,'maps':maps,'complete':dict(complete),
                       'memory':memory,'names':names,'allow':allow,'cjk':cjk,'model':model,'target':target,
                       'style':style,'encoding':encoding,'source_path':path,'kind':kind,'stage':stage,

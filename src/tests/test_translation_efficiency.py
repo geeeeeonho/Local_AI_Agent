@@ -203,3 +203,51 @@ def test_the_speaker_setup_before_event_text_reaches_the_prompt():
     sent = [row['setup'] for row in client.items if 'setup' in row]
     assert sent.count('◆注釈：話者=駅員フミカ / ◆顔グラフィック：駅員フミカ（0）') == 1   # 바뀔 때만 보낸다
     assert '◆顔グラフィック：老婦人サヨ（0）' in sent and setups
+
+
+
+def test_short_dialogue_dedupe_uses_neighboring_context_only_for_short_lines():
+    from services.tools.translation import _dedupe_key
+
+    different = [
+        Piece(0, 'Fine.', '\n'),
+        Piece(1, 'I asked her to stay.', '\n'),
+        Piece(2, 'Fine.', '\n'),
+        Piece(3, 'She walked away.', '\n'),
+    ]
+    assert _dedupe_key(different, 0) == _dedupe_key(different, 2)
+    assert _dedupe_key(different, 0, contextual=True) != _dedupe_key(different, 2, contextual=True)
+
+    same_context = [
+        Piece(0, 'I asked her to stay.', '\n'),
+        Piece(1, 'Fine.', '\n'),
+        Piece(2, 'She walked away.', '\n'),
+        Piece(3, 'I asked her to stay.', '\n'),
+        Piece(4, 'Fine.', '\n'),
+        Piece(5, 'She walked away.', '\n'),
+    ]
+    assert _dedupe_key(same_context, 1, contextual=True) == _dedupe_key(same_context, 4, contextual=True)
+
+
+def test_single_line_fallback_receives_recent_translation_context():
+    from core.tools.translation import prepare
+    from services.tools.translation import _translate_single
+    from services.tools.translation_memory import TranslationMemory
+
+    class Capture:
+        def chat(self, model, messages, **kwargs):
+            self.system = messages[0]['content']
+            return json.dumps({'translation': '좋아.'}, ensure_ascii=False)
+
+    memory = TranslationMemory()
+    memory.target, memory.source_language = 'Korean', 'English'
+    doc = prepare('Fine.\n', '.txt')
+    unit = Piece(0, 'Fine.', '\n')
+    client = Capture()
+    recent = [{'before': 'I asked her to stay.', 'after': '그녀에게 남아 달라고 했다.'}]
+
+    answer = _translate_single(client, 'm', (0, unit), memory, '한국어', doc, [{}], None,
+                               lambda: None, set(), set(), think=False, recent=recent)
+    assert answer == ['좋아.']
+    assert 'recent_translations' in client.system
+    assert 'I asked her to stay.' in client.system

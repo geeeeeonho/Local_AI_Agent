@@ -45,7 +45,7 @@ class TranslationMemory:
     since_rollup: int = 0
     # 아래 두 값은 저장하지 않고 실행마다 다시 정한다.
     guide: str = ''                                         # 언어쌍별 번역 지침
-    enforced: dict[str, str] = field(default_factory=dict)  # 사용자 고정 용어(반드시 지켜야 함)
+    enforced: dict[str, str] = field(default_factory=dict)  # 사용자 지정·검토 완료·이전 회차 확정 용어
 
     def prompt(self, relevant: str | None = None) -> str:
         # 전역 메모리를 유지하면서 현재 배치에 등장하는 용어·화자만 전달한다.
@@ -114,8 +114,8 @@ def json_object(text):
 
 
 # ── 용어로 받을 수 있는 항목 ──
-# 문서 용어(계획·학습)는 이후 모든 배치에 '이 번역을 써라'로 전달되고, 한중일 용어는 줄마다 강제된다.
-# 그래서 문맥에 따라 뜻이 달라지는 말이 용어로 굳으면 다른 문맥에서도 같은 번역이 강요된다.
+# 문서 용어(계획·학습)는 이후 배치에 문맥 참고 자료로 전달한다.
+# 사용자 지정·사전 검토·이전 회차에서 확정한 항목만 강제 용어로 별도 관리.
 # 실측(Gemma 4 E4B, 영어 슬랭): 'shit → 것/상황', 'my ass → 내 생각엔'이 용어로 굳었고, 계획 단계는
 # 'Got the job today, big W!' 같은 문장을 통째로 용어로 보냈다.
 # 문장·구절 부호가 든 '용어'는 문장이다. 'Mr. Smith'처럼 이름 속 마침표는 허용하고 끝 마침표만 본다.
