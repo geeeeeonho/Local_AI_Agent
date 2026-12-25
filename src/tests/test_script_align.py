@@ -490,3 +490,92 @@ def test_one_word_with_a_broken_end_time_does_not_push_everything_after_it():
     words[100] = Word(words[100].start, words[100].end + 300_000, words[100].text)   # 끝이 5분 늦게 찍힘
     joined = speech.words_of([speech.Segment(0, 300_000, '', tuple(words), 0.9)])
     assert all(abs(a.start - b.start) < 500 for a, b in zip(joined[101:], words[101:]))
+
+
+# ── 대본과 다르게 말한 곳·구분선·흐릿한 대본 밖 말 ──
+def test_separator_and_title_lines_are_not_read_as_dialogue():
+    from core.tools.script_align import parse_script
+    text = ('제목: 봄날\n\n1화 오프닝\n\n안녕하세요.\n----------\n*** \n=== 2부 ===\n<봄날>\n'
+            '--- 장면 전환\n\n반갑습니다.\n3장 남았어?\n1부터 다시 하자.\n…\n잘 가.')
+    parsed = parse_script(text)
+    assert [line.text for line in parsed if not line.aside] == [
+        '안녕하세요.', '반갑습니다.', '3장 남았어?', '1부터 다시 하자.', '잘 가.']
+    assert [line.text for line in parsed if line.aside] == [
+        '제목: 봄날', '1화 오프닝', '=== 2부 ===', '<봄날>', '--- 장면 전환']
+    srt = '1\n00:00:01,000 --> 00:00:02,000\n-----\n\n2\n00:00:03,000 --> 00:00:04,000\n다음\n'
+    assert script_lines(srt) == ['다음']
+    # 구분선은 자막에 나오지 않는다(예전에는 비교할 글자가 없어 '찾음'으로 보고 그대로 띄웠다)
+    heard = [Word(0, 500, ' 안녕하세요'), Word(3000, 3500, ' 반갑습니다')]
+    assert align('안녕하세요.\n----------\n반갑습니다.', heard).lines == ('안녕하세요.', '반갑습니다.')
+
+
+def test_a_title_line_that_is_read_aloud_stays():
+    heard, end = _spoken('일화 오프닝 안녕하세요 여러분')
+    heard = [Word(0, 300, ' 1화'), Word(400, 800, ' 오프닝')] + _spoken('안녕하세요 여러분', start=900)[0]
+    placed = align('1화 오프닝\n안녕하세요 여러분.', heard)
+    assert placed.lines == ('1화 오프닝', '안녕하세요 여러분.') and placed.asides == ()
+
+
+def _clear(text, start, prob=0.9, step=400):
+    words, t = [], start
+    for word in text.split():
+        words.append(Word(t, t + step - 50, ' ' + word, prob))
+        t += step
+    return words, t
+
+
+def test_speech_said_differently_from_the_script_is_shown_instead_of_unheard_script_lines():
+    """대본 여섯 줄이 들리지 않고 그 자리에서 다른 말을 또렷하게 했다: 대본 글이 실제 말을 덮지 않는다."""
+    from core.tools.script_align import with_unscripted
+    first, end = _clear('안녕하세요 반갑습니다', 0)
+    other, end2 = _clear(' '.join('전혀다른말%d' % i for i in range(20)), end + 1000)
+    last, end3 = _clear('다음 장면입니다', end2 + 1000)
+    script = '\n'.join(['안녕하세요 반갑습니다.'] + ['대본 문장 %d.' % i for i in range(6)] + ['다음 장면입니다.'])
+    vad = [(0, end), (end + 1000, end2), (end2 + 1000, end3)]
+    placed = align(script, first + other + last, speech=vad)
+    assert placed.lines == ('안녕하세요 반갑습니다.', '다음 장면입니다.') and placed.missed == ()
+    assert placed.replaced == tuple('대본 문장 %d.' % i for i in range(6))
+    assert sum(len(run) for run in placed.unscripted) == 20               # 실제 말은 모두 자막에
+    words, boundaries, strict, _spans = with_unscripted(placed)
+    cues = build_cues(words, rules_for('ko'), boundaries=boundaries, strict=strict)
+    assert all('대본 문장' not in cue.text for cue in cues)
+    # 말소리 구간을 모르면 예전처럼 대본 글을 놓는다(근거가 모자라면 바꾸지 않는다)
+    assert len(align(script, first + other + last).missed) == 6
+    # 다시 듣기에서 다시 들을 곳을 고를 때도 예전처럼
+    assert len(align(script, first + other + last, speech=vad, said_otherwise=False).missed) == 6
+
+
+def test_a_line_whisper_skipped_keeps_the_script_text_in_the_speech_without_recognition():
+    """그 자리 말소리(VAD)에 인식 글이 없으면 whisper가 건너뛴 것: 대본 글을 그 말소리에 놓는다."""
+    first, end = _clear('안녕하세요 반갑습니다', 0)
+    last, end2 = _clear('다음 장면입니다', end + 4000)
+    skipped = (end + 500, end + 3500)                                       # 말했지만 인식이 건너뜀
+    placed = align('안녕하세요 반갑습니다.\n오늘은 날씨가 좋네요.\n다음 장면입니다.', first + last,
+                   speech=[(0, end), skipped, (end + 4000, end2)])
+    assert placed.replaced == () and placed.missed == (2,)
+    line = placed.words[placed.line_starts[1]]
+    assert skipped[0] <= line.start < skipped[1]
+
+
+def test_a_misheard_line_keeps_the_script_text():
+    """대본 글자가 조금이라도 들렸으면 인식이 틀린 것으로 보고 대본을 지킨다."""
+    first, end = _clear('one two three four', 0)
+    misheard, end2 = _clear('fife sicks', end + 500)
+    last, end3 = _clear('seven eight nine ten', end2 + 500)
+    placed = align('one two three four.\nfive six.\nseven eight nine ten.', first + misheard + last,
+                   speech=[(0, end3)])
+    assert placed.replaced == () and placed.lines[1] == 'five six.'
+
+
+def test_quiet_unscripted_speech_inside_voice_activity_is_kept():
+    """배경음·작은 목소리처럼 확신도가 낮은 대본 밖 말: 말소리(VAD) 안이면 남기고, 밖(무음 환각)이면 뺀다."""
+    first, end = _clear('안녕하세요 반갑습니다', 0)
+    quiet, end2 = _clear(' '.join('작은소리%d' % i for i in range(10)), end + 1000, prob=0.45)
+    last, end3 = _clear('다음 장면입니다', end2 + 1000)
+    script = '안녕하세요 반갑습니다.\n다음 장면입니다.'
+    inside = align(script, first + quiet + last, speech=[(0, end), (end + 1000, end2), (end2 + 1000, end3)])
+    assert sum(len(run) for run in inside.unscripted) == 10
+    outside = align(script, first + quiet + last, speech=[(0, end), (end2 + 1000, end3)])
+    assert outside.unscripted == ()
+    noise = [Word(end + 1000 + i * 400, end + 1350 + i * 400, ' 잡음%d' % i, 0.2) for i in range(10)]
+    assert align(script, first + noise + last, speech=[(0, end3)]).unscripted == ()

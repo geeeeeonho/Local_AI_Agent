@@ -113,6 +113,10 @@ def report_text(result):
             parts = ['장면 제목·인물 이름 줄 %d개(%s)' % (len(asides), ', '.join(asides[:3]) + (' …' if len(asides) > 3 else ''))
                      if asides else '', '화자 이름표 %d개' % labels if labels else '']
             lines.append('음성에 없어 자막에서 뺌: ' + ' · '.join(part for part in parts if part))
+        replaced = getattr(result, 'script_replaced', ())
+        if replaced:
+            lines.append('대본과 다르게 말한 곳의 대본 줄 %d개는 실제로 들린 말(인식한 글)로 바꿈: %s' % (
+                len(replaced), ', '.join(replaced[:3]) + (' …' if len(replaced) > 3 else '')))
         relistened = getattr(result, 'relistened', ())
         if relistened:
             used = sum(1 for _start, _end, accepted in relistened if accepted)
