@@ -203,9 +203,27 @@ def _sentence_start_word(term, text):
     문장 가운데서도 대문자로 쓰였으면('… but Crow didn't') 일반어와 철자가 같은 이름이다."""
     if not text or not term[:1].isupper() or not _ordinary_word(term.lower()):
         return False                       # 라틴 문자 낱말만 본다(한중일 용어는 대소문자가 없다)
-    if re.search(r'(?<![\w])' + re.escape(term.lower()) + r'(?![\w])', text) is None:
+    if next(_places(term.lower(), text), None) is None:
         return False
-    return re.search(r'(?<![\w])[a-z][\w\'’]*,? ' + re.escape(term) + r'(?![\w])', text) is None
+    return not any(_AFTER_WORD.search(text, max(0, at - _WORD_BEFORE), at) for at in _places(term, text))
+
+
+# 앞말이 소문자 낱말이면 문장 가운데다. 앞쪽 글자는 한 낱말 분량만 본다.
+_AFTER_WORD = re.compile(r"(?<!\w)[a-z][\w'’]*,? $")
+_WORD_BEFORE = 40
+
+
+def _places(term, text):
+    """낱말 경계에 맞춰 term이 나오는 자리들. 이름 후보마다 글 전체를 정규식으로 훑으면 긴 소설(87만 자)의 계획
+    준비에 1분 가까이 걸려, 문자열 찾기로 자리만 짚고 앞뒤 글자를 본다."""
+    def inside(char):
+        return char.isalnum() or char == '_'
+    at = text.find(term)
+    while at >= 0:
+        end = at + len(term)
+        if not (at and inside(text[at - 1]) or end < len(text) and inside(text[end])):
+            yield at
+        at = text.find(term, at + 1)
 
 
 _WORD_LINES = 3           # 이름과 철자가 같은 일반어: 계획에 보여 줄 문장 수
@@ -236,13 +254,13 @@ def _only_a_reply(term, text):
     if not text:
         return False
     alone = 0
-    for match in re.finditer(r'(?<![\w])' + re.escape(term) + r'(?![\w])' if term.isascii() else re.escape(term), text):
-        before = text[max(0, match.start() - 1):match.start()]
-        after = text[match.end():match.end() + 2]
+    for at in _places(term, text) if term.isascii() else (match.start() for match in re.finditer(re.escape(term), text)):
+        before = text[max(0, at - 1):at]
+        after = text[at + len(term):at + len(term) + 2]
         if (before and before not in _OPEN + '\n') or (after and after[0] not in _CLOSE + _REPLY_END + '\n'):
             return False
         # 마침표로 끝났거나, 줄 첫머리의 따옴표 속 한마디다('「はいはい」律は…'). '…「白紙」は'는 용어 소개다.
-        alone += bool(after and after[0] in _REPLY_END) or text[max(0, match.start() - 2):match.start()][:-1] in ('', '\n')
+        alone += bool(after and after[0] in _REPLY_END) or text[max(0, at - 2):at][:-1] in ('', '\n')
     return alone > 0
 
 

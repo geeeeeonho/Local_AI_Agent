@@ -1,5 +1,6 @@
 """문맥 번역 품질 규칙: 대사 글 감지, 용어로 굳히면 안 되는 말, 주의점 전달, 줄 번호 키 응답, 잘린 응답 살리기."""
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -7,7 +8,7 @@ import pytest
 from core.tools.translation import prepare
 from integrations.ollama.client import OutputLimitError
 from services.tools import translation as tr
-from services.tools.translation_memory import (MAX_NOTES, TranslationMemory, _source_order, _unlooped, initial_memory, name_readings, names_also_words,
+from services.tools.translation_memory import (MAX_NOTES, TranslationMemory, _source_order, _unlooped, initial_memory, name_counts, name_readings, names_also_words,
                                                repeated_entities, sample_document, term_candidate)
 from tools import evaluate_translation as evaluate
 
@@ -447,3 +448,28 @@ def test_markdown_marks_are_mentioned_only_where_they_are_used(tmp_path):
 ])
 def test_json_marks_left_at_the_end_of_a_line_are_dropped(source, answer, expected):
     assert tr._clean_answer(source, answer) == expected
+
+
+@pytest.mark.parametrize('source, answer, expected', [
+    ('"Hello," he said.', '「こんにちは」と彼は言った。', '「こんにちは」と彼は言った。'),
+    ('「行く」と言った。', '"I am going," he said.', '"I am going," he said.'),
+    ('「行く」と言った。', '「I am going," he said.', '「I am going,」 he said.'),
+    ('「行く」と言った。', '"간다"고 했다.', '「간다」고 했다.'),
+])
+def test_quotation_marks_native_to_the_target_language_are_kept(source, answer, expected):
+    assert tr._clean_answer(source, answer) == expected
+
+
+def test_a_glossary_term_also_covers_its_plural():
+    assert tr._mentions('Potion', 'Three Potions left')
+    assert not tr._mentions('Ren', 'Wren opened the door')
+
+
+def test_finding_names_in_a_long_novel_stays_fast():
+    names = [a + b + c for a in 'BCDFGHJKLM' for b in ('ar', 'el', 'in', 'or', 'un') for c in ('ba', 'de', 'ki', 'lo', 'mu')]
+    text = ''.join(f'"We should go," {names[i % 250]} said. She saw {names[(i * 7) % 250]} near the old house, and she waved.\n'
+                   for i in range(8000))
+    started = time.perf_counter()
+    found = dict(name_counts(prepare(text, '.txt')))
+    assert time.perf_counter() - started < 5
+    assert names[0] in found and 'She' not in found

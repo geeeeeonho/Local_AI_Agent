@@ -273,6 +273,10 @@ def _source_quotes(unit_text, answer):
     if found == marks or len(found) != len(marks) or any(char in '”」' for char in found[::2]) or \
             any(char in '“「' for char in found[1::2]):
         return answer
+    if not re.search('[가-힣]', answer):
+        # 일본어의 「」, 영어의 " "처럼 번역문 언어의 따옴표를 쓴 것은 옳다. 짝이 어긋난 것만 연 쪽에 맞춘다.
+        own = {'「': '「」', '“': '“”', '"': '""'}
+        marks = [char for mark in found[::2] for char in own[mark]]
     order = iter(marks)
     return ''.join(next(order) if char in _DOUBLE_QUOTES else char for char in answer)
 
@@ -567,14 +571,15 @@ def _sentence_pairs(items, values, memory):
 
 
 def _mentions(term, text):
-    """글에 용어가 나오는가. 라틴 문자 용어는 낱말 단위로 본다('Wren' 속의 'Ren'은 아니다)."""
+    """글에 용어가 나오는가. 라틴 문자 용어는 낱말 단위로 보되('Wren' 속의 'Ren'은 아니다)
+    복수형은 같은 말이다('Potion' → 'Potions')."""
     if term.islower() and term.isascii():     # 소문자 암호 문구: 문장 첫머리의 대문자도 같은 말이다
         text=text.lower()
     if term not in text:
         return False
     if not term.isascii():
         return True
-    return re.search(r'(?<![A-Za-z0-9_])'+re.escape(term)+r'(?![A-Za-z0-9_])',text) is not None
+    return re.search(r'(?<![A-Za-z0-9_])'+re.escape(term)+r'(?:e?s)?(?![A-Za-z0-9_])',text) is not None
 
 
 def _bindable(memory, reviewed):
