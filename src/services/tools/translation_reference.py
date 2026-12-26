@@ -272,6 +272,7 @@ def summarize(client, model, reference, *, cancelled=None, progress=None):
 @dataclass(frozen=True)
 class _Text:
     source: str
+    segments: tuple = ()          # 글만 있고 구조(화자 칸)는 없다
 
 
 def _name_lines(names, pairs):

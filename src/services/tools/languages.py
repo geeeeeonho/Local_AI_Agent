@@ -165,13 +165,16 @@ _ROMANIZATION = ('Hepburn for Japanese, Hanyu Pinyin for Chinese, Revised Romani
 # 중국어 인터넷 은어는 발음 장난·약어로 만들어져 글자 뜻과 실제 뜻이 다르다(글자대로 옮기면 오역).
 _ZH_SLANG = ('internet slang is often built on sound-alike characters or pinyin initials '
              '(神马 = 什么, 尼玛, tm): translate what it means with the same tone and the same strength of '
-             'profanity, never the literal characters.')
+             'profanity, never the literal characters (离谱 = absurd, 牛逼 = awesome, 破防 = lose it, '
+             '脑补 = imagine things, 摆烂/破罐子破摔 = give up and stop caring).')
 SOURCE_NOTES = {
     'Japanese': ('Japanese source: names by Japanese reading; words with several readings '
                  '(一日, 上手, 人気, 今日) by context; らしい/そうだ/って mark hearsay, ようだ/みたい a guess; '
                  'katakana loanwords by meaning in context; casual vs です/ます speech per speaker; '
                  'onomatopoeia/mimetic words (擬音語・擬態語) and character speech styles (役割語 endings such '
-                 'as ～ですわ, ～じゃ, ～っす) carry tone and personality.'),
+                 'as ～ですわ, ～じゃ, ～っす) carry tone and personality; net slang by meaning (草 = lol, 神 = superb, '
+                 '詰んだ = we are finished, 盛る = exaggerate, ガチ = for real); a reading in parentheses after a '
+                 'name (高梨（たかなし）) tells you how to say it: write the name once, without the parentheses.'),
     'Simplified Chinese': ('Chinese source: translate chengyu and idioms by meaning; respect aspect '
                            '(了/过/着) and measure words; names by Mandarin pronunciation unless the target '
                            'has an established form; ' + _ZH_SLANG),
@@ -183,7 +186,9 @@ SOURCE_NOTES = {
                'Korean names are not translated.'),
     'English': ('English source: phrasal verbs and idioms by meaning; watch false friends; '
                 'resolve "you" to singular/plural and formal/informal from context; internet slang and '
-                'abbreviations (lol, af) by meaning; keep swear words and their strength, do not drop them.'),
+                'abbreviations by meaning (lol, af, bet = okay, no cap = seriously, cooked = ruined, fire = great, '
+                'tea = gossip, bounce = leave); scornful retorts (my ass, as if, like hell) as disbelief; '
+                'keep swear words and their strength, do not drop them.'),
     'Russian': ('Russian source: keep verb aspect meaning; ты/вы marks register; '
                 'names with patronymics keep their form.'),
     'Ukrainian': 'Ukrainian source: ти/ви marks register; keep names in their Ukrainian form.',

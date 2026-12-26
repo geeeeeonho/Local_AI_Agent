@@ -40,6 +40,9 @@ NOT_SPEAKER = re.compile(
     r'error|see|source|step(?:\s*\d+)?|chapter(?:\s*\d+)?|part(?:\s*\d+)?|q|a|re|fw|'
     r'https?|ftp|mailto|참고|주의|경고|예시|예|단계|注意|参考|例)',
     re.IGNORECASE)
+# 따옴표로 시작하는 대사 줄(“…”, 「…」, 『…』, "…"). 인용 부호 하나로 끝까지 감싼 낱말 목록·CSV는 아니다:
+# 따옴표 안에 문장 끝 부호가 있거나, 닫는 따옴표 뒤로 서술이 이어져야 한다.
+SPOKEN_LINE = re.compile(r'^\s*(?:“[^”]*(?:[.!?…—,]”|”\s*\S)|"[^"]*(?:[.!?…—,]"|"\s+[^\W\d_])|[「『][^」』]+[」』])')
 FENCE = re.compile(r'^\s*(`{3,}|~{3,})')
 MARKDOWN_PREFIX = re.compile(r'^\s*(?:>\s*)*(?:#{1,6}\s+|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)?')
 MARKDOWN_HEADING = re.compile(r'^\s{0,3}#{1,6}\s')
@@ -296,6 +299,11 @@ def detect(source: str, suffix: str) -> str:
     codes = sum(bool(looks_like_code(x) or FENCE.match(x)) for x in lines)
     if codes >= 3 and codes / max(1, len(lines)) >= .25:
         return 'code'
+    # 따옴표로 시작하는 대사 줄이 이어지는 글은 이야기다. 일반 문서로 보면 말투·욕설 보존 지침이 빠지고,
+    # 상황이 다른 짧은 대답("Fine.")이 같은 번역으로 재사용된다.
+    spoken = sum(bool(SPOKEN_LINE.match(x)) for x in lines)
+    if spoken >= 3 and spoken / max(1, len(lines)) >= .15:
+        return 'novel'
     return 'general'
 
 
@@ -330,7 +338,7 @@ def _table_cells(source: str, start: int, end: int, code_filter: bool):
     return items
 
 
-def _plain(source: str, suffix: str, stage: bool, kind: str, labels=None) -> list[Segment]:
+def _plain(source: str, suffix: str, stage: bool, kind: str, labels=None, auto=False) -> list[Segment]:
     segments = []
     fenced = None
     markdown = suffix in ('.md', '.markdown')
@@ -338,7 +346,8 @@ def _plain(source: str, suffix: str, stage: bool, kind: str, labels=None) -> lis
     in_frontmatter = markdown and source.startswith(('---\n', '---\r\n'))
     block = None
     # 코드 판별은 코드가 섞일 수 있는 문서에만 쓴다. 자막·대본·소설의 대사를 코드로 오인하지 않는다.
-    code_filter = kind in ('general', 'code', 'structured') and not subtitle_file
+    # 자동 감지로 소설이 된 글은 코드가 섞인 문서일 수 있어 일반 문서처럼 코드 줄을 거른다(auto).
+    code_filter = (kind in ('general', 'code', 'structured') or auto and kind == 'novel') and not subtitle_file
     dialogue = kind in ('script', 'subtitle') or subtitle_file
     last_blank, in_list, in_comment = True, False, False
     json_block = None
@@ -538,6 +547,10 @@ class _JSON:
                 self.message_flow(code, parameters)
                 if code == 101:            # 대화 시작: 이후 401 대사의 화자(MZ 이름 칸, 없으면 첫 값)
                     values = json.loads(source[start:pos + 1]).get('parameters') or []
+                    # 이름 칸은 앞사람의 대사가 아니다: 화자를 떼어 같은 이름을 한 번만 번역하게 한다.
+                    for _index, begin, end in parameters:
+                        for number in range(begin, min(end, len(self.result))):
+                            self.result[number] = replace(self.result[number], speaker='')
                     names = [v for v in (values[4:5] + values[:1]) if isinstance(v, str) and v.strip()]
                     self.speaker = names[0].strip()[:40] if names else ''
                 elif code == 0:                # 이벤트 명령 목록 끝: 화자 초기화
@@ -719,7 +732,7 @@ def prepare(source: str, suffix: str, *, kind='auto', stage=False, target: str =
                 raise ValueError('Document contains too many table cells to translate')
     else:
         labels = []
-        segments = _plain(source, suffix, stage, selected, labels)
+        segments = _plain(source, suffix, stage, selected, labels, auto=kind == 'auto')
         return Document(source, suffix, detected, selected, tuple(segments), tuple(labels))
     return Document(source, suffix, detected, selected, tuple(segments))
 

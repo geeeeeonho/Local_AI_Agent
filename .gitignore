@@ -124,3 +124,8 @@ blobs/
 session_*.json
 mcp_tools.json
 .path_unify_manifest.json
+
+# ─────────────────────────────────────────────
+#  번역 시험 문서 (tools/evaluate_translation.py) - 공개 저장소에 올리지 않는다
+# ─────────────────────────────────────────────
+src/tests/fixtures/translation_benchmark/

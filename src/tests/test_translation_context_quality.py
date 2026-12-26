@@ -1,0 +1,287 @@
+"""문맥 번역 품질 규칙: 대사 글 감지, 용어로 굳히면 안 되는 말, 주의점 전달, 줄 번호 키 응답, 잘린 응답 살리기."""
+import json
+from pathlib import Path
+
+import pytest
+
+from core.tools.translation import prepare
+from integrations.ollama.client import OutputLimitError
+from services.tools import translation as tr
+from services.tools.translation_memory import (MAX_NOTES, TranslationMemory, _source_order, _unlooped, initial_memory, name_readings,
+                                               repeated_entities, sample_document, term_candidate)
+from tools import evaluate_translation as evaluate
+
+STORY = '''The Door
+
+"You look awful," Mira said.
+"Fine." Crow shrugged.
+
+A crow landed on the sill, but Crow didn't look up.
+"Going alone?"
+"Fine."
+'''
+
+
+class Model:
+    """계획·번역 요청을 기록하고, 줄 번호를 키로 답하는 가짜 모델."""
+    def __init__(self, plan=None, answers=None, cut_after=None):
+        self.plan = plan or {}
+        self.answers = answers or {}
+        self.cut_after = cut_after
+        self.plans, self.batches, self.formats = [], [], []
+
+    def chat(self, model, messages, *, format=None, **_options):
+        system, user = messages[0]['content'], messages[-1]['content']
+        if system.startswith('You prepare a compact'):
+            self.plans.append(json.loads(user))
+            return json.dumps({'summary': 's', 'style': 'plain', 'terms': [], 'speakers': [], 'notes': [], **self.plan},
+                              ensure_ascii=False)
+        if 'TRANSLATE_SINGLE' in user:
+            return json.dumps({'translation': '한 줄 번역.'}, ensure_ascii=False)
+        data = json.loads(user)
+        if 'items' not in data:
+            return json.dumps({'summary': '줄거리', 'reviews': [{'source': row['source'], 'status': 'keep'}
+                                                              for row in data.get('review', ())]}, ensure_ascii=False)
+        self.batches.append((system, data))
+        self.formats.append(format)
+        lines = {str(row['id']): self.answers.get(row['id'], '번역 %s.' % '가나다라마바사아자차카타파하'[row['id'] % 14])
+                 for row in data['items']}
+        answer = json.dumps({'translations': lines}, ensure_ascii=False)
+        if self.cut_after is not None:
+            cut = answer.index('"%d":' % self.cut_after)
+            self.cut_after = None
+            error = OutputLimitError('cut')
+            error.partial = answer[:cut] + '"%d": "끝나지 않은' % self.cut_after if self.cut_after else answer[:cut + 9]
+            raise error
+        return answer
+
+
+class Inference:
+    def ensure_ready(self):
+        return 'http://127.0.0.1:1'
+
+    def local_models(self):
+        return ['m:1']
+
+
+def service(tmp_path, model):
+    return tr.TranslationService(Inference(), lambda _endpoint: model, checkpoint_dir=tmp_path / 'state', protector=None)
+
+
+def write(tmp_path, name, text):
+    path = tmp_path / name
+    path.write_text(text, encoding='utf-8')
+    return path
+
+
+# ── 문서 유형 ──
+def test_prose_with_spoken_lines_is_a_story():
+    assert prepare(STORY, '.txt').selected == 'novel'
+    assert prepare('夜\n「行くぞ」\n「はいはい」\n「先に行って」\n終わり', '.txt').selected == 'novel'
+    assert prepare('“Go.”\nHe left.\n“Fine.”\n“Wait!” she said.', '.md').selected == 'novel'
+
+
+@pytest.mark.parametrize('text', [
+    'Install the app.\nOpen the "Settings" page.\nChoose "Network".\nPress Save.\n',
+    '"apple"\n"banana"\n"cherry"\n"grape"\n',
+    'The report has three parts.\nIt covers sales.\nIt covers costs.\n',
+])
+def test_quoted_words_do_not_make_a_document_a_story(text):
+    assert prepare(text, '.txt').selected == 'general'
+
+
+def test_code_lines_in_a_detected_story_stay_untouched():
+    doc = prepare(STORY + '\nconst gateId = "NX-07";\n', '.txt')
+    assert doc.selected == 'novel' and all('gateId' not in segment.text for segment in doc.segments)
+
+
+# ── 용어 후보 ──
+def test_a_name_spelled_like_a_word_is_a_term_but_a_reply_is_not():
+    assert term_candidate('Crow', '크로우', STORY)            # 문장 가운데서도 대문자
+    assert not term_candidate('Fine', '좋아', STORY)          # 늘 한마디 대답
+    assert not term_candidate('You', '너', 'You said it. Did you?')
+    text = '「はいはい」律は答えた。\n「白紙」は隠語だ。白紙をつかんだ。'
+    assert not term_candidate('はいはい', '네네', text)
+    assert term_candidate('白紙', '백지', text)
+
+
+def test_readings_and_structured_speakers_become_name_candidates():
+    doc = prepare('小鳥遊（たかなし）澪（みお）が来た。', '.txt')
+    assert name_readings(doc.source) == {'小鳥遊': 'たかなし', '澪': 'みお'}
+    assert {'小鳥遊', '澪'} <= set(repeated_entities(doc))
+    game = json.dumps([{'code': 101, 'parameters': ['', 0, 0, 2, '沈岚']}, {'code': 401, 'parameters': ['行。']},
+                       {'code': 0, 'parameters': []}], ensure_ascii=False)
+    assert '沈岚' in repeated_entities(prepare(game, '.json'))
+
+
+def test_a_short_document_is_planned_from_its_full_text():
+    long_line = 'A' * 900 + ' the ending matters.'
+    assert 'the ending matters.' in sample_document(prepare(long_line + '\nNext.', '.txt'))
+
+
+# ── 계획 ──
+def test_planning_reads_rows_notes_and_other_senses():
+    doc = prepare(STORY, '.txt')
+    model = Model({'terms': [{'source': 'Crow', 'target': '크로우', 'other_sense': 'the bird: 까마귀'},
+                             {'source': 'Mira', 'target': '미라'}, {'source': 'Nobody', 'target': '없음'}],
+                   'speakers': [{'name': 'Mira', 'voice': 'casual'}], 'notes': ['Crow is a man.'] * 3 + ['x'] * 9})
+    memory = initial_memory(model, 'm:1', doc, '한국어', 'natural')
+    assert memory.terms == {'Crow': '크로우', 'Mira': '미라'} and memory.speakers == {'Mira': 'casual'}
+    assert memory.senses == {'Crow': 'the bird: 까마귀'} and memory.whole
+    assert memory.notes == ['Crow is a man.', 'x'] and len(memory.notes) <= MAX_NOTES
+    again = TranslationMemory.from_json(memory.to_json())
+    assert (again.notes, again.senses, again.whole) == (memory.notes, memory.senses, True)
+
+
+def test_a_looping_summary_is_cut_where_it_starts_repeating():
+    assert _unlooped('문을 닫는다. ' + '공조를 위해 ' * 20) == '문을 닫는다.'
+    assert _unlooped('하하하 웃으며 문을 닫았다.') == '하하하 웃으며 문을 닫았다.'
+
+
+def test_a_term_with_another_sense_is_advice_not_a_rule(tmp_path):
+    plan = {'terms': [{'source': 'Crow', 'target': '크로우', 'other_sense': 'the bird: 까마귀'},
+                      {'source': 'Mira', 'target': '미라'}], 'notes': ['Crow is a man.']}
+    model = Model(plan, {1: '“꼴이 엉망이네.” 미라가 말했다.'})
+    result = service(tmp_path, model).translate_file(write(tmp_path, 'a.txt', STORY), model='m:1', pre_review=True)
+    assert result.revision['memory'].enforced == {'Mira': '미라'}
+    data = json.loads(model.batches[0][1]['document_memory'])
+    assert data['translation_notes'] == ['Crow is a man.'] and data['terminology_other_senses'] == {'Crow': 'the bird: 까마귀'}
+
+
+def test_latin_terms_match_whole_words_only():
+    memory = TranslationMemory(terms={'Ren': '렌'})
+    memory.enforced = {'Ren': '렌'}
+    assert tr._validate('Wren left.', '콜은 떠났다.', memory, {}) == '콜은 떠났다.'
+    with pytest.raises(ValueError):
+        tr._validate('Ren left.', '그는 떠났다.', memory, {})
+
+
+# ── 본문 요청 ──
+def test_lines_are_answered_by_number_and_missing_new_terms_are_not_asked_twice(tmp_path):
+    model = Model()
+    result = service(tmp_path, model).translate_file(write(tmp_path, 'a.txt', STORY), model='m:1')
+    lines = model.formats[0]['properties']['translations']
+    assert lines['required'] == [str(row['id']) for row in model.batches[0][1]['items']]
+    assert 'new_terms' not in model.formats[0]['properties']      # 계획이 글 전체를 읽었다
+    assert result.kept_lines == () and '번역 가.' in result.text
+
+
+def test_finished_lines_of_a_cut_answer_are_kept(tmp_path):
+    model = Model(cut_after=5)
+    result = service(tmp_path, model).translate_file(write(tmp_path, 'a.txt', STORY), model='m:1')
+    asked = [[row['id'] for row in data['items']] for _system, data in model.batches]
+    assert asked[0] == list(range(result.count)) and min(asked[1]) >= 5
+    assert result.kept_lines == ()
+
+
+def test_finished_lines_ignore_the_cut_line_and_new_terms():
+    text = '{"translations": {"0": "가 \\"나\\"", "1": "다", "2": "라'
+    assert tr._finished_lines(text) == {0: '가 "나"', 1: '다'}
+    assert tr._finished_lines('{"translations": {"3": "가"}, "new_terms": {"9": "나"}}') == {3: '가'}
+    assert tr._finished_lines('사과') == {}
+
+
+def test_the_lines_after_a_batch_are_shown_as_context(tmp_path):
+    text = '\n'.join('"Line %d is spoken here."' % n for n in range(tr.MAX_BATCH_ITEMS)) + '\nHe did not mean it.\nEnd.'
+    text += ''.join('\nThen came %s.' % chr(97 + n) for n in range(tr.TAIL_ITEMS))
+    model = Model()
+    service(tmp_path, model).translate_file(write(tmp_path, 'a.txt', text), model='m:1')
+    assert model.batches[0][1]['next_source_lines'] == ['He did not mean it.', 'End.']
+
+
+def test_a_planned_name_keeps_the_order_of_the_source():
+    terms = {'Wren Cole': '콜 렌', 'Mira Vale': '미라 베일', 'Dr. Voss': '보스 박사'}
+    assert _source_order(terms) == {'Wren Cole': '렌 콜', 'Mira Vale': '미라 베일', 'Dr. Voss': '보스 박사'}
+
+
+def test_a_short_tail_joins_the_batch_before_it(tmp_path):
+    text = '\n'.join('"The %s one is spoken here."' % chr(97 + n) for n in range(tr.MAX_BATCH_ITEMS + tr.TAIL_ITEMS))
+    model = Model()
+    service(tmp_path, model).translate_file(write(tmp_path, 'a.txt', text), model='m:1')
+    assert [len(data['items']) for _, data in model.batches] == [tr.MAX_BATCH_ITEMS + tr.TAIL_ITEMS]
+
+
+# ── 게임 데이터 ──
+def _game():
+    rows = []
+    for name, line in (('沈岚', '行。'), ('米拉', '走吧。'), ('沈岚', '行。'), ('米拉', '真的？')):
+        rows += [{'code': 101, 'parameters': ['', 0, 0, 2, name]}, {'code': 401, 'parameters': [line]}]
+    return json.dumps({'list': rows + [{'code': 0, 'parameters': []}]}, ensure_ascii=False)
+
+
+def test_name_boxes_are_translated_once_and_dialogue_keeps_its_voice(tmp_path):
+    model = Model(answers={0: '선란', 2: '미라'})
+    result = service(tmp_path, model).translate_file(write(tmp_path, 'Map001.json', _game()), model='m:1')
+    system, data = model.batches[0]
+    texts = [row['text'] for row in data['items']]
+    assert texts.count('沈岚') == 1 and texts.count('米拉') == 1 and texts.count('行。') == 2
+    assert tr.GAME_DIALOGUE in system
+    names = [row['parameters'][4] for row in json.loads(result.text)['list'] if row['code'] == 101]
+    assert names == ['선란', '미라', '선란', '미라']
+
+
+# ── 채점 도구 ──
+@pytest.mark.skipif(not evaluate.DATASET.is_dir(), reason='시험 문서는 저장소에 넣지 않는다')
+def test_the_benchmark_rubric_points_at_real_source_lines():
+    expected = json.loads((evaluate.DATASET / 'expected.json').read_text(encoding='utf-8'))
+    for name, checks in expected['files'].items():
+        rows = evaluate.score_file(evaluate.DATASET / name, evaluate.DATASET / name, checks)
+        assert len(rows) == len(checks)
+    assert evaluate.jobs() == ['single/translation_benchmark_en.txt', 'single/translation_benchmark_ja.md',
+                               'single/translation_benchmark_zh_game.json', 'pairs/en', 'pairs/ja']
+
+
+def test_scoring_reports_missing_and_forbidden_expressions(tmp_path):
+    source = write(tmp_path, 'a.txt', 'A crow landed.\n\nCrow left.\n')
+    good, bad = write(tmp_path, 'b.txt', '까마귀가 앉았다.\n\n크로우가 떠났다.\n'), write(tmp_path, 'c.txt', '까마귀.\n\n까마귀가 떠났다.\n')
+    checks = [{'at': 'Crow left', 'kind': 'name', 'what': '별명', 'all': ['크로우'], 'none': '까마귀'}]
+    assert evaluate.summary({'a': evaluate.score_file(source, good, checks)})['passed'] == 1
+    assert evaluate.score_file(source, bad, checks)[0]['missing'] == ['크로우', '있으면 안 됨: 까마귀']
+    assert not evaluate.score_file(source, write(tmp_path, 'd.txt', '한 줄'), checks)[0]['passed']
+
+
+# ── 이름의 일부 · 보호 값 ──
+def test_part_of_a_planned_name_gets_its_own_form_in_either_order():
+    text = 'Ren Asagiri met Wren Cole. Then Asagiri left and Cole stayed.\nJune Vale came in June, June said.'
+    plan = {'terms': [{'source': 'Ren Asagiri', 'target': '아사기리 렌'}, {'source': 'Wren Cole', 'target': '렌 콜'},
+                      {'source': 'June Vale', 'target': '준 베일'}]}
+    memory = initial_memory(Model(plan), 'm:1', prepare(text, '.txt'), '한국어', 'natural')
+    assert (memory.terms['Asagiri'], memory.terms['Cole'], memory.terms['June']) == ('아사기리', '콜', '준')
+    memory.enforced = tr._bindable(memory, set(memory.terms))
+    assert 'Asagiri' in memory.enforced and 'June' not in memory.enforced       # 6월일 수도 있다
+
+
+def test_variables_are_shown_to_the_model_and_restored(tmp_path):
+    source = '{player} has {gold} G left at NX-07.'
+    model = Model(answers={0: '{player}의 잔액은 {gold} G이고 위치는 NX-07이다.'})
+    result = service(tmp_path, model).translate_file(write(tmp_path, 'a.txt', source), model='m:1')
+    assert model.batches[0][1]['items'][0]['text'] == source
+    assert result.text == '{player}의 잔액은 {gold} G이고 위치는 NX-07이다.' and len(model.batches) == 1
+
+
+def test_a_damaged_variable_is_asked_again_with_placeholders(tmp_path):
+    class Forgetful(Model):
+        def chat(self, model, messages, **options):
+            data = messages[-1]['content']
+            if '"items"' in data and '__LOCALAI_KEEP_' in data.split('"items"')[1]:
+                token = tr._TOKEN.search(data.split('"items"')[1]).group()
+                self.answers = {0: token + '님, 안녕하세요.'}
+            return super().chat(model, messages, **options)
+    model = Forgetful(answers={0: '플레이어님, 안녕하세요.'})
+    result = service(tmp_path, model).translate_file(write(tmp_path, 'a.txt', 'Hello there, {player}.'), model='m:1',
+                                                     keep_failed=True)
+    assert result.text == '{player}님, 안녕하세요.' and len(model.batches) == 2
+
+
+def test_codes_that_also_appear_as_plain_text_stay_hidden():
+    tokens = {'__LOCALAI_KEEP_5de7b630_0000__': '007', '__LOCALAI_KEEP_5de7b630_0001__': '\\V[1]'}
+    text = '007 and __LOCALAI_KEEP_5de7b630_0000__ __LOCALAI_KEEP_5de7b630_0001__'
+    assert tr._reveal(text, tokens) == (text, [])
+
+
+def test_a_full_name_written_with_readings_gives_both_parts():
+    text = '小鳥遊（たかなし）澪（みお）は記録係だ。\n澪は先生ではない。'
+    plan = {'terms': [{'source': '小鳥遊澪', 'target': '타카나시 미오'}], 'speakers': [{'name': '小鳥遊澪', 'voice': 'polite'}]}
+    memory = initial_memory(Model(plan), 'm:1', prepare(text, '.txt'), '한국어', 'natural')
+    assert (memory.terms['小鳥遊'], memory.terms['澪']) == ('타카나시', '미오') and memory.speakers['澪'] == 'polite'
+    assert '澪' not in tr._bindable(memory, set(memory.terms))          # 한 글자는 다른 낱말의 일부일 수 있다
