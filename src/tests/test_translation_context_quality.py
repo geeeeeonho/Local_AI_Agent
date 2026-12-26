@@ -417,3 +417,12 @@ def test_a_voice_is_kept_under_the_label_the_script_uses():
     doc = prepare('DESSA: Sit down.\nTOBY: Um, sorry?\nDESSA: Now, Toby.\n', '.txt')
     plan = Model({'speakers': [{'name': 'Dessa', 'voice': 'commanding, casual'}, {'name': 'Toby', 'voice': 'timid'}]})
     assert initial_memory(plan, 'm:1', doc, '한국어', 'natural').speakers == {'DESSA': 'commanding, casual', 'TOBY': 'timid'}
+
+
+def test_quotes_follow_the_source():
+    fix = tr._source_quotes
+    assert fix('「はいはい」', '「알았다고."') == '「알았다고.」'
+    assert fix('ミラは笑った。「草」', '미라는 웃었다. "ㅋㅋ"') == '미라는 웃었다. 「ㅋㅋ」'
+    assert fix('"Fine." She left.', '“알았어.” 그녀는 떠났다.') == '"알았어." 그녀는 떠났다.'
+    assert fix('「A」と「B」', '"A"와 B') == '"A"와 B' and fix('no quotes', '"인용"') == '"인용"'
+    assert fix('「A」 “B”', '"A" "B"') == '"A" "B"'

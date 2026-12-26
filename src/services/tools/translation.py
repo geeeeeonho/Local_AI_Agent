@@ -241,8 +241,27 @@ def _clean_answer(unit_text, answer):
     """배치 응답의 한 항목에서 추론 블록(<think>…</think>)을 걷어 내고, 모델이 덧붙인 줄바꿈을 되돌린다.
     'Translation:' 같은 라벨은 정상 번역('答：…' → 'Answer: …')일 수도 있어 잘라 내지 않고
     _misbehaviour가 판단한다."""
-    return _cast_notation(unit_text, _join_added_breaks(unit_text, strip_reasoning(answer))) \
-        if isinstance(answer, str) else answer
+    if not isinstance(answer, str):
+        return answer
+    return _source_quotes(unit_text, _cast_notation(unit_text, _join_added_breaks(unit_text, strip_reasoning(answer))))
+
+
+_DOUBLE_QUOTES = '"“”「」'
+
+
+def _source_quotes(unit_text, answer):
+    """대사를 감싼 따옴표를 원문의 것으로 맞춘다. JSON으로 답하는 모델은 「로 열고 "로 닫거나, 「」를 " "로 바꿔 적는다.
+    원문이 한 가지 따옴표를 짝 맞춰 썼고 번역문의 따옴표 수가 같을 때만 순서대로 바꾼다."""
+    marks = [char for char in unit_text if char in _DOUBLE_QUOTES]
+    pair = ''.join(marks[:2])
+    if pair not in ('「」', '“”', '""') or ''.join(marks) != pair * (len(marks) // 2):
+        return answer
+    found = [char for char in answer if char in _DOUBLE_QUOTES]
+    if found == marks or len(found) != len(marks) or any(char in '”」' for char in found[::2]) or \
+            any(char in '“「' for char in found[1::2]):
+        return answer
+    order = iter(marks)
+    return ''.join(next(order) if char in _DOUBLE_QUOTES else char for char in answer)
 
 
 _CAST_ANSWER = re.compile(r'\s*([^:："“「『]{1,24}?)\s*[:：]?\s*["“「『](.+)["”」』]\s*')
