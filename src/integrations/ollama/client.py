@@ -32,7 +32,9 @@ class ModelServerError(RuntimeError):
 
 class OutputLimitError(ValueError):
     """The answer ran into num_predict: usually a repetition loop or endless
-    reasoning. Asking the same thing again tends to run to the limit again."""
+    reasoning. Asking the same thing again tends to run to the limit again.
+    ``partial`` keeps the answer text received so far (never the reasoning)."""
+    partial = ''
 
 
 class ReasoningLoopError(OutputLimitError):
@@ -314,6 +316,8 @@ class OllamaClient:
         except Exception as exc:
             if self._aborted:
                 raise InterruptedError('Translation cancelled') from None
+            if isinstance(exc, OutputLimitError):
+                exc.partial = ''.join(parts)
             if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError):
                 raise exc.reason from exc
             if isinstance(exc, http.client.HTTPException) or getattr(exc, 'status', 0) >= 500:
@@ -324,7 +328,9 @@ class OllamaClient:
         if self._aborted:
             raise InterruptedError('Translation cancelled')
         if reason == 'length':
-            raise OutputLimitError('Model output hit the length limit')
+            cut = OutputLimitError('Model output hit the length limit')
+            cut.partial = ''.join(parts)
+            raise cut
         return ''.join(parts)
 
     def abort(self):

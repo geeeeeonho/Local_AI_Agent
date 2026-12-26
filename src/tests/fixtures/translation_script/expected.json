@@ -1,0 +1,16 @@
+{"files": {
+  "single/script_en.txt": [
+    {"at": "between ten and twelve", "kind": "code", "what": "숫자 농담", "all": ["10|열|십", "12|열둘|십이"], "none": ""},
+    {"at": "48,000", "kind": "code", "what": "금액", "all": ["48,000"], "none": ""},
+    {"at": "stop leaning", "kind": "nuance", "what": "기대는 버릇", "all": ["기대"], "none": ""},
+    {"at": "What the hell", "kind": "slang", "what": "거친 되물음", "all": ["11|열하나|십일"], "none": "지옥"},
+    {"at": "lays off the buttons", "kind": "nuance", "what": "건드리지 않다", "all": ["버튼|단추"], "none": "해고"}],
+  "single/script_ja.txt": [
+    {"at": "二〇三号室", "kind": "code", "what": "방 번호", "all": ["203|이백삼|이공삼"], "none": ""},
+    {"at": "わしの若い頃", "kind": "tone", "what": "노인 말투", "all": ["(말이[야지]|네|구먼|구나|지|단다|느니라|어)[\\s.!~…」』”\"]*$"], "none": "요[.!」\"”]"},
+    {"at": "姉ちゃん、タオル", "kind": "nuance", "what": "남동생이 부르는 누나", "all": ["누나"], "none": "언니"}]},
+ "pairs": {},
+ "voices": {
+  "single/script_en.txt": {"UNIT-9": "polite", "GRANT": "casual", "DESSA": "casual", "MADAME ORLOVA": "any", "TOBY": "polite"},
+  "single/script_ja.txt": {"女将": "polite", "氷室": "polite", "健太": "casual", "早苗": "casual", "源蔵": "casual"}},
+ "exceptions": {"single/script_en.txt": ["Can I get you some soup"], "single/script_ja.txt": ["刑事さん？"]}}

@@ -40,6 +40,12 @@ NOT_SPEAKER = re.compile(
     r'error|see|source|step(?:\s*\d+)?|chapter(?:\s*\d+)?|part(?:\s*\d+)?|q|a|re|fw|'
     r'https?|ftp|mailto|참고|주의|경고|예시|예|단계|注意|参考|例)',
     re.IGNORECASE)
+# 따옴표로 시작하는 대사 줄(“…”, 「…」, 『…』, "…"). 인용 부호 하나로 끝까지 감싼 낱말 목록·CSV는 아니다:
+# 따옴표 안에 문장 끝 부호가 있거나, 닫는 따옴표 뒤로 서술이 이어져야 한다.
+SPOKEN_LINE = re.compile(r'^\s*(?:“[^”]*(?:[.!?…—,]”|”\s*\S)|"[^"]*(?:[.!?…—,]"|"\s+[^\W\d_])|[「『][^」』]+[」』])')
+# 일본어·중국어 희곡의 대사 줄: 이름「대사」. '彼は「はい」'처럼 조사로 끝나는 서술은 화자 이름이 아니다.
+CAST_LINE = re.compile(r'^\s*([^\W\d_][^\s「」『』“”。、，,.!?！？：:（()）]{0,11})(?:[（(][^（）()]{1,20}[)）])?[ \u3000]*'
+                       r'(?<![はがもをにでと])[「『].+[」』]\s*$')
 FENCE = re.compile(r'^\s*(`{3,}|~{3,})')
 MARKDOWN_PREFIX = re.compile(r'^\s*(?:>\s*)*(?:#{1,6}\s+|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)?')
 MARKDOWN_HEADING = re.compile(r'^\s{0,3}#{1,6}\s')
@@ -203,6 +209,13 @@ def looks_like_code(line: str) -> bool:
     return False
 
 
+def cast(source: str) -> frozenset:
+    """이름「대사」 줄로 적은 대본의 등장인물. 되풀이해 말하는 인물이 없으면 대본으로 보지 않는다."""
+    lines = [line for line in source.splitlines() if line.strip()]
+    names = Counter(match[1] for match in map(CAST_LINE.match, lines) if match)
+    return frozenset(names) if sum(names.values()) >= max(3, len(lines) * .3) and max(names.values()) > 1 else frozenset()
+
+
 def speaker_prefix(text: str):
     """대본 화자 접두어(예: 'Alice: ')의 match를 반환한다. 문서 라벨이면 None."""
     match = SPEAKER.match(text)
@@ -262,6 +275,18 @@ class Document:
         return counts.most_common(1)[0][0] if counts else None
 
 
+def speaker_of(doc, segment) -> str:
+    """구간 밖에 적힌 화자: 구조의 화자 칸이나 줄머리 'Alice: '. 없으면 ''.
+    이름「대사」처럼 구간 안에 이름이 든 줄은 줄 자체가 화자를 보여 주므로 ''다(이름도 함께 번역한다)."""
+    if getattr(segment, 'speaker', ''):
+        return segment.speaker
+    if not hasattr(segment, 'start'):
+        return ''
+    start = doc.source.rfind('\n', 0, segment.start) + 1
+    match = speaker_prefix(doc.source[start:segment.start])
+    return match.group(1).strip() if match else ''
+
+
 @dataclass(frozen=True)
 class Piece:
     segment_index: int
@@ -296,6 +321,11 @@ def detect(source: str, suffix: str) -> str:
     codes = sum(bool(looks_like_code(x) or FENCE.match(x)) for x in lines)
     if codes >= 3 and codes / max(1, len(lines)) >= .25:
         return 'code'
+    # 따옴표로 시작하는 대사 줄이 이어지는 글은 이야기다. 일반 문서로 보면 말투·욕설 보존 지침이 빠지고,
+    # 상황이 다른 짧은 대답("Fine.")이 같은 번역으로 재사용된다.
+    spoken = sum(bool(SPOKEN_LINE.match(x)) for x in lines)
+    if spoken >= 3 and spoken / max(1, len(lines)) >= .15 or cast(source):
+        return 'novel'
     return 'general'
 
 
@@ -330,7 +360,7 @@ def _table_cells(source: str, start: int, end: int, code_filter: bool):
     return items
 
 
-def _plain(source: str, suffix: str, stage: bool, kind: str, labels=None) -> list[Segment]:
+def _plain(source: str, suffix: str, stage: bool, kind: str, labels=None, auto=False) -> list[Segment]:
     segments = []
     fenced = None
     markdown = suffix in ('.md', '.markdown')
@@ -338,7 +368,8 @@ def _plain(source: str, suffix: str, stage: bool, kind: str, labels=None) -> lis
     in_frontmatter = markdown and source.startswith(('---\n', '---\r\n'))
     block = None
     # 코드 판별은 코드가 섞일 수 있는 문서에만 쓴다. 자막·대본·소설의 대사를 코드로 오인하지 않는다.
-    code_filter = kind in ('general', 'code', 'structured') and not subtitle_file
+    # 자동 감지로 소설이 된 글은 코드가 섞인 문서일 수 있어 일반 문서처럼 코드 줄을 거른다(auto).
+    code_filter = (kind in ('general', 'code', 'structured') or auto and kind == 'novel') and not subtitle_file
     dialogue = kind in ('script', 'subtitle') or subtitle_file
     last_blank, in_list, in_comment = True, False, False
     json_block = None
@@ -538,6 +569,10 @@ class _JSON:
                 self.message_flow(code, parameters)
                 if code == 101:            # 대화 시작: 이후 401 대사의 화자(MZ 이름 칸, 없으면 첫 값)
                     values = json.loads(source[start:pos + 1]).get('parameters') or []
+                    # 이름 칸은 앞사람의 대사가 아니다: 화자를 떼어 같은 이름을 한 번만 번역하게 한다.
+                    for _index, begin, end in parameters:
+                        for number in range(begin, min(end, len(self.result))):
+                            self.result[number] = replace(self.result[number], speaker='')
                     names = [v for v in (values[4:5] + values[:1]) if isinstance(v, str) and v.strip()]
                     self.speaker = names[0].strip()[:40] if names else ''
                 elif code == 0:                # 이벤트 명령 목록 끝: 화자 초기화
@@ -719,7 +754,7 @@ def prepare(source: str, suffix: str, *, kind='auto', stage=False, target: str =
                 raise ValueError('Document contains too many table cells to translate')
     else:
         labels = []
-        segments = _plain(source, suffix, stage, selected, labels)
+        segments = _plain(source, suffix, stage, selected, labels, auto=kind == 'auto')
         return Document(source, suffix, detected, selected, tuple(segments), tuple(labels))
     return Document(source, suffix, detected, selected, tuple(segments))
 
