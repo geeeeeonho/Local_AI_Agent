@@ -137,7 +137,10 @@ class TranslationMemory:
 
 
 def _appears(name, text):
-    """이름이 글에 나오는가. 'Dr. Voss'는 'Voss'라고만 불러도 같은 사람이다."""
+    """이름이 글에 나오는가. 'Dr. Voss'는 'Voss'라고만 불러도 같은 사람이다. 소문자 암호 문구는 문장 첫머리의
+    대문자도 같은 말로 본다('The kettle is cold.')."""
+    if _ordinary_word(name):
+        return name in text.lower()
     return name in text or any(len(part) >= 3 and part[0].isupper() and
                                re.search(r'(?<!\w)' + re.escape(part) + r'(?!\w)', text)
                                for part in name.split()) if ' ' in name else name in text
@@ -243,10 +246,19 @@ def _only_a_reply(term, text):
     return alone > 0
 
 
+def _code_phrase(source, text):
+    """글이 따옴표로 묶어 소개하는 암호 문구인가: '"the kettle is cold" meant …'. 소문자뿐이어도 회차마다 같은
+    말로 옮겨야 한다. 문장 부호로 끝난 인용은 대사이고, 한두 낱말은 은어일 수 있어 받지 않는다."""
+    return len(source.split()) >= 3 and _ordinary_word(source) and \
+        re.search('[“"‘\']' + re.escape(source) + '[”"’\'](?=[ ,]+[^\\W\\d_])', text) is not None
+
+
 def term_candidate(source, translated, text=''):
     """고유명사·핵심 용어로 받을 만한가. 문장, 라틴 소문자 일반어·은어, 문장 첫머리라 대문자인 일반어
     (text: 같은 글), '좋아/알겠어'처럼 '/'로 뜻을 늘어놓은 뜻풀이(그대로 쓰면 '/'가 늘어 제어 코드 손상
     검사에 걸려 그 줄이 원문으로 남는다)는 뺀다."""
+    if _code_phrase(source, text):
+        return '/' not in translated
     return not (_SENTENCE_LIKE.search(source) or len(source.split()) > MAX_TERM_WORDS or _ordinary_word(source)
                 or _sentence_start_word(source, text) or _only_a_reply(source, text) or ('/' in translated and '/' not in source))
 
@@ -437,6 +449,8 @@ def initial_memory(client, model, doc, target, style, *, cancelled=None, entitie
         speakers=speakers,
         notes=_notes(parsed.get('notes')),
         senses={**{key:'the month or weekday, translated as such' for key in terms if key in _CALENDAR},
+                **{name:f'"{name.lower()}" in lower case is the ordinary word, not this name: translate what it means there, '
+                        'with a word that cannot be mistaken for the name' for name in words if name in terms},
                 **_other_senses(parsed.get('other_senses'), terms)},
         whole=getattr(doc, 'complete', True) and reads_whole(doc, budget=budget),
     )

@@ -400,3 +400,14 @@ def test_names_that_are_also_words_are_shown_to_the_plan():
     model = Model()
     initial_memory(model, 'm:1', prepare(text, '.txt'), '한국어', 'natural')
     assert 'Rook' in model.plans[0]['names_also_words']
+    model = Model({'terms': [{'source': 'Rook', 'target': '룩'}]})
+    assert '"rook" in lower case' in initial_memory(model, 'm:1', prepare(text, '.txt'), '한국어', 'natural').senses['Rook']
+
+
+def test_a_quoted_code_phrase_is_a_term_wherever_it_is_said():
+    text = 'Walker had a code phrase: "the kettle is cold" meant danger. "you are late" she said.\n"glow up," she said.'
+    assert term_candidate('the kettle is cold', '주전자가 차갑다', text)
+    assert not term_candidate('glow up', '멋져지다', text) and not term_candidate('meant danger', '위험', text)
+    assert tr._mentions('the kettle is cold', 'He said: "The kettle is cold."')
+    memory = TranslationMemory(terms={'the kettle is cold': '주전자가 차갑다'})
+    assert '주전자가 차갑다' in memory.prompt('"The kettle is cold."')

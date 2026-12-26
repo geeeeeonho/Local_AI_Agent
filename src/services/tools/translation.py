@@ -536,6 +536,8 @@ def _sentence_pairs(items, values, memory):
 
 def _mentions(term, text):
     """글에 용어가 나오는가. 라틴 문자 용어는 낱말 단위로 본다('Wren' 속의 'Ren'은 아니다)."""
+    if term.islower() and term.isascii():     # 소문자 암호 문구: 문장 첫머리의 대문자도 같은 말이다
+        text=text.lower()
     if term not in text:
         return False
     if not term.isascii():
