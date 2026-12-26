@@ -567,8 +567,8 @@ def _mentions(term, text):
 def _bindable(memory, reviewed):
     """검토를 마친 용어 중 표기를 강제해도 되는 것. 같은 말이 문서 안에서 다른 뜻으로도 쓰이는 용어(별명이면서
     새 이름)와 한 글자 이름(다른 낱말의 일부일 수 있다)은 참고 자료로만 보낸다."""
-    return {key:memory.terms[key] for key in reviewed
-            if key in memory.terms and key not in memory.senses and len(key)>=2}
+    return {key:value for key,value in memory.terms.items()      # 순서가 같아야 같은 요청이 된다
+            if key in reviewed and key not in memory.senses and len(key)>=2}
 
 
 def _validate(unit_text, answer, memory, tokens, sentence=None):
@@ -763,6 +763,9 @@ def _reveal(text, tokens):
     return shown, kept
 
 
+_EMPHASIS = re.compile(r'(\*{1,2}|~~)(?=\S).+?(?<=\S)\1')
+
+
 def _curl(text):
     """곧은 따옴표를 “ ”로 바꿔 보여 준다. 짝이 맞지 않거나 이미 섞여 있으면 그대로 둔다.
 
@@ -843,6 +846,8 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
     if any(kept for _text,kept in shown.values()):
         system+=('Copy variables and codes such as {name} or NX-07 exactly as they are; they stand for a value '
                  'in the sentence. ')
+    if any(_EMPHASIS.search(text) for text,_kept in shown.values()):
+        system+='Keep the markdown marks **…**, *…*, ~~…~~ around the translation of the same words. '
     unit_details=[{'id':i,'text':shown[i][0], 'speaker':_speaker(doc,unit),
                    'section':_section(doc,unit)} for i,unit in items]
     asked={i for i,_unit in items}

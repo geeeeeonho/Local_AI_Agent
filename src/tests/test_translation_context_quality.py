@@ -427,3 +427,12 @@ def test_quotes_follow_the_source():
     assert fix('"Fine." She left.', '“알았어.” 그녀는 떠났다.') == '"알았어." 그녀는 떠났다.'
     assert fix('「A」と「B」', '"A"와 B') == '"A"와 B' and fix('no quotes', '"인용"') == '"인용"'
     assert fix('「A」 “B”', '"A" "B"') == '"A" "B"'
+
+
+def test_markdown_marks_are_mentioned_only_where_they_are_used(tmp_path):
+    model = Model(answers={0: '그녀는 **결코** 아니라고 했다.'})
+    service(tmp_path, model).translate_file(write(tmp_path, 'a.md', 'She said **never** again.'), model='m:1')
+    model.answers = {}
+    service(tmp_path, model).translate_file(write(tmp_path, 'b.md', 'She never said it.'), model='m:1')
+    systems = [system for system, _data in model.batches]
+    assert 'markdown marks' in systems[0] and 'markdown marks' not in systems[-1]
