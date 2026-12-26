@@ -205,6 +205,24 @@ def _sentence_start_word(term, text):
     return re.search(r'(?<![\w])[a-z][\w\'’]*,? ' + re.escape(term) + r'(?![\w])', text) is None
 
 
+_WORD_LINES = 3           # 이름과 철자가 같은 일반어: 계획에 보여 줄 문장 수
+_WORD_LINE_CHARS = 120
+
+
+def names_also_words(text, names):
+    """대문자 이름인데 같은 글에 소문자 일반어로도 나오는 것 {이름: [일반어로 쓰인 자리]}: Rook ↔ 'A rook struck…'."""
+    found = {}
+    for name in names:
+        if not re.fullmatch(r'[A-Z][a-z]{2,}', name) or _sentence_start_word(name, text):
+            continue
+        used = [text[max(text.rfind('\n', 0, match.start()) + 1, match.start() - _WORD_LINE_CHARS // 3):
+                     match.start() + _WORD_LINE_CHARS].split('\n')[0]
+                for match in re.finditer(r'(?<![\w])' + name.lower() + r'(?![\w])', text)]
+        if used:
+            found[name] = used[:_WORD_LINES]
+    return found
+
+
 _OPEN, _CLOSE = '"“‘「『(（', '"”’」』)）'
 _REPLY_END = '.!?。！？…~～'
 
@@ -379,13 +397,19 @@ def initial_memory(client, model, doc, target, style, *, cancelled=None, entitie
               'the same or similar name, an alias and the person behind it, a private meaning of an ordinary word or '
               'sentence, a repeated reply whose meaning changes, who is he or she. Leave notes empty if there are none. '
               'other_senses: every listed term whose source form also appears in this document in its ordinary meaning '
-              '(a code name that is also a bird, a name that is also a month), as {"source": the term, "meaning": what it '
+              '(a code name that is also an animal, a name that is also a month), as {"source": the term, "meaning": what it '
               'means there, "target": the ordinary target-language word for that meaning}. Leave it empty if there are none.')
     data = {'target':target,'content_type':doc.selected,'style':style,
             'distributed_samples':samples,'repeated_entities':entities}
     readings = name_readings(doc.source)
     if readings:
         data['readings'] = readings
+    words = names_also_words(doc.source, entities)
+    if words:
+        data['names_also_words'] = words
+        system += (' names_also_words lists names that this document also uses in lower case as an ordinary word, with '
+                   'those lines: give an other_senses entry for each, whose meaning and target cover every ordinary use '
+                   'there and cannot be mistaken for the name.')
     if previous:
         system += (' previous_episodes comes from the already published translation of earlier episodes of the same '
                    'work. Render every name and term it contains exactly as it does there (names_in_translation '

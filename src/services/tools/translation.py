@@ -616,7 +616,7 @@ NEXT_LINES = 2            # 묶음 바로 뒤의 원문 몇 줄: 마지막 줄�
 
 def _next_lines(doc, unit):
     following=doc.segments[unit.segment_index+1:unit.segment_index+1+NEXT_LINES]
-    return [segment.text[:160] for segment in following]
+    return [_curl(segment.text)[:160] for segment in following]
 
 
 SETUP_LINES = 2           # 대사 앞 설정 명령을 몇 줄까지 문맥으로 보낼지
@@ -742,6 +742,21 @@ def _reveal(text, tokens):
     return shown, kept
 
 
+def _curl(text):
+    """곧은 따옴표를 “ ”로 바꿔 보여 준다. 짝이 맞지 않거나 이미 섞여 있으면 그대로 둔다.
+
+    JSON 답 안에서 곧은 따옴표는 역슬래시를 붙여야 하는데, '"Fine." June said…'처럼 대사 뒤에 서술이 이어지면
+    모델이 닫는 따옴표를 답의 끝으로 착각해 서술을 빠뜨린다(그 줄은 교정 요청을 한 번 더 부른다)."""
+    if '"' not in text or text.count('"') % 2 or '“' in text or '”' in text:
+        return text
+    marks = iter('“”' * (text.count('"') // 2))
+    return re.sub('"', lambda _match: next(marks), text)
+
+
+def _uncurl(answer, source, shown):
+    return answer.replace('“', '"').replace('”', '"') if '“' in shown and '“' not in source else answer
+
+
 def _code_pattern(value):
     left = r'(?<![A-Za-z0-9_])' if re.match(r'\w', value) else ''
     right = r'(?![A-Za-z0-9_])' if re.search(r'\w$', value) else ''
@@ -784,7 +799,7 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
               '(see terminology_other_senses). '
               'The mandatory_terminology field contains user-specified, explicitly reviewed or established '
               'previous-episode forms and must be followed wherever the word is used in that sense; where the same word '
-              'means an ordinary thing instead (the bird a code name was taken from), translate it as the ordinary word. '
+              'means an ordinary thing instead (the animal or object a code name was taken from), translate it as the ordinary word. '
               +('List in new_terms only proper nouns or key terms you translated for the first time, never slang, '
                 'idioms or ordinary words whose translation depends on context. ' if learn else '')
               + STYLES[style] + '. Content type: ' + _content_type(doc,kind) + '. '
@@ -800,6 +815,10 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
                  'for word). Every item gets a part and keeps its own placeholders: never leave one empty, never '
                  'put the whole sentence in one item, never repeat a part. ' if linked else ''))
     shown={i:_reveal(unit.text,maps[unit.segment_index]) if maps else (unit.text,[]) for i,unit in items}
+    shown={i:(_curl(text),kept) for i,(text,kept) in shown.items()}
+    def restored(i,unit,value):
+        return _conceal(_uncurl(value.strip(),unit.text,shown[i][0]),shown[i][1])
+    recent=[{key:_curl(text) if isinstance(text,str) else text for key,text in pair.items()} for pair in recent]
     if any(kept for _text,kept in shown.values()):
         system+=('Copy variables and codes such as {name} or NX-07 exactly as they are; they stand for a value '
                  'in the sentence. ')
@@ -822,7 +841,7 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
         if notes and notes.get(detail['id']):
             detail['previous_problem']=notes[detail['id']]
             if drafts and detail['id'] in drafts:
-                detail['previous_translation']=drafts[detail['id']][:500]
+                detail['previous_translation']=_curl(drafts[detail['id']])[:500]
     if drafts:
         system+=' Correct all listed problems together. Preserve accurate parts of previous_translation. '
     relevant=' '.join(item['text']+' '+item['speaker'] for item in unit_details)
@@ -861,7 +880,7 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
         finished=_finished_lines(exc.partial)
         if not finished:
             raise
-        return [_conceal(finished.get(i,'').strip(),shown[i][1]) for i,_ in items],{}
+        return [restored(i,unit,finished.get(i,'')) for i,unit in items],{}
     if len(response)>max(16000,source_chars*8+3000):
         raise OutputLimitError('Translation response exceeds safe size')
     try:
@@ -897,7 +916,7 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
     if isinstance(learned,list):
         learned={row['source']:row['target'] for row in learned if isinstance(row,dict)
                  and isinstance(row.get('source'),str) and isinstance(row.get('target'),str)}
-    return ([_conceal(v.strip(),shown[i][1]) for v,(i,_unit) in zip(values,items)],
+    return ([restored(i,unit,v) for v,(i,unit) in zip(values,items)],
             learned if isinstance(learned,dict) else {})
 
 
@@ -1184,6 +1203,13 @@ def _repair_leftovers(client,model,units,complete,indexes,memory,tokens_for_segm
                                                      tokens_for_segment[unit.segment_index]):
                 fixed[idx]=answers[i]
     return fixed
+
+
+def _spliced(answer,fragments):
+    """남은 조각이 앞뒤 한글에 붙어 한 낱말을 이루는가('단말기에亮했다'). 조각만 갈아 끼우면 '단말기에밝아졌다했다'처럼
+    깨지므로 줄 전체를 다시 번역해야 한다."""
+    return any(re.search('[가-힣]'+re.escape(text)+('|'+re.escape(text)+'[했하한할해합]' if len(text)==1 else ''),answer)
+               for _kind,text,_script in fragments)
 
 
 def _consistency_terms(memory):
@@ -2842,7 +2868,8 @@ class TranslationService:
                     local[i]=candidate
                 elif (_audit_reason(issues[i])=='language' and not _TOKEN.search(unit.text) and
                       not any(_audit_reason(r) in ('number','length','term') for r in details[i]) and
-                      leftover_fragments(unit.text,candidate,memory.source_language,memory.target,allowed)):
+                      (left:=leftover_fragments(unit.text,candidate,memory.source_language,memory.target,allowed))
+                      and not _spliced(candidate,left)):
                     fragments.append(i)
             resolved=apply(local)
             counts['local_fixed']=len(resolved)

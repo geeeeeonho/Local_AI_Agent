@@ -7,7 +7,7 @@ import pytest
 from core.tools.translation import prepare
 from integrations.ollama.client import OutputLimitError
 from services.tools import translation as tr
-from services.tools.translation_memory import (MAX_NOTES, TranslationMemory, _source_order, _unlooped, initial_memory, name_readings,
+from services.tools.translation_memory import (MAX_NOTES, TranslationMemory, _source_order, _unlooped, initial_memory, name_readings, names_also_words,
                                                repeated_entities, sample_document, term_candidate)
 from tools import evaluate_translation as evaluate
 
@@ -377,3 +377,26 @@ def test_later_batches_hear_how_each_person_spoke(tmp_path):
     (_, first), (system, second) = model.batches[:2]
     assert 'voice_samples' not in first and set(second['voice_samples']) == {'GRANT', 'TOBY'}
     assert second['voice_samples']['GRANT'].endswith('했잖아.') and 'voice_samples shows' in system
+
+
+def test_straight_quotes_are_shown_as_pairs_and_given_back(tmp_path):
+    source = '"Fine." June said it through her teeth.'
+    model = Model(answers={0: '“알았어.” 준이 이를 악물고 말했다.'})
+    result = service(tmp_path, model).translate_file(write(tmp_path, 'a.txt', source), model='m:1')
+    assert model.batches[0][1]['items'][0]['text'] == '“Fine.” June said it through her teeth.'
+    assert result.text == '"알았어." 준이 이를 악물고 말했다.'
+    assert tr._curl('12" pipe') == '12" pipe' and tr._curl('“a” "b"') == '“a” "b"'
+
+
+def test_a_leftover_inside_a_word_is_not_patched():
+    assert tr._spliced('메시지가 단말기에亮했다.', [('script', '亮', 'han')])
+    assert tr._spliced('화면이 亮했다.', [('script', '亮', 'han')])
+    assert not tr._spliced('그는 佐藤와 갔다.', [('script', '佐藤', 'han')])
+
+
+def test_names_that_are_also_words_are_shown_to_the_plan():
+    text = 'They called Rook at once. A rook struck the window.\nThen Mira met Rook.'
+    assert names_also_words(text, ['Rook', 'Mira']) == {'Rook': ['They called Rook at once. A rook struck the window.']}
+    model = Model()
+    initial_memory(model, 'm:1', prepare(text, '.txt'), '한국어', 'natural')
+    assert 'Rook' in model.plans[0]['names_also_words']
