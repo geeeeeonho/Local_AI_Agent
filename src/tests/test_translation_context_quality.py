@@ -285,3 +285,46 @@ def test_a_full_name_written_with_readings_gives_both_parts():
     memory = initial_memory(Model(plan), 'm:1', prepare(text, '.txt'), '한국어', 'natural')
     assert (memory.terms['小鳥遊'], memory.terms['澪']) == ('타카나시', '미오') and memory.speakers['澪'] == 'polite'
     assert '澪' not in tr._bindable(memory, set(memory.terms))          # 한 글자는 다른 낱말의 일부일 수 있다
+
+
+# ── 용어 검토 ──
+class Reviewer:
+    def __init__(self, **changes):
+        self.changes, self.asked = changes, []
+
+    def chat(self, _model, messages, **_options):
+        rows = json.loads(messages[-1]['content'])['review']
+        self.asked.append(rows)
+        return json.dumps({'reviews': [{'source': row['source'], 'status': 'change', 'suggestion': self.changes[row['source']],
+                                        'reason': '표기'} if row['source'] in self.changes else
+                                       {'source': row['source'], 'status': 'keep'} for row in rows]}, ensure_ascii=False)
+
+
+NAMES = {'小鳥遊澪': '타카나시 미오', '小鳥遊': '타카나시', '澪': '미오', '玻璃堂': '하리도'}
+
+
+def _reviewed(reviewer, terms=NAMES):
+    line = [{'source': '小鳥遊（たかなし）澪（みお）は玻璃堂の記録係だった。'}]
+    statuses = {}
+    advice = tr._review_glossary(reviewer, 'm:1', terms, lambda source, _value: [] if len(source) == 4 else line,
+                                 'Japanese', '한국어', '', automatic=True, statuses=statuses)
+    return {item.source: item.suggestion for item in advice}, statuses
+
+
+def test_a_review_asks_once_per_name_and_sends_each_line_once():
+    reviewer = Reviewer()
+    advice, statuses = _reviewed(reviewer)
+    assert [row['source'] for row in reviewer.asked[0]] == ['小鳥遊澪', '玻璃堂'] and len(reviewer.asked) == 1
+    assert [len(row['examples']) for row in reviewer.asked[0]] == [1, 0]
+    assert not advice and set(statuses.values()) == {'keep'} and set(statuses) == set(NAMES)
+
+
+def test_a_changed_name_changes_its_parts():
+    advice, statuses = _reviewed(Reviewer(小鳥遊澪='다카나시 미오'))
+    assert advice == {'小鳥遊澪': '다카나시 미오', '小鳥遊': '다카나시'} and statuses['澪'] == 'keep'
+
+
+def test_parts_that_no_longer_match_are_reviewed_on_their_own():
+    reviewer = Reviewer(小鳥遊澪='다카나시미오')
+    _advice, statuses = _reviewed(reviewer)
+    assert [row['source'] for row in reviewer.asked[1]] == ['小鳥遊', '澪'] and statuses['小鳥遊'] == 'keep'
