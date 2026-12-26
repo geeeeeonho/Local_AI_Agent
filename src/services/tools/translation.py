@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
-from core.tools.translation import (verify_codes, code_changes, LATIN_TARGET, keeps_clock_times, IDENTIFIER, system_context, SUPPORTED, Document, Piece, PROTECTED_TOKEN as _TOKEN, STRUCTURE_MARKS, prepare, protect, read_source, output_bytes,
+from core.tools.translation import (CAST_LINE, verify_codes, code_changes, LATIN_TARGET, keeps_clock_times, IDENTIFIER, system_context, SUPPORTED, Document, Piece, PROTECTED_TOKEN as _TOKEN, STRUCTURE_MARKS, prepare, protect, read_source, output_bytes,
                                     render, restore, speaker_of, split_masked,
                                     continuations)
 from integrations.ollama.client import ModelServerError, OllamaClient, OutputLimitError, ReasoningLoopError, local_model_name
@@ -239,7 +239,21 @@ def _clean_answer(unit_text, answer):
     """배치 응답의 한 항목에서 추론 블록(<think>…</think>)을 걷어 내고, 모델이 덧붙인 줄바꿈을 되돌린다.
     'Translation:' 같은 라벨은 정상 번역('答：…' → 'Answer: …')일 수도 있어 잘라 내지 않고
     _misbehaviour가 판단한다."""
-    return _join_added_breaks(unit_text, strip_reasoning(answer)) if isinstance(answer, str) else answer
+    return _cast_notation(unit_text, _join_added_breaks(unit_text, strip_reasoning(answer))) \
+        if isinstance(answer, str) else answer
+
+
+_CAST_ANSWER = re.compile(r'\s*([^:："“「『]{1,24}?)\s*[:：]?\s*["“「『](.+)["”」』]\s*')
+
+
+def _cast_notation(unit_text, answer):
+    """대본 줄 이름「대사」를 모델이 '이름: "대사"'로 바꿔 적었으면 원문의 표기로 되돌린다(다시 묻지 않는다)."""
+    found = CAST_LINE.match(unit_text) and _CAST_ANSWER.fullmatch(answer)
+    if not found:
+        return answer
+    line = unit_text.strip()
+    opening = next(char for char in line if char in '「『')
+    return found[1] + opening + found[2] + line[-1]
 
 
 _SOURCE_LABEL = re.compile(r'^\s*[^\s:：]{1,12}\s*[:：]')

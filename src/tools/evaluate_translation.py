@@ -104,12 +104,13 @@ def speech_level(text):
 
 def score_voices(source, translated, voices, exceptions=()):
     """인물마다 정해 둔 말 높이를 모든 대사에서 지켰는가. exceptions: 상대가 바뀌는 등 예외인 원문 줄의 일부."""
-    from core.tools.translation import prepare, speaker_of
+    from core.tools.translation import CAST_LINE, prepare, speaker_of
     doc = prepare(Path(source).read_text(encoding='utf-8-sig'), Path(source).suffix)
     said, after = {}, lines(translated)
     before = lines(source)
     for segment in doc.segments:
-        speaker = speaker_of(doc, segment)
+        named = CAST_LINE.match(segment.text)
+        speaker = speaker_of(doc, segment) or (named.group(1) if named else '')
         if voices.get(speaker, 'any') != 'any' and not any(part in segment.text for part in exceptions):
             index = next(i for i, line in enumerate(before) if segment.text in line)
             text = after[index] if len(after) == len(before) else ''

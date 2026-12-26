@@ -270,25 +270,20 @@ class Document:
                 for match in NONBLANK_LINE.finditer(self.source) if _HEADING.match(match[0])]
 
     @cached_property
-    def cast(self):
-        return cast(self.source)
-
-    @cached_property
     def text_command(self):
         counts = Counter(m[1] for m in re.finditer(r'(?m)^[ \t]*◆([^\r\n:：]{1,24})[:：]', self.source))
         return counts.most_common(1)[0][0] if counts else None
 
 
 def speaker_of(doc, segment) -> str:
-    """구간을 말하는 인물: 구조에 적힌 화자, 줄머리 'Alice: ', 이름「대사」 순으로 찾는다. 없으면 ''."""
+    """구간 밖에 적힌 화자: 구조의 화자 칸이나 줄머리 'Alice: '. 없으면 ''.
+    이름「대사」처럼 구간 안에 이름이 든 줄은 줄 자체가 화자를 보여 주므로 ''다(이름도 함께 번역한다)."""
     if getattr(segment, 'speaker', ''):
         return segment.speaker
     if not hasattr(segment, 'start'):
         return ''
     start = doc.source.rfind('\n', 0, segment.start) + 1
     match = speaker_prefix(doc.source[start:segment.start])
-    if not match and getattr(doc, 'cast', None):
-        match = CAST_LINE.match(segment.text)
     return match.group(1).strip() if match else ''
 
 

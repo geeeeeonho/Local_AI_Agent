@@ -13,7 +13,7 @@ from difflib import SequenceMatcher
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from core.tools.translation import speaker_of
+from core.tools.translation import cast, speaker_of
 
 # 3: 비밀번호·코드형 낱말과 자막 시각을 보호하도록 바뀌어 예전 체크포인트의 구간 토큰과 맞지 않는다.
 PLAN_VERSION = 3
@@ -320,7 +320,7 @@ def name_counts(doc, *, limit=None):
     names = Counter()
     for name in name_readings(doc.source):
         names[name] += 2
-    for name in {speaker_of(doc, segment) for segment in doc.segments} - {''}:
+    for name in {speaker_of(doc, segment) for segment in doc.segments} - {''} | cast(doc.source):
         names[name] += 2
     upper, lower = 'A-ZÀ-ÖØ-ÞА-ЯЁ', 'a-zß-öø-ÿа-яё'
     pattern = (r'(?<!\w)(?:[A-Z][A-Z0-9_/-]{2,}|[%s][%s]{2,}(?:\s+[%s][%s]{2,}){0,2})(?!\w)'

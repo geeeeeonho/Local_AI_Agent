@@ -338,7 +338,7 @@ STAGE_JA = '第一幕\n\n健太「早く来いよ」\n女将「ただいま参�
 
 
 def test_a_script_shows_who_speaks_to_the_plan_and_the_lines(tmp_path):
-    for name, text, speakers in (('a.txt', STAGE_JA, ['', '健太', '女将', '', '健太']),
+    for name, text, speakers in (('a.txt', STAGE_JA, [''] * 5),
                                  ('b.txt', 'DESSA: Sit down.\nTOBY: Um, sorry?\nDESSA: Now.\n', ['DESSA', 'TOBY', 'DESSA'])):
         model = Model()
         service(tmp_path, model).translate_file(write(tmp_path, name, text), model='m:1')
@@ -360,3 +360,10 @@ def test_a_voice_is_scored_over_every_line_of_a_person(tmp_path):
     done = write(tmp_path, 'b.txt', '제1막\n\n켄타 「빨리 오라고 했잖아」\n여주인 「지금 갑니다」\n불이 꺼진다.\n켄타 「무슨 일이에요」\n')
     rows = evaluate.score_voices(source, done, {'健太': 'casual', '女将': 'polite'})
     assert [row['passed'] for row in rows] == [False, True] and '무슨 일이에요' in rows[0]['text']
+
+
+def test_a_script_line_keeps_the_notation_of_the_source():
+    source = '健太（小声）「早く来いよ」'
+    assert tr._clean_answer(source, '켄타(작게): "빨리 와"') == '켄타(작게)「빨리 와」'
+    assert tr._clean_answer(source, '켄타(작게)「빨리 와」') == '켄타(작게)「빨리 와」'
+    assert tr._clean_answer('He said: hi', '그가 말했다: "안녕"') == '그가 말했다: "안녕"'
