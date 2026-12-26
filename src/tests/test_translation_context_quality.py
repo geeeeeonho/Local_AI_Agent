@@ -478,3 +478,17 @@ def test_finding_names_in_a_long_novel_stays_fast():
 def test_a_replaced_word_leaves_no_spaces_in_japanese():
     assert tr._splice('こんばんは、お darling たち。', 'darling', '愛しい人') == 'こんばんは、お愛しい人たち。'
     assert tr._splice('그 darling 은', 'darling', '자기') == '그 자기 은'
+
+
+def test_a_script_line_takes_the_notation_of_an_english_script():
+    source, answer = '女将「ようこそ」', 'Okami: "Welcome."'
+    assert tr._clean_answer(source, answer) == answer
+    assert not tr._misbehaviour(source, answer)
+    assert not tr._misbehaviour('第三幕　旅館「月見荘」・夜', 'Act 3: Tsukimisou Inn - Night')
+    assert tr._misbehaviour('雨が降っていた。', 'Kenta: It was raining.')
+    assert tr._misbehaviour('船は出た。', 'UNIT-9: The ship has left.')
+
+
+def test_a_fixed_term_may_change_case_inside_a_sentence():
+    assert tr._term_present('刑事', 'Detective', 'Why is a detective here?', None)
+    assert not tr._term_present('刑事', 'Detective', 'Why is he here?', None)

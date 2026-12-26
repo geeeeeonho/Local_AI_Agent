@@ -285,8 +285,9 @@ _CAST_ANSWER = re.compile(r'\s*([^:："“「『]{1,24}?)\s*[:：]?\s*["“「�
 
 
 def _cast_notation(unit_text, answer):
-    """대본 줄 이름「대사」를 모델이 '이름: "대사"'로 바꿔 적었으면 원문의 표기로 되돌린다(다시 묻지 않는다)."""
-    found = CAST_LINE.match(unit_text) and _CAST_ANSWER.fullmatch(answer)
+    """대본 줄 이름「대사」를 모델이 '이름: "대사"'로 바꿔 적었으면 원문의 표기로 되돌린다(다시 묻지 않는다).
+    영어처럼 「」를 쓰지 않는 언어에서는 '이름: "대사"'가 그 언어의 대본 표기이므로 그대로 둔다."""
+    found = CAST_LINE.match(unit_text) and _HANGUL_OR_CJK.search(answer) and _CAST_ANSWER.fullmatch(answer)
     if not found:
         return answer
     line = unit_text.strip()
@@ -294,6 +295,8 @@ def _cast_notation(unit_text, answer):
     return found[1] + opening + found[2] + line[-1]
 
 
+_HANGUL_OR_CJK = re.compile('[가-힣\u3040-\u30ff\u3400-\u9fff]')
+_NUMERAL = re.compile('[0-9０-９一二三四五六七八九十]')
 _SOURCE_LABEL = re.compile(r'^\s*[^\s:：]{1,12}\s*[:：]')
 
 
@@ -309,6 +312,13 @@ def _label_depth(text):
     return depth
 
 
+def _own_label(unit_text, answer):
+    """번역문의 이름표가 원문에서 온 것인가: 대본 줄 이름「대사」의 이름, 번호가 든 제목('第三幕　旅館' → 'Act 3: Inn')."""
+    label = _LABEL_PREFIX.match(answer)
+    return bool(label) and bool(CAST_LINE.match(unit_text) or
+                                _NUMERAL.search(label.group()) and _NUMERAL.search(unit_text.strip()[:8]))
+
+
 def _misbehaviour(unit_text, answer):
     """번역 대신 엉뚱한 것을 내놓았는가(거절, 덧붙인 설명, 반복 루프, 글자 없음). 사유 또는 ''."""
     if REFUSAL.search(answer) and not REFUSAL.search(unit_text) and not _apology(unit_text):
@@ -320,7 +330,7 @@ def _misbehaviour(unit_text, answer):
     # 화자가 없는 줄(제목·지문·설명)에 '화자: '·'Alice: ' 같은 이름표를 붙였다. 화자가 있는 대사 줄은
     # _strip_added_label이 먼저 걷어 내므로 여기까지 남은 이름표는 원문에 없던 것이다.
     # 원문이 이름표로 시작하는 줄('◆文章：…')에 이름표를 하나 더 붙인 경우('화자: ◆번역：…')도 같다.
-    if _label_depth(answer) > _label_depth(unit_text):
+    if _label_depth(answer) > _label_depth(unit_text) + _own_label(unit_text, answer):
         return 'Model added a speaker label that is not in the source'
     if PLACEHOLDER.match(answer) and not PLACEHOLDER.match(unit_text):
         return 'Model returned a placeholder instead of a translation'
@@ -1277,9 +1287,14 @@ def _consistency_terms(memory):
             if len(key)>=2 and _CJK_TERM.search(key) and value]
 
 
+def _written(value,answer):
+    """정한 번역이 글에 있는가. 대소문자는 문장 속 자리에 따라 달라진다('Detective' → 'a detective')."""
+    return value in answer or value.casefold() in answer.casefold()
+
+
 def _term_present(key,value,answer,sentence):
     # A name can move across cues. One occurrence cannot cover two separate mentions.
-    if value in answer:
+    if _written(value,answer):
         return True
     if not sentence:
         return False
@@ -1301,7 +1316,7 @@ def _inconsistent_units(units,complete,memory,failures,only=None):
     indexes=range(len(units)) if only is None else sorted(set(only))
     return [index for index in indexes
             if index in complete and index not in failures
-            and any(key in units[index].text and value not in complete[index] for key,value in terms)]
+            and any(key in units[index].text and not _written(value,complete[index]) for key,value in terms)]
 
 
 def _soft_term_variants(units,complete,memory,failures,skip=()):
