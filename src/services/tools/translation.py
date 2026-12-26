@@ -47,7 +47,8 @@ STYLES = {'faithful':'원문에 충실하게','natural':'자연스럽게, 정보
 _SPOKEN = ('. Preserve each speaker\'s voice: tone, emotion and intensity, profanity, slang, dialect, '
            'coined words, verbal tics and interjections, with equivalent target expressions. Do not soften, '
            'censor, normalize, summarize or explain; keep deliberate ambiguity. Keep one speech level per '
-           'speaker towards the same person. A short reply said again in another mood gets the wording that fits '
+           'speaker towards the same person; a casual or rough speaker does not turn polite just because the '
+           'listener is a stranger or older, unless the source line itself does. A short reply said again in another mood gets the wording that fits '
            'that moment')
 # 소설: 대사의 말투(_SPOKEN)에 더해 서술의 비유·이미지를 살린다(뜻만 풀어 쓰면 문체가 평탄해진다).
 _NARRATIVE = _SPOKEN + '; keep the narration\'s imagery and rhythm'
@@ -68,6 +69,7 @@ def _has_dialogue(doc,kind):
 
 MAX_BATCH_CHARS = 2600
 MAX_BATCH_ITEMS = 20   # 짧은 줄(자막·대사)이 많을 때 요청 수를 줄인다. 글자 수 상한은 그대로
+VOICE_SAMPLE_CHARS = 8, 80   # 말투 견본으로 쓸 대사의 최소 길이와 보내는 길이
 TAIL_ITEMS = 6         # 마지막 묶음이 이보다 짧으면 앞 묶음에 붙인다(글자 수 상한 안에서)
 MAX_TOTAL_UNITS = 80000
 ROLLUP_EVERY = 40000
@@ -831,6 +833,13 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
         data['current_file']=memory.file_label
         data['note']='document_memory is shared by every file in this folder; story_so_far covers earlier files.'
     data['recent_translations']=recent
+    said=getattr(memory,'said',{})
+    samples={name:said[name] for name in dict.fromkeys(item['speaker'] for item in unit_details) if name in said}
+    if samples:
+        # recent_translations의 몇 줄에는 이 묶음에서 말하는 인물이 없을 수 있다.
+        data['voice_samples']=samples
+        system+=('voice_samples shows an earlier translated line of each speaker: keep that speech level and manner '
+                 'unless the source line itself changes it. ')
     if strict:
         data['warning']='Your previous answer was invalid. Return exactly the JSON object described, one entry per item id.'
     following=_next_lines(doc,items[-1][1]) if _has_dialogue(doc,kind) else []
@@ -2690,8 +2699,16 @@ class TranslationService:
                     recent=lead_in[-(4-len(recent)):]+recent
                 return recent
 
+            def hear(indexes):
+                """인물마다 번역된 대사 하나를 말투 견본으로 기억한다(뒤 묶음에서도 같은 말투로 말하게)."""
+                for i in indexes:
+                    speaker=_speaker(doc,units[i])
+                    if speaker and i not in failures and len(complete[i])>=VOICE_SAMPLE_CHARS[0]:
+                        memory.said[speaker]=_TOKEN.sub('…',complete[i])[:VOICE_SAMPLE_CHARS[1]]
+
             activity=getattr(progress,'on_activity',None)
             share(force=True)
+            hear(sorted(complete))
             groups=_adaptive_groups([units[i] for i in unique],metrics)
             for group in groups:
                 if cancelled and cancelled():
@@ -2711,6 +2728,7 @@ class TranslationService:
                     if activity:
                         activity(job.reason,len(job.items),0,metrics.stages['translate']['deferred'])
                 finished=[i for i in pending if i in complete]
+                hear(finished)
                 copies=[c for i in finished for c in copies_by_origin.get(i,())]
                 memory.since_rollup+=sum(len(units[idx].text) for idx in finished+copies)
                 if memory.since_rollup>=ROLLUP_EVERY and group[-1]<len(unique)-1:

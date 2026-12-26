@@ -367,3 +367,13 @@ def test_a_script_line_keeps_the_notation_of_the_source():
     assert tr._clean_answer(source, '켄타(작게): "빨리 와"') == '켄타(작게)「빨리 와」'
     assert tr._clean_answer(source, '켄타(작게)「빨리 와」') == '켄타(작게)「빨리 와」'
     assert tr._clean_answer('He said: hi', '그가 말했다: "안녕"') == '그가 말했다: "안녕"'
+
+
+def test_later_batches_hear_how_each_person_spoke(tmp_path):
+    text = ''.join('%s: Line about the %s door.\n' % ('GRANT' if n % 2 else 'TOBY', chr(97 + n)) for n in range(26))
+    text = 'DESSA: Listen to me, all of you.\n' + text + 'NOVA: Goodbye then, everyone.\n'
+    model = Model(answers={n: '%s번 문이라고 했잖아.' % '가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허'[n] for n in range(28)})
+    service(tmp_path, model).translate_file(write(tmp_path, 'a.txt', text), model='m:1')
+    (_, first), (system, second) = model.batches[:2]
+    assert 'voice_samples' not in first and set(second['voice_samples']) == {'GRANT', 'TOBY'}
+    assert second['voice_samples']['GRANT'].endswith('했잖아.') and 'voice_samples shows' in system
