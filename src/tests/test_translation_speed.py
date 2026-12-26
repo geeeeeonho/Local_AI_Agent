@@ -561,4 +561,4 @@ def test_planning_answers_are_held_to_their_keys_by_a_schema(tmp_path):
     model = Model()
     _service(tmp_path, model).translate_file(_story(tmp_path), model='m:1', target='한국어', kind='general')
     plan = [kwargs for kind, kwargs, _data in model.calls if kind == 'plan']
-    assert plan and plan[0]['format']['required'] == ['summary', 'style', 'terms', 'speakers', 'notes', 'other_senses']
+    assert plan and plan[0]['format']['required'] == ['summary', 'style', 'terms', 'speakers', 'other_senses', 'notes']

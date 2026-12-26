@@ -126,10 +126,11 @@ def test_planning_reads_rows_notes_and_other_senses():
                              {'source': 'Mira', 'target': '미라'}, {'source': 'Nobody', 'target': '없음'}],
                    'speakers': [{'name': 'Mira', 'voice': 'casual'}], 'notes': ['Crow is a man.'] * 3 + ['x'] * 9,
                    'other_senses': [{'source': 'Crow', 'meaning': 'the bird', 'target': '까마귀'},
+                                    {'source': 'Crow', 'meaning': 'a tool', 'target': '쇠지레'},
                                     {'source': 'Mira', 'meaning': 'a star', 'target': '미라'}]})
     memory = initial_memory(model, 'm:1', doc, '한국어', 'natural')
     assert memory.terms == {'Crow': '크로우', 'Mira': '미라'} and memory.speakers == {'Mira': 'casual'}
-    assert memory.senses == {'Crow': 'the bird: 까마귀'} and memory.whole
+    assert memory.senses == {'Crow': 'the bird: 까마귀; a tool: 쇠지레'} and memory.whole
     assert memory.notes == ['Crow is a man.', 'x'] and len(memory.notes) <= MAX_NOTES
     again = TranslationMemory.from_json(memory.to_json())
     assert (again.notes, again.senses, again.whole) == (memory.notes, memory.senses, True)
