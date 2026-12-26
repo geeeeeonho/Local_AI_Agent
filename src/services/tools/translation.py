@@ -2211,10 +2211,10 @@ REVIEW_SCHEMA = {'type':'object','properties':{'reviews':{'type':'array','items'
 # 확신하지 못한 용어를 다시 볼 때: 읽는 법이나 뜻(check)을 먼저 적게 한 뒤 판단시킨다. 실측(12B): 같은 이름을
 # 추론으로 다시 물으면 1,152토큰을 쓰고도 답이 없었고, 이렇게 물으면 61토큰으로 틀린 이름을 바로잡았다.
 RECHECK_SCHEMA = {'type':'object','properties':{'reviews':{'type':'array','items':{'type':'object','properties':{
-    **_REVIEWED,'check':{'type':'string','maxLength':80},'status':{'type':'string','enum':['keep','change','uncertain']},
+    **_REVIEWED,'check':{'type':'string','maxLength':80},'status':{'type':'string','enum':['keep','change']},
     'suggestion':{'type':'string'},'reason':{'type':'string'}},'required':['source','check','status']}}},'required':['reviews']}
 RECHECK_SYSTEM = (' These entries were left uncertain. For each, first write in "check" how the source is read '
-                  '(kana, pinyin or romanization) or what it means here, in at most ten words, then decide.')
+                  '(kana, pinyin or IPA) or what it means here, in at most ten words, then decide: keep or change.')
 REVIEW_BATCH = 25          # 한 번에 검토할 용어 수(추론 토큰까지 문맥 창에 들어가게)
 REVIEW_EXAMPLES = 2        # 용어마다 보내는 예문(원문 줄 → 번역) 수
 # 번역 전 검토의 문맥 창 하한. 검수 추론 재번역을 켠 번역 작업은 이미 이 크기 이상을 쓰므로 모델을 다시
