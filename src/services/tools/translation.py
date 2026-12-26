@@ -1192,6 +1192,15 @@ def _apply_known_terms(source,answer,memory):
     return re.sub(pattern,lambda match:terms.get(match[0],match[0]),answer)
 
 
+def _splice(answer,fragment,value):
+    """조각을 번역으로 갈아 끼운다. 모델은 일본어·중국어 문장 속 외국어 낱말 앞뒤를 띄우므로('お darling たち')
+    띄어 쓰지 않는 글자로 바뀌면 그 빈칸도 없앤다."""
+    if _NO_SPACE_SCRIPT.match(value[0]) and _NO_SPACE_SCRIPT.match(value[-1]):
+        script=_NO_SPACE_SCRIPT.pattern
+        answer=re.sub('(?<='+script+') +(?='+re.escape(fragment)+')|(?<='+re.escape(fragment)+') +(?='+script+')','',answer)
+    return answer.replace(fragment,value)
+
+
 def _repair_leftovers(client,model,units,complete,indexes,memory,tokens_for_segment,cancelled=None):
     """남은 조각만 고친 번역문 {구간 번호: 고친 번역}. 고치지 못한 줄은 넣지 않는다."""
     target,source=getattr(memory,'target',''),getattr(memory,'source_language','')
@@ -1240,7 +1249,7 @@ def _repair_leftovers(client,model,units,complete,indexes,memory,tokens_for_segm
             if not (isinstance(fragment,str) and isinstance(value,str) and fragment in wanted
                     and value.strip() and 'LOCALAI_KEEP' not in value and '\n' not in value):
                 continue
-            answers[row['id']]=answers[row['id']].replace(fragment,value.strip())
+            answers[row['id']]=_splice(answers[row['id']],fragment,value.strip())
         for i,(idx,_answer,_fragments) in enumerate(part):
             unit=units[idx]
             if answers[i]!=complete[idx] and _passes(unit,answers[i],memory,

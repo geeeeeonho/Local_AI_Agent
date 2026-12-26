@@ -473,3 +473,8 @@ def test_finding_names_in_a_long_novel_stays_fast():
     found = dict(name_counts(prepare(text, '.txt')))
     assert time.perf_counter() - started < 5
     assert names[0] in found and 'She' not in found
+
+
+def test_a_replaced_word_leaves_no_spaces_in_japanese():
+    assert tr._splice('こんばんは、お darling たち。', 'darling', '愛しい人') == 'こんばんは、お愛しい人たち。'
+    assert tr._splice('그 darling 은', 'darling', '자기') == '그 자기 은'
