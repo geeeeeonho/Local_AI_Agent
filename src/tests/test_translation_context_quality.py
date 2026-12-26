@@ -122,9 +122,11 @@ def test_a_short_document_is_planned_from_its_full_text():
 # ── 계획 ──
 def test_planning_reads_rows_notes_and_other_senses():
     doc = prepare(STORY, '.txt')
-    model = Model({'terms': [{'source': 'Crow', 'target': '크로우', 'other_sense': 'the bird: 까마귀'},
+    model = Model({'terms': [{'source': 'Crow', 'target': '크로우'},
                              {'source': 'Mira', 'target': '미라'}, {'source': 'Nobody', 'target': '없음'}],
-                   'speakers': [{'name': 'Mira', 'voice': 'casual'}], 'notes': ['Crow is a man.'] * 3 + ['x'] * 9})
+                   'speakers': [{'name': 'Mira', 'voice': 'casual'}], 'notes': ['Crow is a man.'] * 3 + ['x'] * 9,
+                   'other_senses': [{'source': 'Crow', 'meaning': 'the bird', 'target': '까마귀'},
+                                    {'source': 'Mira', 'meaning': 'a star', 'target': '미라'}]})
     memory = initial_memory(model, 'm:1', doc, '한국어', 'natural')
     assert memory.terms == {'Crow': '크로우', 'Mira': '미라'} and memory.speakers == {'Mira': 'casual'}
     assert memory.senses == {'Crow': 'the bird: 까마귀'} and memory.whole
@@ -139,8 +141,9 @@ def test_a_looping_summary_is_cut_where_it_starts_repeating():
 
 
 def test_a_term_with_another_sense_is_advice_not_a_rule(tmp_path):
-    plan = {'terms': [{'source': 'Crow', 'target': '크로우', 'other_sense': 'the bird: 까마귀'},
-                      {'source': 'Mira', 'target': '미라'}], 'notes': ['Crow is a man.']}
+    plan = {'terms': [{'source': 'Crow', 'target': '크로우'},
+                      {'source': 'Mira', 'target': '미라'}], 'notes': ['Crow is a man.'],
+            'other_senses': [{'source': 'Crow', 'meaning': 'the bird', 'target': '까마귀'}]}
     model = Model(plan, {1: '“꼴이 엉망이네.” 미라가 말했다.'})
     result = service(tmp_path, model).translate_file(write(tmp_path, 'a.txt', STORY), model='m:1', pre_review=True)
     assert result.revision['memory'].enforced == {'Mira': '미라'}
@@ -328,3 +331,32 @@ def test_parts_that_no_longer_match_are_reviewed_on_their_own():
     reviewer = Reviewer(小鳥遊澪='다카나시미오')
     _advice, statuses = _reviewed(reviewer)
     assert [row['source'] for row in reviewer.asked[1]] == ['小鳥遊', '澪'] and statuses['小鳥遊'] == 'keep'
+
+
+# ── 대본 ──
+STAGE_JA = '第一幕\n\n健太「早く来いよ」\n女将「ただいま参ります」\n灯りが消える。\n健太「なんだよ」\n'
+
+
+def test_a_script_shows_who_speaks_to_the_plan_and_the_lines(tmp_path):
+    for name, text, speakers in (('a.txt', STAGE_JA, ['', '健太', '女将', '', '健太']),
+                                 ('b.txt', 'DESSA: Sit down.\nTOBY: Um, sorry?\nDESSA: Now.\n', ['DESSA', 'TOBY', 'DESSA'])):
+        model = Model()
+        service(tmp_path, model).translate_file(write(tmp_path, name, text), model='m:1')
+        assert [row['speaker'] for row in model.batches[0][1]['items']] == speakers
+        assert ('健太「早く来いよ」' if name == 'a.txt' else 'TOBY: Um, sorry?') in model.plans[0]['distributed_samples']
+
+
+def test_narration_that_ends_in_a_quote_is_not_a_script():
+    from core.tools.translation import cast
+    assert cast(STAGE_JA) == {'健太', '女将'}
+    assert not cast('彼は「はい」\n彼は「いいえ」\n彼女も「はい」\n彼は「そう」')
+    assert not cast('題名「春」\n作者「山」\n出版「川」')
+
+
+def test_a_voice_is_scored_over_every_line_of_a_person(tmp_path):
+    assert [evaluate.speech_level(text) for text in ('앉으세요.', '앉아. 지금 당장이라고 했다.', '빨리 가자! 어서요.', '음…')] == \
+        ['polite', 'casual', 'mixed', '']
+    source = write(tmp_path, 'a.txt', STAGE_JA)
+    done = write(tmp_path, 'b.txt', '제1막\n\n켄타 「빨리 오라고 했잖아」\n여주인 「지금 갑니다」\n불이 꺼진다.\n켄타 「무슨 일이에요」\n')
+    rows = evaluate.score_voices(source, done, {'健太': 'casual', '女将': 'polite'})
+    assert [row['passed'] for row in rows] == [False, True] and '무슨 일이에요' in rows[0]['text']

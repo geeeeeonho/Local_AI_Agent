@@ -20,14 +20,14 @@ from pathlib import Path
 from typing import Callable
 
 from core.tools.translation import (verify_codes, code_changes, LATIN_TARGET, keeps_clock_times, IDENTIFIER, system_context, SUPPORTED, Document, Piece, PROTECTED_TOKEN as _TOKEN, STRUCTURE_MARKS, prepare, protect, read_source, output_bytes,
-                                    render, restore, speaker_prefix, split_masked,
+                                    render, restore, speaker_of, split_masked,
                                     continuations)
 from integrations.ollama.client import ModelServerError, OllamaClient, OutputLimitError, ReasoningLoopError, local_model_name
 from core.tools import restoration
 from collections import Counter
 from .translation_memory import (Checkpoint, TranslationMemory, default_protector, initial_memory, name_counts,
                                  job_key, json_object, prune, strip_reasoning, update_rolling, ROLLING_PAIRS,
-                                 term_candidate, reads_whole, COMPACT)
+                                 term_candidate, reads_whole, said, COMPACT)
 
 from . import translation_reference
 from .translation_metrics import TranslationMetrics, RequestStats, BudgetExceeded
@@ -590,13 +590,7 @@ def _validate(unit_text, answer, memory, tokens, sentence=None):
 
 
 def _speaker(doc, unit):
-    segment=doc.segments[unit.segment_index]
-    if segment.speaker:
-        return segment.speaker
-    start=doc.source.rfind('\n',0,segment.start)+1
-    prefix=doc.source[start:segment.start]
-    match=speaker_prefix(prefix)
-    return match.group(1).strip() if match else ''
+    return speaker_of(doc,doc.segments[unit.segment_index])
 
 
 # 이벤트 명령 줄: '◆명령 이름：내용'(RPG Maker 이벤트 내보내기의 표기). 명령 이름으로 같은 종류인지 가린다.
@@ -773,7 +767,8 @@ def _ask(client,model,items,memory,target,style,kind,recent,doc,*,strict=False,n
               'this occurrence, but do not force it when the sense or grammar differs '
               '(see terminology_other_senses). '
               'The mandatory_terminology field contains user-specified, explicitly reviewed or established '
-              'previous-episode forms and must be followed. '
+              'previous-episode forms and must be followed wherever the word is used in that sense; where the same word '
+              'means an ordinary thing instead (the bird a code name was taken from), translate it as the ordinary word. '
               +('List in new_terms only proper nouns or key terms you translated for the first time, never slang, '
                 'idioms or ordinary words whose translation depends on context. ' if learn else '')
               + STYLES[style] + '. Content type: ' + _content_type(doc,kind) + '. '
@@ -2428,8 +2423,8 @@ class TranslationService:
         doc=self.inspect(path,kind,stage)
         step=max(1,len(doc.segments)//30)
         whole=reads_whole(doc)
-        samples=(tuple(segment.text for segment in doc.segments) if whole else
-                 tuple(segment.text[:240] for segment in doc.segments[::step][:30]))
+        samples=(tuple(said(doc,segment) for segment in doc.segments) if whole else
+                 tuple(said(doc,segment)[:240] for segment in doc.segments[::step][:30]))
         entities=tuple(name_counts(doc,limit=200))
         value=(doc.detected,len(_units(doc)[0]) if doc.segments else 0,samples,entities,doc.selected,whole)
         del doc

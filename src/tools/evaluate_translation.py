@@ -8,7 +8,8 @@
 - 시험 문서와 채점 기준은 저장소에 넣지 않는다(공개 저장소). DATASET 위치에 두거나 --dataset으로 가리킨다:
   single/<파일>, pairs/<이름>/<회차 파일들>, expected.json
 - 채점 기준은 expected.json이다. 원문 줄마다 뜻을 가르는 표현만 넓게 적은 규칙이라, 만점이 자연스러운
-  번역을 보장하지는 않는다. 점수로 회귀를 찾고, 문장의 자연스러움은 결과 파일을 직접 읽어 판단한다.
+  번역을 보장하지는 않는다. 대본은 voices에 적은 인물별 말 높이(존대·반말)를 모든 대사에서 지켰는지도 센다.
+  점수로 회귀를 찾고, 문장의 자연스러움은 결과 파일을 직접 읽어 판단한다.
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ from pathlib import Path
 
 DATASET = Path(__file__).resolve().parents[1] / 'tests' / 'fixtures' / 'translation_benchmark'
 KINDS = {'name': '이름·별명', 'tone': '말투', 'slang': '은어·욕설', 'fact': '사실 관계', 'nuance': '문맥 구분',
-         'code': '숫자·코드', 'same': '회차 사이 표현'}
+         'code': '숫자·코드', 'same': '회차 사이 표현', 'voice': '인물별 말투'}
 
 
 def lines(path):
@@ -84,6 +85,43 @@ def score_pair(folder, translated, checks):
     return rows
 
 
+# 한국어 높임은 문장 끝에 드러난다. '아니, 저기…'처럼 끝맺지 않은 말은 어느 쪽도 아니다.
+POLITE = re.compile(r'(?:요|죠|니다|니까|십시오|시지요|소서)$')
+CASUAL = re.compile(r'(?:다|어|아|지|해|야|네|냐|니|라|자|군|걸|게|까|데|나|래|봐|줘|마|든|돼|가|와|려|거든|잖아|단다|구먼|거야)$')
+
+
+def speech_level(text):
+    """한국어 대사의 말 높이: 'polite', 'casual', 섞였으면 'mixed', 알 수 없으면 ''."""
+    levels = set()
+    for sentence in re.split(r'[.!?…~,"“”‘’「」『』()（）\s]*[.!?…~」』”"][.!?…~"”’」』\s]*', text):
+        sentence = sentence.strip()
+        if POLITE.search(sentence):
+            levels.add('polite')
+        elif len(sentence) > 3 and CASUAL.search(sentence):
+            levels.add('casual')
+    return levels.pop() if len(levels) == 1 else 'mixed' if levels else ''
+
+
+def score_voices(source, translated, voices, exceptions=()):
+    """인물마다 정해 둔 말 높이를 모든 대사에서 지켰는가. exceptions: 상대가 바뀌는 등 예외인 원문 줄의 일부."""
+    from core.tools.translation import prepare, speaker_of
+    doc = prepare(Path(source).read_text(encoding='utf-8-sig'), Path(source).suffix)
+    said, after = {}, lines(translated)
+    before = lines(source)
+    for segment in doc.segments:
+        speaker = speaker_of(doc, segment)
+        if voices.get(speaker, 'any') != 'any' and not any(part in segment.text for part in exceptions):
+            index = next(i for i, line in enumerate(before) if segment.text in line)
+            text = after[index] if len(after) == len(before) else ''
+            said.setdefault(speaker, []).append((speech_level(text), text))
+    rows = []
+    for speaker, spoken in said.items():
+        wrong = [text for level, text in spoken if level not in ('', voices[speaker])]
+        rows.append(_row('voice', '%s(%s) %d줄' % (speaker, '존대' if voices[speaker] == 'polite' else '반말', len(spoken)),
+                         not wrong and any(level for level, _text in spoken), ' / '.join(wrong)))
+    return rows
+
+
 def score(result_root, dataset=DATASET, only=''):
     """번역 결과 폴더(dataset과 같은 구조) → {파일 또는 폴더: 채점 줄들}. 번역되지 않은 파일은 뺀다."""
     expected = json.loads((Path(dataset) / 'expected.json').read_text(encoding='utf-8'))
@@ -91,6 +129,9 @@ def score(result_root, dataset=DATASET, only=''):
     for name, checks in expected['files'].items():
         if name.startswith(only) and (root / name).exists():
             found[name] = score_file(Path(dataset) / name, root / name, checks)
+            if name in expected.get('voices', {}):
+                found[name] += score_voices(Path(dataset) / name, root / name, expected['voices'][name],
+                                            expected.get('exceptions', {}).get(name, ()))
     for name, checks in expected['pairs'].items():
         if name.startswith(only) and all((root / name / path.name).exists() for path in (Path(dataset) / name).iterdir()):
             found[name] = score_pair(Path(dataset) / name, root / name, checks)
@@ -121,7 +162,7 @@ def show(scores, echo=print):
 
 def jobs(dataset=DATASET, only=''):
     """번역할 단위들: single의 파일 하나하나와 pairs의 폴더 하나하나(상대 경로)."""
-    found = sorted((Path(dataset) / 'single').iterdir()) + sorted((Path(dataset) / 'pairs').iterdir())
+    found = [path for part in ('single', 'pairs') for path in sorted((Path(dataset) / part).glob('*'))]
     names = [path.relative_to(dataset).as_posix() for path in found]
     return [name for name in names if name.startswith(only) or only.startswith(name + '/')]
 
