@@ -437,3 +437,13 @@ def test_markdown_marks_are_mentioned_only_where_they_are_used(tmp_path):
     service(tmp_path, model).translate_file(write(tmp_path, 'b.md', 'She never said it.'), model='m:1')
     systems = [system for system, _data in model.batches]
     assert 'markdown marks' in systems[0] and 'markdown marks' not in systems[-1]
+
+
+@pytest.mark.parametrize('source, answer, expected', [
+    ('白い紙とは区別していた。', '하얀 종이와는 구분했다.",', '하얀 종이와는 구분했다.'),
+    ('彼は「行く」と言った。', '그는 "간다"고 했다.",', '그는 「간다」고 했다.'),
+    ('He said, "Go."', '그가 말했다. "가.",', '그가 말했다. "가."'),
+    ('"Wait",', '"잠깐",', '"잠깐",'),
+])
+def test_json_marks_left_at_the_end_of_a_line_are_dropped(source, answer, expected):
+    assert tr._clean_answer(source, answer) == expected

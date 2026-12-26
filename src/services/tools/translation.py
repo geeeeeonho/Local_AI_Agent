@@ -243,7 +243,20 @@ def _clean_answer(unit_text, answer):
     _misbehaviour가 판단한다."""
     if not isinstance(answer, str):
         return answer
-    return _source_quotes(unit_text, _cast_notation(unit_text, _join_added_breaks(unit_text, strip_reasoning(answer))))
+    return _source_quotes(unit_text, _cast_notation(unit_text, _join_added_breaks(unit_text, _drop_json_tail(unit_text, strip_reasoning(answer)))))
+
+
+_JSON_TAIL = re.compile(r'(["”])\s*,\s*$')
+
+
+def _drop_json_tail(unit_text, answer):
+    """글 끝에 붙은 JSON 기호('…구분했다.",')를 걷어 낸다. 모델이 문자열을 닫는 따옴표와 쉼표에 역슬래시를 붙이면
+    형식은 맞은 채 기호가 번역문에 남는다. 원문도 쉼표로 끝나면 그대로 두고, 짝이 맞는 따옴표는 남긴다."""
+    found = _JSON_TAIL.search(answer)
+    if not found or unit_text.rstrip()[-1:] in tuple(',，、'):
+        return answer
+    paired = sum(answer.count(char) for char in '"“”') % 2 == 0
+    return answer[:found.end(1) if paired else found.start()]
 
 
 _DOUBLE_QUOTES = '"“”「」'
