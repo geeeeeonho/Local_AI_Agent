@@ -13,7 +13,7 @@ from difflib import SequenceMatcher
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from core.tools.translation import cast, speaker_of
+from core.tools.translation import cast, speaker_of, speaker_prefix
 
 # 3: 비밀번호·코드형 낱말과 자막 시각을 보호하도록 바뀌어 예전 체크포인트의 구간 토큰과 맞지 않는다.
 PLAN_VERSION = 3
@@ -439,7 +439,9 @@ def initial_memory(client, model, doc, target, style, *, cancelled=None, entitie
     terms = _fixed_map(_pairs(parsed.get('terms'),'source','target'),doc.source,MAX_GLOSSARY,accept=term_candidate)
     terms = _source_order(terms)
     terms.update(_name_parts(terms,doc.source))
-    speakers = _fixed_map(_pairs(parsed.get('speakers'),'name','voice'),doc.source,MAX_SPEAKERS)
+    voices = _pairs(parsed.get('speakers'),'name','voice')
+    labels = {name.casefold():name for name in _speaker_labels(doc.source)}
+    speakers = _fixed_map({labels.get(name.casefold(), name):voice for name, voice in voices.items()},doc.source,MAX_SPEAKERS)
     for name in list(speakers):                 # 줄에는 성이나 이름만 나온다
         speakers.update(dict.fromkeys(_read_names(name, readings), speakers[name]))
     return TranslationMemory(
@@ -518,6 +520,11 @@ def _name_parts(terms, text):
             if alone and name not in terms:
                 found[name] = form
     return found
+
+
+def _speaker_labels(text):
+    """대본이 화자를 적은 그대로의 이름(DESSA). 모델은 말투 표에 'Dessa'로 고쳐 적어, 맞추지 않으면 원문에 없는 이름이 된다."""
+    return {match.group(1).strip() for match in map(speaker_prefix, text.splitlines()) if match}
 
 
 def _other_senses(rows, terms):

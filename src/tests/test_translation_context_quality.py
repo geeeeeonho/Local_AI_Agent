@@ -411,3 +411,9 @@ def test_a_quoted_code_phrase_is_a_term_wherever_it_is_said():
     assert tr._mentions('the kettle is cold', 'He said: "The kettle is cold."')
     memory = TranslationMemory(terms={'the kettle is cold': '주전자가 차갑다'})
     assert '주전자가 차갑다' in memory.prompt('"The kettle is cold."')
+
+
+def test_a_voice_is_kept_under_the_label_the_script_uses():
+    doc = prepare('DESSA: Sit down.\nTOBY: Um, sorry?\nDESSA: Now, Toby.\n', '.txt')
+    plan = Model({'speakers': [{'name': 'Dessa', 'voice': 'commanding, casual'}, {'name': 'Toby', 'voice': 'timid'}]})
+    assert initial_memory(plan, 'm:1', doc, '한국어', 'natural').speakers == {'DESSA': 'commanding, casual', 'TOBY': 'timid'}
