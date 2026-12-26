@@ -389,9 +389,10 @@ def test_straight_quotes_are_shown_as_pairs_and_given_back(tmp_path):
 
 
 def test_a_leftover_inside_a_word_is_not_patched():
-    assert tr._spliced('메시지가 단말기에亮했다.', [('script', '亮', 'han')])
-    assert tr._spliced('화면이 亮했다.', [('script', '亮', 'han')])
-    assert not tr._spliced('그는 佐藤와 갔다.', [('script', '佐藤', 'han')])
+    assert tr._needs_whole_line('메시지가 단말기에亮했다.', [('script', '亮', 'han')])
+    assert tr._needs_whole_line('화면이 亮했다.', [('script', '亮', 'han')])
+    assert tr._needs_whole_line('그는 "話を盛らないで" 말했다.', [('script', '話を盛らないで', 'han')])
+    assert not tr._needs_whole_line('그는 佐藤와 갔다.', [('script', '佐藤', 'han')])
 
 
 def test_names_that_are_also_words_are_shown_to_the_plan():

@@ -1226,10 +1226,16 @@ def _repair_leftovers(client,model,units,complete,indexes,memory,tokens_for_segm
     return fixed
 
 
-def _spliced(answer,fragments):
-    """남은 조각이 앞뒤 한글에 붙어 한 낱말을 이루는가('단말기에亮했다'). 조각만 갈아 끼우면 '단말기에밝아졌다했다'처럼
-    깨지므로 줄 전체를 다시 번역해야 한다."""
-    return any(re.search('[가-힣]'+re.escape(text)+('|'+re.escape(text)+'[했하한할해합]' if len(text)==1 else ''),answer)
+PHRASE_CHARS = 6           # 가나가 섞인 이 길이 이상의 조각은 낱말이 아니라 옮기지 않은 구절이다
+
+
+def _needs_whole_line(answer,fragments):
+    """조각만 갈아 끼우지 말고 줄 전체를 다시 번역해야 하는가.
+
+    - 앞뒤 한글에 붙어 한 낱말을 이루는 조각: '단말기에亮했다' → '단말기에밝아졌다했다'로 깨진다.
+    - 통째로 남은 구절('話を盛らないで'): 낱말 뜻을 묻는 요청에는 모델이 원문을 그대로 되돌려 준다."""
+    return any(len(text)>=PHRASE_CHARS and re.search('[\u3041-\u3096]',text) or
+               re.search('[가-힣]'+re.escape(text)+('|'+re.escape(text)+'[했하한할해합]' if len(text)==1 else ''),answer)
                for _kind,text,_script in fragments)
 
 
@@ -2898,7 +2904,7 @@ class TranslationService:
                 elif (_audit_reason(issues[i])=='language' and not _TOKEN.search(unit.text) and
                       not any(_audit_reason(r) in ('number','length','term') for r in details[i]) and
                       (left:=leftover_fragments(unit.text,candidate,memory.source_language,memory.target,allowed))
-                      and not _spliced(candidate,left)):
+                      and not _needs_whole_line(candidate,left)):
                     fragments.append(i)
             resolved=apply(local)
             counts['local_fixed']=len(resolved)
