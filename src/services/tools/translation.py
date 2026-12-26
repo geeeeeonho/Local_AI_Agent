@@ -2189,6 +2189,13 @@ REVIEW_SCHEMA = {'type':'object','properties':{'reviews':{'type':'array','items'
     {'type':'object','properties':{**_REVIEWED,'status':{'type':'string','enum':['change']},
                                    'suggestion':{'type':'string'},'reason':{'type':'string'}},
      'required':['source','status','suggestion','reason']}]}}},'required':['reviews']}
+# 확신하지 못한 용어를 다시 볼 때: 읽는 법이나 뜻(check)을 먼저 적게 한 뒤 판단시킨다. 실측(12B): 같은 이름을
+# 추론으로 다시 물으면 1,152토큰을 쓰고도 답이 없었고, 이렇게 물으면 61토큰으로 틀린 이름을 바로잡았다.
+RECHECK_SCHEMA = {'type':'object','properties':{'reviews':{'type':'array','items':{'type':'object','properties':{
+    **_REVIEWED,'check':{'type':'string','maxLength':80},'status':{'type':'string','enum':['keep','change','uncertain']},
+    'suggestion':{'type':'string'},'reason':{'type':'string'}},'required':['source','check','status']}}},'required':['reviews']}
+RECHECK_SYSTEM = (' These entries were left uncertain. For each, first write in "check" how the source is read '
+                  '(kana, pinyin or romanization) or what it means here, in at most ten words, then decide.')
 REVIEW_BATCH = 25          # 한 번에 검토할 용어 수(추론 토큰까지 문맥 창에 들어가게)
 REVIEW_EXAMPLES = 2        # 용어마다 보내는 예문(원문 줄 → 번역) 수
 # 번역 전 검토의 문맥 창 하한. 검수 추론 재번역을 켠 번역 작업은 이미 이 크기 이상을 쓰므로 모델을 다시
@@ -2299,7 +2306,7 @@ def _follow_whole_names(parts,terms,statuses,advice):
 
 def _review_glossary(client,model,terms,examples,source_language,target,summary,*,think=True,
                      progress=None,cancelled=None,limit=None,automatic=False,statuses=None,reasoning_budget=None):
-    """Automatic mode escalates only ambiguous entries with context, at most once."""
+    """Automatic mode never reasons: it re-asks ambiguous entries with context once, reading first."""
     if statuses is None:
         statuses={}
     statuses.update(dict.fromkeys(terms,'failed'))
@@ -2328,10 +2335,11 @@ def _review_glossary(client,model,terms,examples,source_language,target,summary,
               'document_summary':(summary or '')[:600],'all_terms':dict(list(related.items())[:REVIEW_BATCH]),
               'review':review}
         user=json.dumps(data,ensure_ascii=False)
-        extra=min(2048,512+128*len(part)) if automatic else _review_think_tokens(len(part))
+        extra=_review_think_tokens(len(part))
+        system=REVIEW_SYSTEM+(RECHECK_SYSTEM if escalated else '')
         if reasoning_budget is not None:
             extra=reasoning_budget
-        ctx,predict=_budget(len(REVIEW_SYSTEM)+len(user)+sum(not c.isascii() for c in user),len(part)*60,thinking,extra)
+        ctx,predict=_budget(len(system)+len(user)+sum(not c.isascii() for c in user),len(part)*60,thinking,extra)
         if limit and ctx>limit and len(part)>1:
             pairs=list(part.items())
             mid=len(pairs)//2
@@ -2340,8 +2348,8 @@ def _review_glossary(client,model,terms,examples,source_language,target,summary,
         if escalated:
             statuses.update(dict.fromkeys(part,'failed'))
         try:
-            response=client.chat(model,[{'role':'system','content':REVIEW_SYSTEM},{'role':'user','content':user}],
-                                 temperature=.1,format=REVIEW_SCHEMA,think=thinking,num_ctx=ctx,num_predict=predict)
+            response=client.chat(model,[{'role':'system','content':system},{'role':'user','content':user}],
+                                 temperature=.1,format=RECHECK_SCHEMA if escalated else REVIEW_SCHEMA,think=thinking,num_ctx=ctx,num_predict=predict)
             for item in _parse_review(response,part,statuses):
                 if automatic:
                     try:
@@ -2353,7 +2361,7 @@ def _review_glossary(client,model,terms,examples,source_language,target,summary,
         except InterruptedError:
             raise
         except OutputLimitError:
-            if thinking and not escalated:
+            if thinking:
                 queue.insert(0,(part,False,False))
                 continue
         except (ValueError,RuntimeError,OSError):
@@ -2363,8 +2371,8 @@ def _review_glossary(client,model,terms,examples,source_language,target,summary,
             raise InterruptedError('Glossary review cancelled')
         if automatic and not escalated and think:
             hard={k:v for k,v in part.items() if statuses[k]=='uncertain' and samples[k]}
-            if hard and getattr(client,'overthink',{}).get(model,0)<OVERTHINK_STRIKES:
-                queue.insert(0,(hard,True,True))
+            if hard:
+                queue.insert(0,(hard,False,True))
                 done-=len(hard)
         done+=len(part)
         if not queue and parts:

@@ -18,8 +18,8 @@ def test_only_uncertain_terms_with_evidence_escalate():
     class Reviewer:
         def chat(self, model, messages, **options):
             keys = [r['source'] for r in json.loads(messages[-1]['content'])['review']]
-            calls.append((keys, options['think'], options['num_predict']))
-            if options['think']:
+            calls.append((keys, options['think'], options['format'] is tr.RECHECK_SCHEMA))
+            if options['format'] is tr.RECHECK_SCHEMA:
                 return '{"reviews":[{"source":"May","status":"change","suggestion":"메이","reason":"인명"}]}'
             return '{"reviews":[{"source":"Bob","status":"keep"},{"source":"May","status":"uncertain"}]}'
 
@@ -28,9 +28,7 @@ def test_only_uncertain_terms_with_evidence_escalate():
                                  'English','한국어','',automatic=True,statuses=statuses)
     assert statuses == {'May':'change','Bob':'keep','Missing':'failed'}
     assert [a.source for a in advice] == ['May']
-    assert calls[0][:2] == (list(terms),False)
-    assert calls[1][:2] == (['May'],True) and calls[1][2] < 2048
-    assert len(calls) == 2
+    assert calls == [(list(terms),False,False), (['May'],False,True)]      # 자동 검토는 추론하지 않는다
 
 
 @pytest.mark.parametrize('response', ['{}','not JSON','{"reviews":[]}',
@@ -174,7 +172,7 @@ def test_cancellation_is_not_a_transport_retry(tmp_path,monkeypatch):
 def test_failed_escalation_remains_unreviewed():
     class Reviewer:
         def chat(self,model,messages,**kwargs):
-            if kwargs['think']:
+            if kwargs['format'] is tr.RECHECK_SCHEMA:
                 raise OutputLimitError('length')
             return '{"reviews":[{"source":"May","status":"uncertain"}]}'
     status={}
