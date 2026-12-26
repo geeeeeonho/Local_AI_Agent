@@ -107,7 +107,7 @@ def strings(value):
 
 
 class ReportRegressionTests(unittest.TestCase):
-    def translate(self, name, *, interrupt=True):
+    def translate(self, name, *, interrupt=True, glossary=None):
         """중간에 멈췄다가 이어서 번역한다. 재개 때 모델은 새 용어를 알려 주지 않는다."""
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / name
@@ -121,10 +121,10 @@ class ReportRegressionTests(unittest.TestCase):
                     done.update(n=n, total=total)
                 with self.assertRaises(InterruptedError):
                     service(CarelessModel()).translate_file(
-                        path, model='m:1', keep_failed=True, progress=progress,
+                        path, model='m:1', keep_failed=True, glossary=glossary, progress=progress,
                         cancelled=lambda: done['n'] * 3 >= done['total'] > 1)
             result = service(CarelessModel(learn=not interrupt)).translate_file(path, model='m:1',
-                                                                                 keep_failed=True)
+                                                                                 keep_failed=True, glossary=glossary)
             if interrupt:
                 self.assertGreater(result.resumed_units, 0)
             source = path.read_text(encoding='utf-8')
@@ -152,7 +152,7 @@ class ReportRegressionTests(unittest.TestCase):
         self.assertNotRegex(output, r'사에키：\s*(사에키|앨리스)\s*:')    # 화자명 중복 0
 
     def test_rpg_maker_map_json(self):
-        source, output = self.translate('Map001.json')
+        source, output = self.translate('Map001.json', glossary=RIGHT)   # 표기를 강제하는 것은 사용자 용어다
         old, new = json.loads(source), json.loads(output)
         self.check_common(source, output, list(strings(old)), list(strings(new)))
         old_list, new_list = old['events'][0]['pages'][0]['list'], new['events'][0]['pages'][0]['list']
