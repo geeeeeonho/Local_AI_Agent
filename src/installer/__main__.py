@@ -56,7 +56,7 @@ def _prepare_account_sandbox(paths, profile, args) -> str:
     so the build context (a Dockerfile generated from this program, nothing
     else) is written below this account's private ``user_data``. Nothing in
     ``C:\\LocalAI`` outside ``users\\<account>`` is created or written.
-    Returns ``"sandbox"`` when ready, ``""`` when skipped.
+    Returns ``"sandbox"`` when ready, ``""`` when skipped or failed.
     """
     from pathlib import Path
     if args.skip_sandbox:
@@ -66,12 +66,12 @@ def _prepare_account_sandbox(paths, profile, args) -> str:
     context.mkdir(parents=True, exist_ok=True)
     private = dict(paths, sandbox=context)
     try:
-        sandbox.install(private, profile=profile, build_image=not args.skip_build)
+        ready = sandbox.install(private, profile=profile, build_image=not args.skip_build)
     except sandbox.DockerNotAvailable as exc:
         utils.warn(t("install.sandbox_skip", reason=str(exc)))
         utils.warn(t("install.sandbox_skip_later"))
         return ""
-    return "sandbox"
+    return "sandbox" if ready else ""
 
 
 def _run_install(args) -> int:
@@ -178,8 +178,13 @@ def _run_install(args) -> int:
 
     if not args.skip_sandbox:
         try:
-            sandbox.install(paths, profile=profile, build_image=not args.skip_build)
-            components.append("sandbox")
+            if sandbox.install(paths, profile=profile, build_image=not args.skip_build):
+                components.append("sandbox")
+            elif args.skip_build:
+                skipped_components.append("sandbox")
+            else:
+                failed_components.append("sandbox")
+                utils.warn("샌드박스 이미지를 만들지 못했습니다. RUN.bat --install에서 다시 시도할 수 있습니다.")
         except sandbox.DockerNotAvailable as e:
             skipped_components.append("sandbox")
             utils.warn(t("install.sandbox_skip", reason=str(e)))

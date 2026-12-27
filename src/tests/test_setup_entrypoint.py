@@ -112,3 +112,40 @@ def test_standard_user_setup_honours_skip_sandbox(monkeypatch, tmp_path):
     monkeypatch.setattr(setup_main.sandbox, "install",
                         lambda *a, **k: pytest.fail("--skip-sandbox was ignored"))
     assert setup_main._run_install(_args(embedded=True, skip_sandbox=True)) == 0
+
+
+@pytest.mark.parametrize("built, skip_build, listed, status", [
+    (True, False, "components", "installed"),
+    (False, False, "failed_components", "partial"),
+    (False, True, "skipped_components", "installed"),
+])
+def test_the_manifest_tells_whether_the_sandbox_image_was_built(
+        monkeypatch, tmp_path, built, skip_build, listed, status):
+    monkeypatch.setattr(setup_main, "ROOT", tmp_path / "LocalAI")
+    monkeypatch.setattr(setup_main.lang_setup, "initialize_language", lambda *a, **k: None)
+    for name in ("preflight_windows", "preflight_python", "preflight_disk", "finalize_summary"):
+        monkeypatch.setattr(setup_main.utils, name, lambda *a, **k: None)
+    monkeypatch.setattr(setup_main.resources, "detect", lambda env: object())
+    monkeypatch.setattr(
+        setup_main.resources, "compute_safety_profile",
+        lambda spec: SimpleNamespace(warnings=(), can_run_full=True))
+    monkeypatch.setattr(setup_main.machine_step, "ensure", lambda *a: "standalone")
+    monkeypatch.setattr("services.system.ollama_startup.reconcile", lambda *a, **k: "")
+    monkeypatch.setattr(setup_main.utils, "create_environment", lambda *a, **k: {})
+    for name in ("prepare_install", "install", "start_service"):
+        monkeypatch.setattr(setup_main.ollama, name, lambda *a, **k: None)
+    for module, name in ((setup_main.llmfit_step, "install"), (setup_main.speech_step, "install"),
+                         (setup_main.searxng, "install"), (setup_main.tor, "install"),
+                         (setup_main.warp, "install"), (setup_main.sandbox, "_check_docker"),
+                         (setup_main.python_tools, "install_anythingllm"),
+                         (setup_main.python_tools, "install_open_interpreter")):
+        monkeypatch.setattr(module, name, lambda *a, **k: True)
+    monkeypatch.setattr(setup_main.sandbox, "install", lambda *a, **k: built)
+    written = []
+    monkeypatch.setattr(setup_main.utils, "write_install_manifest",
+                        lambda _paths, _here, state, components, **more: written.append(
+                            (state, dict(more, components=list(components)))))
+    assert setup_main._run_install(_args(embedded=True, skip_build=skip_build)) == 0
+    state, manifest = written[-1]
+    assert state == status
+    assert [key for key, names in manifest.items() if "sandbox" in names] == [listed]

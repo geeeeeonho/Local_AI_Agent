@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import subprocess
@@ -83,7 +84,8 @@ class OllamaService:
                 config.OLLAMA_API_TAGS, timeout=config.OLLAMA_PROBE_TIMEOUT,
             ):
                 return True
-        except (urllib.error.URLError, OSError):
+        except (urllib.error.URLError, OSError, http.client.HTTPException):
+            # HTTPException: another program answers on the port, but not HTTP.
             return False
 
     def is_installed(self) -> bool:
@@ -104,8 +106,7 @@ class OllamaService:
             # 못 읽은 것이지, 서버가 죽은 것이 아니다. 응답 중인 서버를 "정지"로
             # 보고하면 상태 화면이 거짓말을 한다.
             return True
-        if self._listener_is_managed(pid) and self._state_matches(pid):
-            return self._managed_store_usable()
+        # 60초마다 도는 확인이다. 실행 파일 조회(PowerShell)는 한 번만 한다.
         executable = self._process_executable(pid)
         if executable is None:
             # Identity/store inspection can be unavailable across Windows
@@ -482,13 +483,6 @@ class OllamaService:
             if not self._kill(pid):
                 ok = False
         return ok
-
-    def _listener_is_managed(self, pid: Optional[int] = None) -> bool:
-        pid = pid if pid is not None else self._listener_pid()
-        if pid is None:
-            return False
-        executable = self._process_executable(pid)
-        return executable is not None and _same_path(executable, self.exe)
 
     def _state_matches(self, pid: int) -> bool:
         try:

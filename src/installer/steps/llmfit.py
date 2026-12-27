@@ -7,6 +7,7 @@ extracted without executing external installer scripts.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import os
 import platform
@@ -72,7 +73,8 @@ def install(paths, *, log=None):
                 temporary.unlink(missing_ok=True)
             except OSError:
                 pass
-    except (OSError, ValueError, zipfile.BadZipFile, RuntimeError) as exc:
+    except (OSError, ValueError, zipfile.BadZipFile, RuntimeError,
+            http.client.HTTPException) as exc:
         notify("LLMfit 선택 설치 실패 (기존 추천 기능 유지): " + str(exc))
         return False
     notify("LLMfit " + VERSION + " 설치 완료: " + str(exe))

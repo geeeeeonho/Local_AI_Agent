@@ -782,7 +782,10 @@ class SubtitleController:
         unsupported = [path.name for path in files if path.suffix.lower() not in speech.MEDIA]
         if unsupported:
             self.subtitle_say('Failed', '지원하지 않는 형식: ' + ', '.join(unsupported[:3]))
-            self._subtitle_files = [path for path in files if path.suffix.lower() in speech.MEDIA]
+            files = self._subtitle_files = [path for path in files if path.suffix.lower() in speech.MEDIA]
+            if not files:
+                self.update_subtitle_destination()
+                return
         if len(files) == 1:
             def done(info):
                 duration, audio = info

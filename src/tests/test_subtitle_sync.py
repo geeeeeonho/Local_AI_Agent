@@ -148,3 +148,20 @@ def test_a_moved_break_uses_the_real_word_times_when_they_are_known():
     assert fixed[0].text.replace('\n', ' ').endswith('history of Rome,')
     # 글자 수 비율이 아닌 실제 시각(앞 큐는 'Rome,' 끝 뒤, 0.5초 안의 틈은 깜박이지 않게 다음 큐 앞까지 잇는다)
     assert 14200 <= fixed[0].end <= 14600 and abs(fixed[1].start - 14600) <= 100
+
+
+FIRST, SECOND = '00:00:01,000 --> 00:00:01,900', '00:00:03,000 --> 00:00:03,900'
+
+
+@pytest.mark.parametrize('text, first', [
+    (f'1\n{FIRST}\n\nHello\n\n2\n{SECOND}\nBye\n', ('Hello',)),                 # 시간 줄 뒤 빈 줄
+    (f'1\n{FIRST}\nHello\n\nthere\n\n2\n{SECOND}\nBye\n', ('Hello', 'there')),   # 글 안의 빈 줄
+    (f'1\n{FIRST}\nHello\n2\n{SECOND}\nBye\n', ('Hello',)),                     # 큐 사이 빈 줄이 없음
+    (f'1\n{FIRST}\nHello\n\n2\n\n{SECOND}\nBye\n', ('Hello',)),                 # 번호 뒤 빈 줄
+    (f'1\n{FIRST}\n1945\n\n2\n{SECOND}\nBye\n', ('1945',)),                    # 숫자뿐인 글
+    (f'{FIRST}\nHello\n\n{SECOND}\nBye\n', ('Hello',)),                         # 번호가 없음
+    (f'1\n{FIRST}\n\n2\n{SECOND}\nBye\n', ()),                                 # 빈 큐
+])
+def test_an_untidy_srt_loses_no_text(text, first):
+    cues = parse(text)
+    assert [(cue.start, cue.end, cue.lines) for cue in cues] == [(1000, 1900, first), (3000, 3900, ('Bye',))]

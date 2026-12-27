@@ -378,3 +378,16 @@ def test_script_mode_without_a_script_asks_for_one(ui, tmp_path, fake_engine):
     w.start_subtitles(); pump(w)
     assert '대본 파일이나 폴더를 먼저 고르세요' in w.subtitle_status.get()
     assert not w.runner.busy('tools.subtitles') and not (tmp_path / 'scene.srt').exists()
+
+
+def test_a_file_that_is_not_media_is_not_called_ready(ui, tmp_path, fake_engine):
+    w, svc, _ = ui
+    svc.subtitles.engine = fake_engine
+    w.navigate('tools'); w.open_tool('subtitles')
+    pump(w, lambda: w.subtitle_model.get() != '', timeout=5)
+    note = tmp_path / 'note.pdf'
+    note.write_bytes(b'%PDF')
+    w.subtitle_path.set(str(note)); w.analyze_subtitle_input()
+    pump(w, lambda: not w.runner.busy('tools.subtitles.inspect'), timeout=5); pump(w)
+    assert '지원하지 않는 형식' in w.subtitle_status.get()
+    assert str(w.subtitle_start_button['state']) == 'disabled'
