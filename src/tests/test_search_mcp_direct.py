@@ -152,8 +152,8 @@ def test_a_page_cut_inside_a_character_keeps_its_encoding():
         assert search_mcp._decode_body(raw[:-cut], "text/html; charset=utf-8") == "서울의 날"
 
 
-def test_korean_messages_survive_a_non_utf8_console(tmp_path):
-    """Host mode starts the server without PYTHONUTF8; Korean Windows then means cp949."""
+def _ask_server(tmp_path, *lines, encoding):
+    """The answers of a real server process whose console uses ``encoding``."""
     import json
     import os
     import shutil
@@ -164,13 +164,27 @@ def test_korean_messages_survive_a_non_utf8_console(tmp_path):
     launcher = Path(search_mcp.__file__).parents[1]
     for source in ("agent/search_mcp.py", "agent/web_safety.py", "privacy_policy.py"):
         shutil.copy(launcher / source, tmp_path)
-    request = {"jsonrpc": "2.0", "id": 1, "method": "서울 날씨 ☀️"}
     env = {key: value for key, value in os.environ.items() if key != "PYTHONUTF8"}
     result = subprocess.run(
         [sys.executable, str(tmp_path / "search_mcp.py")],
-        input=(json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8"),
-        capture_output=True, env={**env, "PYTHONIOENCODING": "cp949"}, timeout=30)
+        input="".join(line + "\n" for line in lines).encode("utf-8"),
+        capture_output=True, env={**env, "PYTHONIOENCODING": encoding}, timeout=30)
     assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
-    answer = json.loads(result.stdout.decode("utf-8"))
+    return [json.loads(line) for line in result.stdout.decode("utf-8").splitlines()]
+
+
+def test_korean_messages_survive_a_non_utf8_console(tmp_path):
+    """Host mode starts the server without PYTHONUTF8; Korean Windows then means cp949."""
+    (answer,) = _ask_server(
+        tmp_path, '{"jsonrpc": "2.0", "id": 1, "method": "서울 날씨 ☀️"}', encoding="cp949")
     assert answer["id"] == 1
     assert "서울 날씨 ☀️" in answer["error"]["message"]
+
+
+def test_half_an_emoji_does_not_end_the_server(tmp_path):
+    first, second = _ask_server(
+        tmp_path,
+        r'{"jsonrpc": "2.0", "id": 1, "method": "맑음 \ud83d"}',
+        '{"jsonrpc": "2.0", "id": 2, "method": "next"}', encoding="utf-8")
+    assert "맑음 ?" in first["error"]["message"]
+    assert second["id"] == 2
