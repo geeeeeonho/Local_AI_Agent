@@ -96,6 +96,7 @@ class OpenInterpreterBackend:
         self._config: AgentConfig | None = None
         self._thread_id: str | None = None
         self._turn_id: str | None = None
+        self._finished_turn_id: str | None = None
         self._events: queue.Queue = queue.Queue(maxsize=10000)
         self._cleanup_registered = False
         self._trace: AgentTrace | None = None
@@ -303,6 +304,7 @@ class OpenInterpreterBackend:
             return False
         try:
             self._trace_record("turn_starting", {"input": message}, detailed=True)
+            self._finished_turn_id = None
             result = client.request(
                 TURN_START,
                 {
@@ -316,7 +318,10 @@ class OpenInterpreterBackend:
             if not turn_id:
                 self._trace_record("turn_start_failed", {"reason": "missing_turn_id"})
                 return False
-            self._turn_id = str(turn_id)
+            # A turn that fails at once can be reported finished by the UI poll
+            # before this thread sees the reply; it must not count as running.
+            if self._finished_turn_id != str(turn_id):
+                self._turn_id = str(turn_id)
             self._trace_record("turn_started", {"input": message}, detailed=True)
             return True
         except Exception as exc:
@@ -513,10 +518,16 @@ class OpenInterpreterBackend:
                 data=data,
             )
         if method == "turn/completed":
-            self._flush_stream_counts(current_turn_id)
-            self._trace_record("turn_completed", params, turn_id=current_turn_id, detailed=True)
-            self._turn_id = None
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+            finished = str(turn.get("id") or "") or current_turn_id
+            self._trace_record("turn_completed", params, turn_id=finished, detailed=True)
+            if current_turn_id and finished != current_turn_id:
+                # The late report of an interrupted turn. The next one is
+                # already running and must stay stoppable.
+                return None
+            self._flush_stream_counts(current_turn_id)
+            self._finished_turn_id = finished
+            self._turn_id = None
             if str(turn.get("status") or "").lower() == "failed":
                 detail = _error_text(turn.get("error"))
                 return AgentEvent(

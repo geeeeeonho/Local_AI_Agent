@@ -150,3 +150,27 @@ def test_a_page_cut_inside_a_character_keeps_its_encoding():
 
     for cut in (1, 2):
         assert search_mcp._decode_body(raw[:-cut], "text/html; charset=utf-8") == "서울의 날"
+
+
+def test_korean_messages_survive_a_non_utf8_console(tmp_path):
+    """Host mode starts the server without PYTHONUTF8; Korean Windows then means cp949."""
+    import json
+    import os
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    launcher = Path(search_mcp.__file__).parents[1]
+    for source in ("agent/search_mcp.py", "agent/web_safety.py", "privacy_policy.py"):
+        shutil.copy(launcher / source, tmp_path)
+    request = {"jsonrpc": "2.0", "id": 1, "method": "서울 날씨 ☀️"}
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONUTF8"}
+    result = subprocess.run(
+        [sys.executable, str(tmp_path / "search_mcp.py")],
+        input=(json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8"),
+        capture_output=True, env={**env, "PYTHONIOENCODING": "cp949"}, timeout=30)
+    assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+    answer = json.loads(result.stdout.decode("utf-8"))
+    assert answer["id"] == 1
+    assert "서울 날씨 ☀️" in answer["error"]["message"]

@@ -323,7 +323,8 @@ def start(env, log_path=None, with_tor=True, log=None, cancel_check=None) -> boo
         if tor_runtime is not None:
             try:
                 if not tor_runtime.start(
-                        env, log=lambda m: _log(log_path, "INFO", "Tor: " + str(m), log)):
+                        env, log=lambda m: _log(log_path, "INFO", "Tor: " + str(m), log),
+                        cancel_check=cancel_check):
                     _log(log_path, "WARN",
                          "Tor 미기동 (이미지 없음 등) — 검색이 실패할 수 있습니다. "
                          "docker pull %s 후 재시도" % getattr(tor_runtime, "TOR_IMAGE", "tor"), log)

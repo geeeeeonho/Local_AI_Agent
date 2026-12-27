@@ -701,3 +701,14 @@ def test_translation_choices_are_remembered(ui):
     w.translation_model.set('qwen3:8b');w.translation_language.set('English')
     pump(w,lambda:svc.settings.translation_preferences().get('model')=='qwen3:8b',timeout=4)
     assert svc.settings.translation_preferences()['target']=='English'
+
+
+def test_a_failing_error_message_does_not_stop_the_window(ui):
+    w,svc,backend=ui
+    def broken(*_):raise RuntimeError('cannot draw')
+    w.runner.submit('broken',lambda:1,broken,broken,mutate=False)
+    pump(w,lambda:not w.runner.busy('broken'))
+    seen=[]
+    w.runner.submit('next',lambda:2,seen.append,broken,mutate=False)
+    pump(w,lambda:bool(seen))
+    assert seen==[2]

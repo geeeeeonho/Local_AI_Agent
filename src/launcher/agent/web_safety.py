@@ -195,6 +195,36 @@ def open_direct_connection(target_ip: str, target_port: int, *, timeout: float) 
         raise
 
 
+def _address_order(value: str) -> tuple[int, int]:
+    """IPv4 first: the WARP route and many home lines carry no IPv6 at all."""
+    address = ipaddress.ip_address(value)
+    return address.version, int(address)
+
+
+def _connect_validated(validated: "ValidationResult", connect, timeout: float) -> socket.socket:
+    """Open the first reachable address among the ones validation approved.
+
+    Only the connection falls back, and only to literal IPs that were already
+    checked, so there is still no second DNS lookup. All attempts share one
+    ``timeout``: an unreachable network fails at once and leaves the rest.
+    """
+    deadline = time.monotonic() + timeout
+    failure: OSError | None = None
+    for target_ip in validated.addresses:
+        remaining = deadline - time.monotonic()
+        if failure is not None and remaining <= 0:
+            break
+        try:
+            sock = connect(target_ip, timeout if failure is None else remaining)
+        except OSError as exc:
+            failure = exc
+            continue
+        if failure is not None:
+            sock.settimeout(timeout)
+        return sock
+    raise failure or OSError("validated public target required")
+
+
 def open_socks5_connection(
     proxy_url: str,
     target_host: str,
@@ -362,7 +392,7 @@ def validate_outbound_url(
         scheme=normalized.scheme,
         hostname=host,
         port=port,
-        addresses=tuple(sorted(addresses)),
+        addresses=tuple(sorted(addresses, key=_address_order)),
     )
 
 
@@ -447,8 +477,11 @@ def direct_request(
     """Fetch a validated Direct target through its exact validated literal IP."""
     if not validated.ok or not validated.addresses:
         raise OSError("validated public target required")
-    target_ip = validated.addresses[0]
-    sock = open_direct_connection(target_ip, validated.port, timeout=timeout)
+    sock = _connect_validated(
+        validated,
+        lambda target_ip, limit: open_direct_connection(target_ip, validated.port, timeout=limit),
+        timeout,
+    )
     stream = sock
     try:
         if validated.scheme == "https":
@@ -477,13 +510,16 @@ def protected_request(
     if not proxy:
         raise OSError("protected proxy is unavailable")
 
-    target_ip = validated.addresses[0]
-    sock = open_socks5_connection(
-        proxy,
-        target_ip,
-        validated.port,
-        timeout=timeout,
-        target_is_literal=True,
+    sock = _connect_validated(
+        validated,
+        lambda target_ip, limit: open_socks5_connection(
+            proxy,
+            target_ip,
+            validated.port,
+            timeout=limit,
+            target_is_literal=True,
+        ),
+        timeout,
     )
     stream = sock
     try:

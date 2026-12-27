@@ -265,3 +265,53 @@ def test_a_slow_page_returns_what_arrived_in_time(monkeypatch):
     body = _served("text/html", b"x" * 1_000_000, max_bytes=1_000_000, timeout=25.0).body
 
     assert 0 < len(body) < 1_000_000
+
+
+V4, V6 = "93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"
+
+
+def _dual_stack():
+    validated = web_safety.validate_outbound_url(
+        "http://example.com/", network_mode="direct", resolver=FakeResolver({V6, V4, "8.8.8.8"}))
+    assert validated.ok
+    return validated
+
+
+def test_ipv4_is_tried_before_ipv6():
+    assert _dual_stack().addresses == ("8.8.8.8", V4, V6)
+
+
+@pytest.mark.parametrize("route", ["direct", "protected"])
+def test_an_unreachable_address_falls_back_to_the_next_validated_one(monkeypatch, route):
+    tried = []
+
+    def connect(ip):
+        tried.append(ip)
+        if ip == "8.8.8.8":
+            raise OSError("unreachable")
+        return FakeSocket()
+
+    monkeypatch.setattr(web_safety, "open_direct_connection", lambda ip, port, *, timeout: connect(ip))
+    monkeypatch.setattr(web_safety, "open_socks5_connection", lambda proxy, ip, port, **kwargs: connect(ip))
+    monkeypatch.setattr(web_safety.http.client, "HTTPResponse", FakeHTTPResponse)
+    if route == "direct":
+        response = web_safety.direct_request(_dual_stack(), timeout=3.0)
+    else:
+        response = web_safety.protected_request(_dual_stack(), proxy_url="socks5h://127.0.0.1:1080", timeout=3.0)
+    assert response.body == b"ok"
+    assert tried == ["8.8.8.8", V4]
+
+
+def test_fallback_shares_one_time_limit_and_reports_the_failure(monkeypatch):
+    clock, tried = [0.0], []
+
+    def connect(ip, port, *, timeout):
+        tried.append(ip)
+        clock[0] += timeout
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(web_safety.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(web_safety, "open_direct_connection", connect)
+    with pytest.raises(TimeoutError):
+        web_safety.direct_request(_dual_stack(), timeout=3.0)
+    assert tried == ["8.8.8.8"]

@@ -217,6 +217,7 @@ def test_running_warp_is_not_ready_when_http_bridge_cannot_be_prepared(monkeypat
     from launcher import warp_runtime
 
     monkeypatch.setattr(warp_runtime, "is_running", lambda: True)
+    monkeypatch.setattr(warp_runtime, "_wait_ready", lambda *args, **kwargs: True)
     monkeypatch.setattr(warp_runtime, "_ensure_bridge", lambda log_path=None, log=None: False)
 
     assert warp_runtime.start() is False
@@ -240,3 +241,40 @@ def test_fresh_warp_is_not_ready_when_http_bridge_start_fails(monkeypatch):
     monkeypatch.setattr(http_bridge, "start", lambda log=None: False)
 
     assert warp_runtime.start() is False
+
+
+def test_a_running_warp_that_never_answers_is_discarded_not_reported_ready(monkeypatch):
+    from launcher import warp_runtime
+
+    calls = []
+    monkeypatch.setattr(warp_runtime, "is_running", lambda: True)
+    monkeypatch.setattr(warp_runtime, "_wait_ready", lambda *args, **kwargs: False)
+    monkeypatch.setattr(warp_runtime, "_ensure_bridge", lambda *args, **kwargs: True)
+    monkeypatch.setattr(warp_runtime, "_register_exit_cleanup", lambda: None)
+    monkeypatch.setattr(warp_runtime, "_run", lambda args, **kwargs: calls.append(args))
+
+    assert warp_runtime.start(cancel_check=lambda: True) is False
+    assert calls == []      # a cancelled wait leaves the registration alone
+    assert warp_runtime.start() is False
+    assert calls == [["rm", "-f", warp_runtime.CONTAINER]]
+
+
+def test_a_running_tor_that_never_answers_is_recreated(monkeypatch):
+    from types import SimpleNamespace
+    from launcher import tor_runtime
+
+    answers, started, removed = [False, True], [], []
+    monkeypatch.setattr(tor_runtime, "_c", lambda name, default: "tor" if name == "NET_MODE" else default)
+    monkeypatch.setattr(tor_runtime, "is_running", lambda: True)
+    monkeypatch.setattr(tor_runtime, "_has_http_port", lambda: True)
+    monkeypatch.setattr(tor_runtime, "container_exists", lambda: False)
+    monkeypatch.setattr(tor_runtime, "image_exists", lambda: True)
+    monkeypatch.setattr(tor_runtime, "_write_torrc", lambda env: None)
+    monkeypatch.setattr(tor_runtime, "_wait_port", lambda **kwargs: answers.pop(0))
+    monkeypatch.setattr(tor_runtime, "_register_exit_cleanup", lambda: None)
+    monkeypatch.setattr(tor_runtime, "remove", lambda: removed.append(1))
+    monkeypatch.setattr(tor_runtime, "_run_container",
+                        lambda extra=None: started.append(1) or SimpleNamespace(returncode=0))
+
+    assert tor_runtime.start() is True
+    assert (removed, started) == ([1], [1])

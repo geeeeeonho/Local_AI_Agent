@@ -362,3 +362,23 @@ def test_without_a_protector_a_sealed_store_is_refused_not_set_aside(account):
         with pytest.raises(vault.VaultError):
             SessionStores(data).open('chat')
     assert (data / 'anythingllm.vault').is_file(), 'still openable with the real key'
+
+
+def test_small_and_large_reads_return_the_same_bytes(key, account):
+    root = account / 'user_data' / 'anythingllm'
+    root.mkdir(parents=True)
+    content = os.urandom(vault.FRAME_BYTES * 2 + 12345)
+    (root / 'big.bin').write_bytes(content)
+    store = vault.Store('chat', root)
+    assert store.seal_if_idle()
+
+    def read(size):
+        with open(store.archive, 'rb') as stream:
+            reader = vault._FrameReader(stream, key)
+            parts = []
+            while part := reader.read(size):
+                parts.append(part)
+            return b''.join(parts)
+
+    assert read(7001) == read(5_000_000)
+    assert content in read(7001)

@@ -2233,7 +2233,10 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
                 # also finishes every task and closes the window.
                 self.log('화면 표시 오류('+event.topic+'): '+str(exc),level='error')
         if self.closed:return
-        self.runner.drain()
+        try:self.runner.drain()
+        except Exception as exc:
+            # 오류 안내가 실패해도 이 순환은 이어져야 한다(다음 작업 완료·창 닫기를 맡는다).
+            self.log('작업 결과 표시 오류: '+str(exc),level='error')
         if self.closed:return
         if self.closing and self.runner.busy() and not self._shutdown_started:
             # Say what closing is waiting for, once per change, instead of a

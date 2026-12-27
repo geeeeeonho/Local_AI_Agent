@@ -273,6 +273,10 @@ def handle_request(message: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def main() -> int:
+    # MCP messages are UTF-8. Host mode starts this script with a reduced
+    # environment, where Korean Windows would otherwise read them as cp949.
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdout.reconfigure(encoding="utf-8")
     for line in sys.stdin:
         line = line.strip()
         if not line:

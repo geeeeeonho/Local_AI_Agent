@@ -197,3 +197,23 @@ def test_the_run_log_keeps_the_conversation_only_when_logging_is_on(monkeypatch,
     finally:
         root.destroy()
     assert lines == (['[user] > 질문', '[stdout] 답변', '[info] 끝'] if enabled else [])
+
+
+def test_the_file_list_shows_folders_first_and_stops_at_200(tmp_path):
+    from launcher.presenter.gui.chat_panel import ChatPanel
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip('Real Tk requires DISPLAY; run with Xvfb on Linux')
+    try:
+        for number in range(250):
+            (tmp_path / ('File%03d.txt' % number)).touch()
+        (tmp_path / 'zeta').mkdir()
+        (tmp_path / 'Alpha').mkdir()
+        panel = ChatPanel(root, workspace=tmp_path)
+        panel.refresh_files()
+        rows = panel._file_list.get(0, 'end')
+        assert rows[:3] == ('📁 Alpha', '📁 zeta', '📄 File000.txt')
+        assert len(rows) == 200
+    finally:
+        root.destroy()
