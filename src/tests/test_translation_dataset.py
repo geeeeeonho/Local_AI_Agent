@@ -4,7 +4,7 @@
 가짜 모델은 이전 보고서의 실수를 첫 답에서 저지르고(메타데이터 섞기, \\ → /, 토큰 누락, 화자 이름표,
 다른 언어 단어), 보이는 %1은 항상 %s로 바꾸며, 용어집에 없는 이름은 30% 확률로 다르게 옮긴다(리코 → 리스코).
 기준: 제어 코드·변수·식별자·라틴 토큰 손상 0, JSON 구조·비번역 필드 변경 0, 줄 수·LF·BOM 유지,
-오염 0, 같은 이름은 폴더 전체에서 한 가지 표기.
+오염 0, 용어집에 넣은 이름은 폴더 전체에서 한 가지 표기.
 """
 import json
 import random
@@ -124,16 +124,20 @@ class DatasetFolderTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
-        folder = Path(cls.tmp.name) / 'dataset'
+        cls.result, cls.pairs = cls.translate(Path(cls.tmp.name) / 'auto')
+
+    @staticmethod
+    def translate(work, **options):
+        """40번째 요청에서 Ollama가 멈춘 뒤 다시 실행해 끝낸 (결과, [(원문, 번역)…])."""
+        folder = work / 'dataset'
         shutil.copytree(DATASET, folder)
         model = CarelessModel(stop_at=40)
-        service = TranslationService(Inference(), lambda _: model, checkpoint_dir=Path(cls.tmp.name) / 'cp',
-                                     protector=None)
-        with _expect(RuntimeError):            # 40번째 요청에서 Ollama가 멈춘다
-            service.translate_folder(folder, model='m:1', keep_failed=True)
+        service = TranslationService(Inference(), lambda _: model, checkpoint_dir=work / 'cp', protector=None)
+        with _expect(RuntimeError):
+            service.translate_folder(folder, model='m:1', keep_failed=True, **options)
         model.stop_at = None
-        cls.result = service.translate_folder(folder, model='m:1', keep_failed=True)
-        cls.pairs = [(path, cls.result.output / path.relative_to(folder)) for path in sorted(folder.glob('0*/*'))]
+        result = service.translate_folder(folder, model='m:1', keep_failed=True, **options)
+        return result, [(path, result.output / path.relative_to(folder)) for path in sorted(folder.glob('0*/*'))]
 
     @classmethod
     def tearDownClass(cls):
@@ -170,9 +174,12 @@ class DatasetFolderTests(unittest.TestCase):
                 self.assertEqual(raw.count(b'\n'), source.read_bytes().count(b'\n'), source.name)
                 self.assertFalse(raw.startswith(b'\xef\xbb\xbf') or b'\r' in raw, source.name)
 
-    def test_names_use_one_form_across_the_folder(self):
-        text = '\n'.join(target.read_text(encoding='utf-8') for _, target in self.pairs)
+    def test_glossary_names_use_one_form_across_the_folder(self):
         names = {name for source, _ in self.pairs for name in NAME.findall(source.read_text(encoding='utf-8'))}
+        # 모델이 정한 용어는 참고로만 쓰인다. 사용자가 정한 이름은 재개한 뒤에도 모든 파일에서 같아야 한다.
+        _result, pairs = self.translate(Path(self.tmp.name) / 'glossary',
+                                        glossary={name: korean_name(name) for name in names})
+        text = '\n'.join(target.read_text(encoding='utf-8') for _, target in pairs)
         variants = {name: korean_name(name)[0] + '스' + korean_name(name)[1:] for name in names}
         # 다른 표기 안에 들어 있는 글자는 기본 표기로 세지 않는다('스이치'는 '스스이치'·'다스이치'의 일부).
         without_variants = re.sub('|'.join(map(re.escape, sorted(set(variants.values()), key=len, reverse=True))),

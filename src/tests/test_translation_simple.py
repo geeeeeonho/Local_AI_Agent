@@ -135,10 +135,14 @@ class JapaneseTests(unittest.TestCase):
 
     def test_user_glossary_is_enforced(self):
         wrong = Model(lambda items: json.dumps({'translations': ['사케가 돌아왔다.' for _ in items]}))
-        with self.assertRaisesRegex(ValueError, 'glossary'):
-            translate('佐伯が戻ってきた。\n', wrong, glossary='佐伯 = 사에키')
+        # 다시 물어도 지키지 않으면 번역문은 남기고 검토할 줄로 알린다.
+        kept = translate('佐伯が戻ってきた。\n', wrong, glossary='佐伯 = 사에키')
+        self.assertEqual(kept.review_lines, (1,))
+        self.assertIn('name/term', kept.audit[0][1])
         right = Model(lambda items: json.dumps({'translations': ['사에키가 돌아왔다.' for _ in items]}))
-        self.assertIn('사에키', translate('佐伯が戻ってきた。\n', right, glossary='佐伯 = 사에키').text)
+        done = translate('佐伯が戻ってきた。\n', right, glossary='佐伯 = 사에키')
+        self.assertIn('사에키', done.text)
+        self.assertEqual(done.review_lines, ())
 
 
 class ProgressTests(unittest.TestCase):

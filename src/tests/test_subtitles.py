@@ -1060,7 +1060,8 @@ def test_a_failed_auto_term_review_keeps_the_finished_translation(ui, tmp_path):
     pump(w, lambda: '준비됨' in w.translation_status.get(), timeout=5)
     w.start_translation()
     pump(w, lambda: '번역 완료' in w.translation_status.get(), timeout=10)
-    assert 'AI 용어 검토 실패(번역은 완료)' in w.translation_status.get()
+    # 묶음 하나의 검토가 실패해도 나머지는 계속하므로, 판정하지 못한 용어 수를 알린다.
+    assert '용어 1개 검토 필요' in w.translation_status.get()
     assert source.with_name('story.ko.txt').read_text(encoding='utf-8').count('사토') == 2
     assert not w.translation_terms_editor.applied
 
