@@ -167,6 +167,20 @@ def _wait_ready(timeout=BOOT_TIMEOUT, log_path=None, log=None, cancel_check=None
     return False
 
 
+def _ready_or_removed(log_path=None, log=None, cancel_check=None) -> bool:
+    """Wait for SOCKS5; discard a container that never answers.
+
+    Left running, it would be found by the next start and could only fail the
+    same way again. Removed, that start begins with a fresh registration.
+    """
+    if _wait_ready(log_path=log_path, log=log, cancel_check=cancel_check):
+        return True
+    if not _cancelled(cancel_check):
+        _run(["rm", "-f", CONTAINER], timeout=30)
+    _log(log_path, "WARN", "WARP SOCKS5 준비 실패 — 보호 모드를 시작하지 않습니다.", log)
+    return False
+
+
 def _cancelled(cancel_check) -> bool:
     if cancel_check is None:
         return False
@@ -234,8 +248,8 @@ def start(env=None, log_path=None, log=None, cancel_check=None) -> bool:
     _register_exit_cleanup()
 
     if is_running():
-        _log(log_path, "INFO", "WARP 컨테이너 이미 실행 중 — 브리지만 확인합니다.", log)
-        return _ensure_bridge(log_path, log)
+        _log(log_path, "INFO", "WARP 컨테이너 이미 실행 중 — 응답과 브리지를 확인합니다.", log)
+        return _ready_or_removed(log_path, log, cancel_check) and _ensure_bridge(log_path, log)
 
     if not image_exists():
         _log(log_path, "WARN", "WARP 이미지 없음(%s) — Setup / Repair 에서 받으세요." % IMAGE, log)
@@ -268,8 +282,7 @@ def start(env=None, log_path=None, log=None, cancel_check=None) -> bool:
             _log(log_path, "WARN", "WARP 기동 실패: " + detail, log)
             return False
 
-    if not _wait_ready(log_path=log_path, log=log, cancel_check=cancel_check):
-        _log(log_path, "WARN", "WARP SOCKS5 준비 실패 — 보호 모드를 시작하지 않습니다.", log)
+    if not _ready_or_removed(log_path, log, cancel_check):
         return False
 
     _log(log_path, "INFO", "WARP SOCKS5 준비됨 (%s:%d)" % (CONTAINER, PROXY_PORT), log)

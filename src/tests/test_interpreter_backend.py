@@ -228,3 +228,43 @@ def test_restart_reregisters_active_lifecycle_without_duplicate_global_cleanup(t
     assert registered == [backend, backend]
     assert unregistered == [backend]
     assert len(cleanups) == 1
+
+
+def _running_backend():
+    client = FakeClient([], {}, None)
+    client.start()
+    backend = OpenInterpreterBackend()
+    backend._client, backend._thread_id = client, "thread-new"
+    return backend, client
+
+
+def _completed(turn_id):
+    return {"method": "turn/completed", "params": {"turn": {"id": turn_id, "status": "interrupted"}}}
+
+
+def test_a_late_completion_of_an_interrupted_turn_leaves_the_next_one_running():
+    backend, client = _running_backend()
+    backend._turn_id = "turn-0"
+    assert backend.cancel()
+    assert backend.send("next")
+    client.messages.append(_completed("turn-0"))
+    assert backend.poll_events() == []
+    assert backend.cancel()     # still stoppable
+    client.messages.append(_completed("turn-1"))
+    assert len(backend.poll_events()) == 1
+
+
+def test_a_turn_finished_before_its_reply_is_seen_does_not_stay_busy():
+    backend, client = _running_backend()
+    request = client.request
+
+    def instant(method, params, timeout=10.0):
+        answer = request(method, params, timeout)
+        if method == "turn/start":
+            client.messages.append(_completed("turn-1"))
+            backend.poll_events()
+        return answer
+
+    client.request = instant
+    assert backend.send("first")
+    assert backend.send("second")

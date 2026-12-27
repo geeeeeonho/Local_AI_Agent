@@ -428,6 +428,7 @@ class _FrameReader(io.RawIOBase):
         self._id = None
         self._index = 0
         self._pending = b''
+        self._offset = 0        # 이미 넘겨준 만큼. 읽을 때마다 남은 조각을 복사하지 않는다
         self._done = False
         self.digest = hashlib.sha256()
         self.size = 0
@@ -460,7 +461,7 @@ class _FrameReader(io.RawIOBase):
         chunk = plain[_FRAME_HEADER.size:]
         self.digest.update(chunk)
         self.size += len(chunk)
-        self._pending += chunk
+        self._pending, self._offset = self._pending[self._offset:] + chunk, 0
         if flags & _FINAL:
             self._done = True
             if self._stream.read(1):
@@ -468,19 +469,17 @@ class _FrameReader(io.RawIOBase):
         return True
 
     def readinto(self, target):
-        while not self._pending and self._next():
+        while self._offset >= len(self._pending) and self._next():
             pass
-        if not self._pending:
-            return 0
-        count = min(len(target), len(self._pending))
-        target[:count] = self._pending[:count]
-        self._pending = self._pending[count:]
+        count = min(len(target), len(self._pending) - self._offset)
+        target[:count] = memoryview(self._pending)[self._offset:self._offset + count]
+        self._offset += count
         return count
 
     def drain(self):
+        self._pending, self._offset = b'', 0
         while self._next():
-            self._pending = b''
-        self._pending = b''
+            self._pending, self._offset = b'', 0
 
 
 def _entries(root: Path, exclude: Iterable[str]) -> list:

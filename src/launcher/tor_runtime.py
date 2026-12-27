@@ -130,6 +130,13 @@ def _wait_port(timeout=BOOT_TIMEOUT, log=None, cancel_check=None) -> bool:
     return False
 
 
+def _cancelled(cancel_check) -> bool:
+    try:
+        return bool(cancel_check and cancel_check())
+    except Exception:
+        return False
+
+
 def _write_torrc(env):
     if TOR_IMAGE == "dperson/torproxy":
         return None
@@ -245,11 +252,16 @@ def start(env=None, log=None, cancel_check=None) -> bool:
         return False
 
     if is_running():
-        if _has_http_port():
+        if not _has_http_port():
+            _p("실행 중이나 HTTP 8118 미게시 — 재생성합니다")
+        elif _wait_port(log=_p, cancel_check=cancel_check):
             _p("Tor 이미 실행 중 (%d, HTTP 8118 확인)" % TOR_HOST_PORT)
             _register_exit_cleanup()
             return True
-        _p("실행 중이나 HTTP 8118 미게시 — 재생성합니다")
+        elif _cancelled(cancel_check):
+            return False
+        else:
+            _p("실행 중이나 SOCKS5 응답 없음 — 재생성합니다")
         remove()
     if container_exists():
         _p("기존 %s 컨테이너 제거" % TOR_CONTAINER)
@@ -279,6 +291,8 @@ def start(env=None, log=None, cancel_check=None) -> bool:
     _p("Tor 기동 %s (포트 %d)" % ("완료" if ok else "타임아웃 — 포트 응답 없음", TOR_HOST_PORT))
     if ok:
         _register_exit_cleanup()
+    else:
+        remove()        # 응답 없는 컨테이너를 남기면 앱을 닫아도 정리되지 않는다
     return ok
 
 

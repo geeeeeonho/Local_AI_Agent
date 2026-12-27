@@ -6,6 +6,8 @@ the agent service/controller layer.
 """
 from __future__ import annotations
 
+import heapq
+import os
 import tkinter as tk
 from pathlib import Path
 from tkinter import scrolledtext, simpledialog
@@ -25,6 +27,13 @@ _LEVEL_COLORS = {
     "system": Theme.FG_DIM,
     "terminated": Theme.DANGER,
 }
+
+
+def _is_folder(entry: os.DirEntry) -> bool:
+    try:
+        return entry.is_dir()
+    except OSError:
+        return False        # 읽을 수 없는 바로 가기 하나 때문에 목록 전체를 잃지 않는다
 
 
 class ChatPanel:
@@ -448,10 +457,13 @@ class ChatPanel:
         if folder is None:
             return
         try:
-            entries = sorted(folder.iterdir(), key=lambda path: (not path.is_dir(), path.name.lower()))
-        except (OSError, PermissionError):
+            # scandir은 폴더 여부를 목록과 함께 받아, 파일마다 디스크를 다시 묻지 않는다.
+            with os.scandir(folder) as found:
+                entries = heapq.nsmallest(
+                    200, ((not _is_folder(entry), entry.name.lower(), entry.name) for entry in found))
+        except OSError:
             return
-        rows = [("📁 " if path.is_dir() else "📄 ") + path.name for path in entries[:200]]
+        rows = [("📄 " if is_file else "📁 ") + name for is_file, _key, name in entries]
         if rows == self._files:
             return      # 주기적으로 불리므로 그대로면 스크롤·선택을 건드리지 않는다
         self._files = rows
