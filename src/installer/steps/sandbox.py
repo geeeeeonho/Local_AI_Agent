@@ -133,7 +133,8 @@ def install(
     paths: Dict[str, Path],
     profile: Optional[SafetyProfile] = None,
     build_image: bool = True,
-):
+) -> bool:
+    """Prepare the sandbox image. True only when a current image is there."""
     utils.section(t("install.sandbox_section"))
 
     _check_docker()
@@ -146,7 +147,7 @@ def install(
                 if get_language() == "ko"
                 else f"{IMAGE_NAME} App Server {OPEN_INTERPRETER_VERSION} image already exists - skipping build")
         utils.ok(_msg)
-        return
+        return True
 
     df = paths["sandbox"] / "Dockerfile"
     df.write_text(DOCKERFILE, encoding="utf-8")
@@ -183,8 +184,10 @@ def install(
                 cmd, check=True,
                 creationflags=0x08000000 if os.name == "nt" else 0,
             )
-            utils.ok(t("install.image_build_ok"))
         except subprocess.CalledProcessError:
             utils.err(t("install.image_build_fail"))
-    else:
-        utils.info(t("install.image_skip"))
+            return False
+        utils.ok(t("install.image_build_ok"))
+        return True
+    utils.info(t("install.image_skip"))
+    return False

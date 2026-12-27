@@ -6,6 +6,7 @@ installed Ollama is never substituted for this broker.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
 import zipfile
@@ -326,6 +327,27 @@ def install(paths: Dict[str, Path]) -> Path:
     return _exe(paths)
 
 
+def _extract_portable(zip_path: Path, exe: Path) -> None:
+    """Unpack the archive so that ``exe`` appears only once everything else did.
+
+    The executable is what later runs take as proof of a finished install, so
+    an extraction cut short (full disk, closed window) must not leave it there.
+    """
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        members = zf.infolist()
+        zf.extractall(exe.parent, [item for item in members if item.filename != exe.name])
+        for item in members:
+            if item.filename != exe.name:
+                continue
+            partial = exe.with_name(exe.name + ".part")
+            try:
+                with zf.open(item) as source, open(partial, "wb") as output:
+                    shutil.copyfileobj(source, output)
+                os.replace(partial, exe)
+            finally:
+                partial.unlink(missing_ok=True)
+
+
 def install_portable(paths: Dict[str, Path]):
     exe = _exe(paths)
     if exe.exists():
@@ -336,9 +358,10 @@ def install_portable(paths: Dict[str, Path]):
     utils.download_with_progress(OLLAMA_ZIP_URL, zip_path, "Ollama Portable")
 
     utils.info(t("install.ollama_extracting"))
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        zf.extractall(paths["ollama"])
-    zip_path.unlink()
+    try:
+        _extract_portable(zip_path, exe)
+    finally:
+        zip_path.unlink(missing_ok=True)
 
     if not exe.exists():
         utils.err(f"ollama.exe not found: {exe}")

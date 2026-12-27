@@ -44,3 +44,22 @@ def test_runtime_image_detection_fails_closed_on_docker_error(monkeypatch):
 
     monkeypatch.setattr(sandbox.subprocess, "run", fail)
     assert sandbox._image_has_current_runtime(sandbox.IMAGE_NAME) is False
+
+
+def _install(monkeypatch, tmp_path, **kwargs):
+    monkeypatch.setattr(sandbox, "_check_docker", lambda: None)
+    monkeypatch.setattr(sandbox, "_image_has_current_runtime", lambda _image: False)
+    return sandbox.install({"sandbox": tmp_path, "workspace": tmp_path}, **kwargs)
+
+
+def test_a_failed_image_build_is_not_reported_as_ready(monkeypatch, tmp_path):
+    def fail(command, **_kwargs):
+        raise sandbox.subprocess.CalledProcessError(1, command)
+    monkeypatch.setattr(sandbox.subprocess, "run", fail)
+    assert _install(monkeypatch, tmp_path) is False
+
+
+def test_only_a_built_image_is_ready(monkeypatch, tmp_path):
+    monkeypatch.setattr(sandbox.subprocess, "run", lambda *_a, **_k: None)
+    assert _install(monkeypatch, tmp_path) is True
+    assert _install(monkeypatch, tmp_path, build_image=False) is False

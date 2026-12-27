@@ -149,3 +149,24 @@ def test_unreachable_server_reports_unknown_not_disagreement(tmp_path, monkeypat
 
     monkeypatch.setattr(module.urllib.request, "urlopen", refuse)
     assert svc.store_agrees() is None
+
+
+def test_status_check_looks_up_the_executable_once(monkeypatch, tmp_path):
+    """Every lookup starts a PowerShell, and the desktop checks every minute."""
+    svc = _service(tmp_path)
+    looked = []
+    running_as(monkeypatch, svc, svc.exe)
+    monkeypatch.setattr(svc, "_process_executable", lambda pid: looked.append(pid) or svc.exe)
+    monkeypatch.setattr(svc, "_managed_store_usable", lambda: True)
+    assert svc.is_managed_running() is True
+    assert looked == [4242]
+
+
+def test_a_program_that_does_not_speak_http_is_not_a_running_ollama(monkeypatch):
+    import http.client
+    from launcher.services import ollama
+
+    def garbage(*_args, **_kwargs):
+        raise http.client.BadStatusLine("garbage")
+    monkeypatch.setattr(ollama.urllib.request, "urlopen", garbage)
+    assert OllamaService.is_running() is False

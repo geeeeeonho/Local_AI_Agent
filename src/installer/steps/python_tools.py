@@ -1,6 +1,7 @@
 """python_tools — AnythingLLM / managed Open Interpreter 설치."""
 from __future__ import annotations
 
+import http.client
 import os
 import re
 import subprocess
@@ -289,7 +290,7 @@ def install_open_interpreter(
             if result.returncode != 0:
                 utils.err(f"Open Interpreter standalone install failed: rc={result.returncode}")
                 return False
-    except (OSError, urllib.error.URLError, subprocess.SubprocessError) as exc:
+    except (OSError, http.client.HTTPException, subprocess.SubprocessError) as exc:
         utils.err(f"Open Interpreter standalone install failed: {exc}")
         return False
 

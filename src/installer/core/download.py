@@ -7,6 +7,10 @@ from pathlib import Path
 
 from .console import info, ok
 
+#: Longest silence tolerated on the connection, not a limit on the whole file.
+STALL_TIMEOUT = 60
+_CHUNK = 256 * 1024
+
 
 def download_with_progress(url: str, dest: Path, label: str = ""):
     """진행률 표시 다운로드 (stdlib only).
@@ -24,10 +28,10 @@ def download_with_progress(url: str, dest: Path, label: str = ""):
         interactive = False
     last_bucket = {"value": -1}
 
-    def report(blocknum, blocksize, totalsize):
+    def report(received, totalsize):
         if stream is None or totalsize <= 0:
             return
-        d = min(blocknum * blocksize, totalsize)
+        d = min(received, totalsize)
         pct = min(100, d * 100 / totalsize)
         mb_n = d / (1024 ** 2)
         mb_t = totalsize / (1024 ** 2)
@@ -39,8 +43,8 @@ def download_with_progress(url: str, dest: Path, label: str = ""):
             )
         else:
             # A GUI installer reads this pipe line-by-line. Throttle to one
-            # update per percent instead of turning every urlretrieve block
-            # callback into a queued UI event.
+            # update per percent instead of turning every received block
+            # into a queued UI event.
             bucket = int(pct)
             if bucket == last_bucket["value"] and pct < 100:
                 return
@@ -52,9 +56,17 @@ def download_with_progress(url: str, dest: Path, label: str = ""):
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     try:
-        urllib.request.urlretrieve(
-            url, dest, reporthook=report if stream is not None else None
-        )
+        with urllib.request.urlopen(url, timeout=STALL_TIMEOUT) as response:
+            total = int(response.headers.get("Content-Length") or 0)
+            received = 0
+            with open(dest, "wb") as output:
+                while block := response.read(_CHUNK):
+                    output.write(block)
+                    received += len(block)
+                    report(received, total)
+        # A dropped connection ends the body early without raising.
+        if total and received != total:
+            raise OSError(f"연결이 끊겨 {received}/{total}바이트만 받았습니다")
         if stream is not None:
             stream.write("\n")
         ok(f"완료 ({dest.stat().st_size / (1024 ** 2):.1f} MB)")

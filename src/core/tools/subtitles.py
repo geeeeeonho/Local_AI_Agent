@@ -725,10 +725,38 @@ def _unescape(line):
     return line.replace('&lt;', '<').replace('&gt;', '>').replace('&nbsp;', ' ').replace('&amp;', '&')
 
 
+def _parse_srt(text):
+    """SRT: 큐의 글은 다음 시간 줄 앞까지다. 글 안의 빈 줄이나 큐 사이에 빠진 빈 줄로 글을 잃지 않는다."""
+    lines = text.split('\n')
+    times = [(index, match) for index, line in enumerate(lines) if (match := _CUE_TIME.match(line))]
+    cues = []
+    for (index, match), (following, _match) in zip(times, times[1:] + [(len(lines), None)]):
+        body = lines[index + 1:following]
+        if following < len(lines):
+            _drop_identifier(body)
+        cues.append(Cue(_ms(*match.groups()[:4]), _ms(*match.groups()[4:]),
+                        tuple(line.rstrip() for line in body if line.strip())))
+    return cues
+
+
+def _drop_identifier(body):
+    """다음 시간 줄 앞에 붙은 그 큐의 번호(식별자)를 글에서 뺀다."""
+    attached = bool(body) and bool(body[-1].strip())
+    while body and not body[-1].strip():
+        body.pop()
+    if not body:
+        return
+    alone = len(body) > 1 and not body[-2].strip()          # 빈 줄로 앞 글과 나뉜 줄
+    if (attached or alone) if body[-1].strip().isdigit() else (attached and alone):
+        body.pop()
+
+
 def parse(text):
     """SRT·WebVTT 글을 큐 목록으로 읽는다(번호·식별자·NOTE·STYLE 블록은 건너뜀)."""
     text = text.lstrip('﻿').replace('\r\n', '\n').replace('\r', '\n')
     vtt = text.lstrip().startswith('WEBVTT')
+    if not vtt:
+        return _parse_srt(text)
     cues = []
     for block in re.split(r'\n\s*\n', text):
         lines = [line for line in block.split('\n')]
@@ -737,16 +765,14 @@ def parse(text):
         if not lines:
             continue
         head = lines[0].strip()
-        if vtt and (head.startswith('WEBVTT') or head.split(' ', 1)[0] in ('NOTE', 'STYLE', 'REGION')):
+        if (head.startswith('WEBVTT') or head.split(' ', 1)[0] in ('NOTE', 'STYLE', 'REGION')):
             continue
         timing = next((i for i, line in enumerate(lines[:3]) if _CUE_TIME.match(line)), None)
         if timing is None:
             continue
         match = _CUE_TIME.match(lines[timing])
         start, end = _ms(*match.groups()[:4]), _ms(*match.groups()[4:])
-        body = [line.rstrip() for line in lines[timing + 1:] if line.strip()]
-        if vtt:
-            body = [_unescape(line) for line in body]
+        body = [_unescape(line.rstrip()) for line in lines[timing + 1:] if line.strip()]
         cues.append(Cue(start, end, tuple(body)))
     return cues
 
