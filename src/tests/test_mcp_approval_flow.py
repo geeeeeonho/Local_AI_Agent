@@ -1,8 +1,8 @@
 from pathlib import Path
 
+from launcher.actions.agent_chat import _approval_description
 from launcher.agent.events import AgentEventType
 from launcher.agent.interpreter_backend import OpenInterpreterBackend
-from launcher.actions.agent_chat import _approval_description
 from launcher.presenter.gui.presenter import TkPresenter
 
 
