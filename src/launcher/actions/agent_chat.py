@@ -324,18 +324,14 @@ def _launch_panel(
         try:
             data = dict(event.data or {})
             kind = str(data.get("kind") or "")
-            if kind == "mcp_tool_call" or (
-                kind == "command" and data.get("networkApprovalContext")
-            ):
+            if kind == "mcp_tool_call":
                 confirm = getattr(p, "confirm_outbound_transfer", None)
                 if not callable(confirm):
                     return False
-                label = (
-                    "외부 MCP 전송 승인"
-                    if kind == "mcp_tool_call"
-                    else "외부 네트워크 명령 승인"
-                )
-                return bool(confirm(label, _approval_description(event, workspace)))
+                return bool(confirm(
+                    "외부 MCP 전송 승인",
+                    _approval_description(event, workspace),
+                ))
             return bool(
                 p.confirm_during_session(
                     label="Open Interpreter 작업 승인",
