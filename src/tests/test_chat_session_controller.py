@@ -4,6 +4,9 @@ from pathlib import Path
 class FakeService:
     def __init__(self):
         self.resumed = []
+        self.mcp_approvals = []
+        self.permission_denials = []
+        self.approvals = []
         self._session = "thread-current"
 
     def session_id(self):
@@ -12,6 +15,18 @@ class FakeService:
     def resume(self, session_id):
         self.resumed.append(session_id)
         self._session = session_id
+        return True
+
+    def resolve_mcp_tool_approval(self, request_id, accepted, question_id=None):
+        self.mcp_approvals.append((request_id, accepted, question_id))
+        return True
+
+    def deny_permission_request(self, request_id):
+        self.permission_denials.append(request_id)
+        return True
+
+    def approve(self, request_id, decision):
+        self.approvals.append((request_id, decision))
         return True
 
 
@@ -100,3 +115,62 @@ def test_chat_panel_resumes_native_thread_ids_instead_of_legacy_session_files():
     assert "_session_files" not in source
     assert "askstring" in source
     assert '"/resume " + thread_id' in source
+
+
+
+def test_mcp_tool_approval_uses_gui_decider_and_is_one_shot():
+    from launcher.agent.events import AgentEvent, AgentEventType
+
+    controller, service, posts = _controller(approval_decider=lambda event: True)
+    event = AgentEvent(
+        AgentEventType.APPROVAL_REQUIRED,
+        "Allow local_search to run search?",
+        "approval",
+        request_id="mcp-request-1",
+        data={"kind": "mcp_tool_call", "question_id": None},
+    )
+
+    controller._handle_approval(event)
+
+    assert service.mcp_approvals == [("mcp-request-1", True, None)]
+    assert posts[-1] == ("system", "외부 도구 호출 1회 승인")
+
+
+def test_permission_escalation_is_denied_without_user_grant():
+    from launcher.agent.events import AgentEvent, AgentEventType
+
+    asked = []
+    controller, service, posts = _controller(
+        approval_decider=lambda event: asked.append(event) or True,
+    )
+    event = AgentEvent(
+        AgentEventType.APPROVAL_REQUIRED,
+        "Network permission requested",
+        "approval",
+        request_id="permission-1",
+        data={"kind": "permission_escalation", "permissions": {"network": {"enabled": True}}},
+    )
+
+    controller._handle_approval(event)
+
+    assert asked == []
+    assert service.permission_denials == ["permission-1"]
+    assert posts[-1][0] == "warn"
+
+
+def test_unsupported_mcp_elicitation_is_declined():
+    from launcher.agent.events import AgentEvent, AgentEventType
+
+    controller, service, posts = _controller()
+    event = AgentEvent(
+        AgentEventType.APPROVAL_REQUIRED,
+        "Unsupported form",
+        "approval",
+        request_id="mcp-form-1",
+        data={"kind": "unsupported_mcp_elicitation"},
+    )
+
+    controller._handle_approval(event)
+
+    assert service.mcp_approvals == [("mcp-form-1", False, None)]
+    assert posts[-1] == ("warn", "지원되지 않는 MCP 입력 요청을 안전을 위해 거절했습니다.")
