@@ -7,6 +7,7 @@ slash/event routing stays in ``chat_session_controller``.
 """
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import subprocess
@@ -178,13 +179,43 @@ def _match_installed_model(tag: str, p: Presenter) -> str | None:
 def _approval_description(event, workspace: Path) -> str:
     data = dict(event.data or {})
     reason = data.get("reason") or event.content or "승인이 필요합니다."
-    if data.get("kind") == "command":
+    kind = data.get("kind")
+    if kind == "mcp_tool_call":
+        meta = data.get("_meta") if isinstance(data.get("_meta"), dict) else {}
+        server = str(data.get("serverName") or "(서버 정보 없음)")
+        title = str(meta.get("tool_title") or meta.get("tool_name") or "MCP 도구")
+        description = str(meta.get("tool_description") or "")
+        tool_params = meta.get("tool_params")
+        if tool_params is None:
+            tool_params = meta.get("tool_params_display")
+        if tool_params is None:
+            tool_params = {
+                key: value for key, value in data.items()
+                if key not in {"kind", "response_method", "question_id"}
+            }
+        try:
+            payload = json.dumps(tool_params, ensure_ascii=False, indent=2, sort_keys=True)
+        except (TypeError, ValueError):
+            payload = str(tool_params)
+        return (
+            "외부 MCP 도구 호출 승인 요청\n\n"
+            f"서버: {server}\n도구: {title}\n"
+            + (f"도구 설명: {description}\n" if description else "")
+            + f"사유: {reason}\n\n실제 전달 인자:\n{payload}"
+        )
+    if kind == "command":
         command = data.get("command") or "(명령 정보 없음)"
         cwd = data.get("cwd") or str(workspace)
-        return "명령 실행 승인 요청\n\n명령: %s\n작업 폴더: %s\n사유: %s" % (
+        network = data.get("networkApprovalContext")
+        network_text = (
+            "\n외부 네트워크 권한: " + json.dumps(network, ensure_ascii=False, sort_keys=True)
+            if network else ""
+        )
+        return "명령 실행 승인 요청\n\n명령: %s\n작업 폴더: %s\n사유: %s%s" % (
             command,
             cwd,
             reason,
+            network_text,
         )
     changes = data.get("changes") or data.get("item") or "파일 변경"
     return "파일 변경 승인 요청\n\n변경: %s\n사유: %s" % (
@@ -291,6 +322,20 @@ def _launch_panel(
 
     def approve(event) -> bool:
         try:
+            data = dict(event.data or {})
+            kind = str(data.get("kind") or "")
+            if kind == "mcp_tool_call" or (
+                kind == "command" and data.get("networkApprovalContext")
+            ):
+                confirm = getattr(p, "confirm_outbound_transfer", None)
+                if not callable(confirm):
+                    return False
+                label = (
+                    "외부 MCP 전송 승인"
+                    if kind == "mcp_tool_call"
+                    else "외부 네트워크 명령 승인"
+                )
+                return bool(confirm(label, _approval_description(event, workspace)))
             return bool(
                 p.confirm_during_session(
                     label="Open Interpreter 작업 승인",
