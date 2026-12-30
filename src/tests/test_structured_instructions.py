@@ -156,3 +156,14 @@ def test_privacy_instructions_allow_user_requested_project_exports_without_weake
     assert "사용자가 요청하더라도 전송하지 말고" in text
     assert "명시적인 확인을 받은 뒤에만 진행" in text
     assert "요청의 대상·범위·수신자가 모호하면 전송 전에 질문" in text
+
+
+
+def test_every_active_profile_uses_the_same_scoped_privacy_policy():
+    for profile in profiles.PROFILES:
+        text = build_structured_instructions(profile.system_message, sandbox=False)
+        assert "개인정보, 로컬 파일 내용이나 식별 가능한 로컬 경로를 외부로 전송하지 마세요" not in text
+        assert "인증 쿠키·세션, 개인 키, 복구 코드 등 인증 비밀은 외부로 전송하지 마세요" in text
+        assert "사용자가 특정 파일·내용을" in text
+        assert "일반적인 프로젝트 코드·문서·파일명·로컬 경로 자체를 비밀정보로 간주하지 마십시오" in text
+        assert "명시적인 확인을 받은 뒤에만 진행" in text
