@@ -690,7 +690,7 @@ class TkPresenter(Presenter):
             )
         selected = self._show_checkbox_panel(
             title=label,
-            subtitle="실제 전달 인자를 확인하세요. 파일 경로 인자는 도구가 파일 내용을 읽어 전송할 수 있습니다. 승인하지 않으면 전송하지 않습니다.",
+            subtitle="서버·도구·실제 인자를 확인하세요. 서버 주소가 표시되지 않으면 MCP 설정에서 확인하세요. 파일 경로 인자는 도구가 파일 내용을 읽어 전송할 수 있습니다. 승인하지 않으면 전송하지 않습니다.",
             options=[
                 Option(
                     id="approve_once",
