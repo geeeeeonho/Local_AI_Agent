@@ -146,24 +146,23 @@ def test_host_backend_applies_addendum_and_permission_profile(tmp_path, monkeypa
 
 
 
-def test_privacy_instructions_allow_user_requested_project_exports_without_weakening_secret_rules():
-    text = build_structured_instructions("agent", sandbox=False)
-    assert "명시적으로 요청한 경우" in text
-    assert "일괄 거부하지 마십시오" in text
-    assert "일반적인 프로젝트 코드·문서" in text
-    assert "비밀정보로 간주하지 마십시오" in text
-    assert "비밀번호, API 키·토큰" in text
-    assert "사용자가 요청하더라도 전송하지 말고" in text
-    assert "명시적인 확인을 받은 뒤에만 진행" in text
-    assert "요청의 대상·범위·수신자가 모호하면 전송 전에 질문" in text
+def test_privacy_instructions_require_per_transfer_confirmation():
+    for sandbox in (False, True):
+        text = build_structured_instructions("agent", sandbox=sandbox)
+        assert "기본적으로 금지합니다" in text
+        assert "전송을 요청했다는 사실만으로 최종 승인을 받은 것으로" in text
+        assert "해당 전송 1건에 대한 별도의 명시적 확인" in text
+        assert "포괄적·세션 전체 승인은 인정하지 않습니다" in text
+        assert "확인을 받지 못했거나 거절·취소·응답 불명확 상태이면 전송하지 마십시오" in text
+        assert "단순히 공개 페이지를 조회하거나 로컬에서 파일을 읽고 수정하는 작업에는" in text
+        assert "사용자 확인 여부와 관계없이 외부로 전송하지 마십시오" in text
 
 
 
 def test_every_active_profile_uses_the_same_scoped_privacy_policy():
     for profile in profiles.PROFILES:
         text = build_structured_instructions(profile.system_message, sandbox=False)
-        assert "개인정보, 로컬 파일 내용이나 식별 가능한 로컬 경로를 외부로 전송하지 마세요" not in text
-        assert "인증 쿠키·세션, 개인 키, 복구 코드 등 인증 비밀은 외부로 전송하지 마세요" in text
-        assert "사용자가 특정 파일·내용을" in text
-        assert "일반적인 프로젝트 코드·문서·파일명·로컬 경로 자체를 비밀정보로 간주하지 마십시오" in text
-        assert "명시적인 확인을 받은 뒤에만 진행" in text
+        assert "로컬 파일 내용과 개인정보는 인터넷·외부 서비스로 기본 전송 금지입니다" in text
+        assert "사용자의 전송 요청만으로 승인된 것으로 간주하지 말고" in text
+        assert "해당 전송 1건에 대한 별도 명시적 확인" in text
+        assert "인증 비밀은 사용자 확인 여부와 관계없이 외부로 전송하지 마세요" in text
