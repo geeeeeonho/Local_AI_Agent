@@ -202,6 +202,18 @@ class NativeOpenInterpreterBackend(OpenInterpreterBackend):
             return False
         return super().approve(request_id, decision)
 
+    def resolve_mcp_tool_approval(
+        self, request_id: int | str, accepted: bool, question_id: str | None = None,
+    ) -> bool:
+        if self._host_policy_quarantined:
+            return False
+        return super().resolve_mcp_tool_approval(request_id, accepted, question_id)
+
+    def deny_permission_request(self, request_id: int | str) -> bool:
+        if self._host_policy_quarantined:
+            return False
+        return super().deny_permission_request(request_id)
+
     def cancel(self) -> bool:
         if self._host_policy_quarantined:
             return False
