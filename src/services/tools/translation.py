@@ -203,18 +203,17 @@ LABEL = re.compile(r'^\s*(?:translation|translated text|output|answer|번역(?:�
 # 일반적인 거절 문장("I can't help you")은 인물 대사일 수 있으므로 거절로 분류하지 않는다.
 # AI 자기소개나 콘텐츠/안전 정책을 명시한, 번역문 바깥의 메타 응답만 높은 확신도로 감지한다.
 REFUSAL = re.compile(
-    r"\b(?:as an AI(?: language)? model|as a language model|"
-    r"I(?:'m| am) an? AI(?: language)? model)\b"
-    r"|\b(?:content polic(?:y|ies)|safety polic(?:y|ies)|safety guidelines|usage polic(?:y|ies)|"
+    r"\\b(?:as an AI(?: language)? model|as a language model|"
+    r"I(?:'m| am) an? AI(?: language)? model)\\b"
+    r"|\\b(?:content polic(?:y|ies)|safety polic(?:y|ies)|safety guidelines|usage polic(?:y|ies)|"
     r"policy restrictions|violates? (?:the )?(?:content|safety|usage) polic(?:y|ies)|"
-    r"against (?:the )?(?:content|safety) polic(?:y|ies))\b"
-    r"|(?:AI로서|인공지능으로서|AI(?: 언어)? 모델(?:로서|이므로|이기 때문에)|"
-    r"인공지능(?: 언어)? 모델(?:로서|이므로|이기 때문에)|콘텐츠 정책|컨텐츠 정책|안전 정책|안전 지침|"
-    r"정책(?:에|을) 위반|정책상.{0,30}(?:도와|지원|제공|응답)(?:드릴|할)? 수 없)"
-    r"|(?:AIとして|AI言語モデルとして|人工知能モデルとして|コンテンツポリシー|安全ポリシー|"
-    r"安全ガイドライン|ポリシーに違反|利用規約に違反)"
-    r"|(?:作为(?:一个)?AI(?:语言模型)?|作为人工智能(?:语言)?模型|内容政策|安全政策|安全准则|"
-    r"违反.{0,8}(?:政策|准则))",
+    r"against (?:the )?(?:content|safety) polic(?:y|ies))\\b"
+    r"|\\bI(?:'m| am) (?:unable|not able) to translate\\b"
+    r"|\\bI (?:cannot|can't|won't) translate\\b"
+    r"|\\bI (?:cannot|can't|am unable to) provide (?:a )?translation\\b"
+    r"|(?:번역(?:문|본)?(?:을|은|는)?\\s*(?:해 드릴|할|제공할)?\\s*수 없(?:습니다|어요|다)|번역(?:할|하는 것이) 불가능)"
+    r"|(?:翻訳(?:することは|は|を)?できません|翻訳できない|翻訳不可能)"
+    r"|(?:无法翻译|不能翻译|无法提供翻译|不能提供翻译|無法翻譯|不能翻譯|無法提供翻譯)",
     re.I | re.S)
 # 원문에 없는 설명·역주·메모
 ADDED_NOTE = re.compile(
