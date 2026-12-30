@@ -184,6 +184,7 @@ class CheckboxPanel(_BasePanel):
                     padx=14,
                     pady=2,
                 ).pack(fill="x")
+
         def wheel(event):
             delta = getattr(event, "delta", 0)
             if not delta:
