@@ -21,7 +21,7 @@ from pathlib import Path
 from tkinter import filedialog
 from typing import Callable, Dict, List, Optional, Set
 
-from ..base import MenuItem, Option, Presenter
+from ..base import MenuItem, Option, Presenter, RISK_SAFE
 from .dialogs import prompt_text as _prompt_text_dialog
 from .panels import CheckboxPanel, HomePanel, LogPanel
 from .window import MainWindow
@@ -572,6 +572,22 @@ class TkPresenter(Presenter):
         extra_lines: Optional[List[str]] = None,
         override_defaults: Optional[Set[str]] = None,
     ) -> Optional[Set[str]]:
+        return self._show_checkbox_panel(
+            title, subtitle, options, extra_lines, override_defaults,
+        )
+
+    def _show_checkbox_panel(
+        self,
+        title: str,
+        subtitle: str,
+        options: List[Option],
+        extra_lines: Optional[List[str]] = None,
+        override_defaults: Optional[Set[str]] = None,
+        *,
+        keep_current: bool = False,
+        require_selection: bool = False,
+        run_label: str = "▶ 실행",
+    ) -> Optional[Set[str]]:
         if not options:
             return set()
         if self._action_cancel.is_set():
@@ -581,7 +597,26 @@ class TkPresenter(Presenter):
 
         result_holder = {"value": None}
         done_event = threading.Event()
-        ready_var_holder: dict = {"var": None}
+        ready_var_holder: dict = {"var": None, "panel": None}
+
+        def _present(on_done):
+            build = lambda parent: CheckboxPanel(
+                parent,
+                title=title,
+                subtitle=subtitle,
+                options=options,
+                extra_lines=extra_lines,
+                override_defaults=override_defaults,
+                on_done=on_done,
+                parent_window=self._window.root,
+                require_selection=require_selection,
+                run_label=run_label,
+            )
+            return self._window.host.cover(build) if keep_current else self._window.host.replace(build)
+
+        def _restore(panel):
+            if keep_current and panel is not None:
+                self._window.host.uncover(panel)
 
         def _setup():
             ready_var = tk.BooleanVar(value=False)
@@ -593,18 +628,12 @@ class TkPresenter(Presenter):
                 ready_var.set(True)
                 done_event.set()
 
-            self._window.host.replace(
-                lambda parent: CheckboxPanel(
-                    parent, title=title, subtitle=subtitle,
-                    options=options, extra_lines=extra_lines,
-                    override_defaults=override_defaults,
-                    on_done=on_done,
-                    parent_window=self._window.root,
-                )
-            )
-            # cancel 시에도 깨우기 위해 ready_var 의 trace 등록
+            ready_var_holder["panel"] = _present(on_done)
+
             def _on_set(*_a):
                 done_event.set()
+                _restore(ready_var_holder["panel"])
+
             ready_var.trace_add("write", _on_set)
 
         if threading.current_thread() is threading.main_thread():
@@ -615,19 +644,12 @@ class TkPresenter(Presenter):
                 result_holder["value"] = selected
                 ready_var.set(True)
 
-            self._window.host.replace(
-                lambda parent: CheckboxPanel(
-                    parent, title=title, subtitle=subtitle,
-                    options=options, extra_lines=extra_lines,
-                    override_defaults=override_defaults,
-                    on_done=on_done,
-                    parent_window=self._window.root,
-                )
-            )
+            panel = _present(on_done)
             try:
                 self._window.root.wait_variable(ready_var)
             finally:
                 self._unregister_wait(ready_var)
+                _restore(panel)
             if self._action_cancel.is_set():
                 raise _ActionCancelled()
             return result_holder["value"]
@@ -639,6 +661,42 @@ class TkPresenter(Presenter):
             if self._action_cancel.is_set():
                 raise _ActionCancelled()
             return result_holder["value"]
+
+    def confirm_outbound_transfer(self, label: str, description: str) -> bool:
+        """Require a fresh, explicit GUI checkbox for exactly one outbound action."""
+        import textwrap
+
+        detail_lines = []
+        for line in str(description or "").splitlines():
+            if not line:
+                detail_lines.append("")
+                continue
+            detail_lines.extend(
+                textwrap.wrap(
+                    line,
+                    width=96,
+                    break_long_words=True,
+                    break_on_hyphens=False,
+                ) or [""]
+            )
+        selected = self._show_checkbox_panel(
+            title=label,
+            subtitle="외부로 전달될 실제 요청 내용을 확인하세요. 승인하지 않으면 전송하지 않습니다.",
+            options=[
+                Option(
+                    id="approve_once",
+                    label="전달 대상과 내용을 확인했고, 이번 요청 1건만 승인합니다.",
+                    default=False,
+                    risk=RISK_SAFE,
+                    description="다음 외부 요청에는 다시 확인이 필요합니다. 세션 전체 승인은 적용되지 않습니다.",
+                )
+            ],
+            extra_lines=detail_lines,
+            keep_current=True,
+            require_selection=True,
+            run_label="이번 요청 승인",
+        )
+        return bool(selected and "approve_once" in selected)
 
     def confirm_dangerous(
         self, label: str, description: str, risk: int,
