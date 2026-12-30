@@ -6,6 +6,8 @@ routing. UI construction stays in ``launcher.actions.agent_chat``.
 """
 from __future__ import annotations
 
+import json
+
 from dataclasses import replace
 from typing import Callable
 
@@ -279,6 +281,29 @@ class ChatSessionController:
 
         self._run("restart", restart_service)
 
+    @staticmethod
+    def _mcp_approval_prompt(event: AgentEvent) -> str:
+        data = dict(event.data or {})
+        meta = data.get("_meta") if isinstance(data.get("_meta"), dict) else {}
+        server = str(data.get("serverName") or "(서버 정보 없음)")
+        title = str(meta.get("tool_title") or meta.get("tool_name") or "MCP 도구")
+        description = str(meta.get("tool_description") or "")
+        tool_params = meta.get("tool_params")
+        if tool_params is None:
+            tool_params = meta.get("tool_params_display")
+        if tool_params is None:
+            tool_params = data.get("questions") or data.get("requestedSchema") or {}
+        try:
+            payload = json.dumps(tool_params, ensure_ascii=False, indent=2, sort_keys=True)
+        except (TypeError, ValueError):
+            payload = str(tool_params)
+        return (
+            "외부 MCP 도구 호출 승인 요청\n\n"
+            f"서버: {server}\n도구: {title}\n"
+            + (f"도구 설명: {description}\n" if description else "")
+            + f"요청 설명: {event.content}\n\n실제 전달 인자:\n{payload}"
+        )
+
     def _handle_approval(self, event: AgentEvent) -> None:
         if event.request_id is None:
             return
@@ -312,7 +337,16 @@ class ChatSessionController:
         accepted = False
         if self._approval_decider is not None:
             try:
-                accepted = bool(self._approval_decider(event))
+                decision_event = event
+                if kind == "mcp_tool_call":
+                    decision_event = AgentEvent(
+                        event.type,
+                        self._mcp_approval_prompt(event),
+                        event.level,
+                        request_id=event.request_id,
+                        data=event.data,
+                    )
+                accepted = bool(self._approval_decider(decision_event))
             except Exception:
                 accepted = False
         if kind == "mcp_tool_call":
