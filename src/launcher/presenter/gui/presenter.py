@@ -711,6 +711,8 @@ class TkPresenter(Presenter):
         self, label: str, description: str, risk: int,
     ) -> bool:
         """Confirm risk inside the current application panel, never a popup."""
+        if "외부 MCP 도구 호출 승인 요청" in str(description):
+            return self.confirm_outbound_transfer("외부 MCP 전송 승인", description)
         return self._confirm(label, description, risk)
 
     def confirm_during_session(
