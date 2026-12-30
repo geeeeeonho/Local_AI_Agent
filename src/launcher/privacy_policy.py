@@ -11,7 +11,10 @@ import ipaddress
 import re
 
 _SECRET_ASSIGNMENT_RE = re.compile(
-    r"""(?i)["']?\b(?:api[_-]?key|api[_-]?secret|access[_-]?token|auth[_-]?token|bearer[_-]?token|refresh[_-]?token|id[_-]?token|password|passwd|secret|client[_-]?secret|private[_-]?key|authorization|set[_-]?cookie|cookie|credential|credentials)\b["']?\s*[:=]\s*(?:"[^"]{6,}"|'[^']{6,}'|[^\s,;"']{6,})"""
+    r"""(?i)["']?\b(?:api[_-]?key|api[_-]?secret|access[_-]?token|auth[_-]?token|"""
+    r"""bearer[_-]?token|refresh[_-]?token|id[_-]?token|password|passwd|secret|"""
+    r"""client[_-]?secret|private[_-]?key|authorization|set[_-]?cookie|cookie|"""
+    r"""credential|credentials)\b["']?\s*[:=]\s*(?:"[^"]{6,}"|'[^']{6,}'|[^\s,;"']{6,})"""
 )
 _KNOWN_TOKEN_RE = re.compile(
     r"(?i)(?:\bsk-[A-Za-z0-9_-]{20,}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|"
