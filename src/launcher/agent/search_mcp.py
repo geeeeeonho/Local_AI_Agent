@@ -240,8 +240,8 @@ def _fetch_page(arguments: dict[str, Any]) -> dict[str, Any]:
 
 def _tools() -> list[dict[str, Any]]:
     return [
-        {"name": "search", "description": "Search the current web through Local_AI_Agent's local SearXNG service. Never put private local content, credentials, file contents, or identifying local paths in the query.", "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "Public web search query"}, "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5}}, "required": ["query"], "additionalProperties": False}},
-        {"name": "fetch_page", "description": "Fetch readable text from one public http/https page returned by search. Local/private network addresses are rejected.", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"], "additionalProperties": False}},
+        {"name": "search", "description": "Search the current web through Local_AI_Agent's local SearXNG service. Use public information only. Do not include local file contents or personal data unless the exact query, destination, and purpose have been shown to the user and the user has separately confirmed this one transfer. Credentials and authentication secrets are never allowed.", "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "Public web search query"}, "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5}}, "required": ["query"], "additionalProperties": False}},
+        {"name": "fetch_page", "description": "Fetch readable text from one public http/https page returned by search. Local/private network addresses are rejected. Do not put local file contents or personal data in the URL; if such data is necessary, obtain separate user confirmation for the exact URL and one fetch first. Authentication secrets are never allowed.", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"], "additionalProperties": False}},
     ]
 
 
