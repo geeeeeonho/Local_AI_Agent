@@ -224,7 +224,7 @@ def test_mcp_tool_approval_hard_blocks_credentials_before_gui_decider():
             "serverName": "local_search",
             "_meta": {
                 "tool_title": "Search",
-                "tool_params": {"query": "api_key=secret-value-123456"},
+                "tool_params": {"api_key": "secret-value-123456"},
             },
         },
     )
