@@ -674,18 +674,18 @@ class TkPresenter(Presenter):
             detail_lines.extend(
                 textwrap.wrap(
                     line,
-                    width=96,
+                    width=72,
                     break_long_words=True,
                     break_on_hyphens=False,
                 ) or [""]
             )
         selected = self._show_checkbox_panel(
             title=label,
-            subtitle="외부로 전달될 실제 요청 내용을 확인하세요. 승인하지 않으면 전송하지 않습니다.",
+            subtitle="실제 전달 인자를 확인하세요. 파일 경로 인자는 도구가 파일 내용을 읽어 전송할 수 있습니다. 승인하지 않으면 전송하지 않습니다.",
             options=[
                 Option(
                     id="approve_once",
-                    label="전달 대상과 내용을 확인했고, 이번 요청 1건만 승인합니다.",
+                    label="전달 대상·도구·실제 인자를 확인했고, 이번 요청 1건만 승인합니다.",
                     default=False,
                     risk=RISK_SAFE,
                     description="다음 외부 요청에는 다시 확인이 필요합니다. 세션 전체 승인은 적용되지 않습니다.",
