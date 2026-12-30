@@ -387,7 +387,7 @@ class ChatSessionController:
                     decision_event = AgentEvent(
                         event.type,
                         self._mcp_approval_prompt(event),
-                        event.level,
+                        event.source_level,
                         request_id=event.request_id,
                         data=event.data,
                     )
