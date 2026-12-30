@@ -284,7 +284,7 @@ class ChatSessionController:
             return
         data = dict(event.data or {})
         kind = str(data.get("kind") or "")
-        if kind == "command" and data.get("networkApprovalContext"):
+        if kind == "command" and data.get("networkApprovalContext") is not None:
             if self.service.approve(event.request_id, "decline"):
                 self._post(
                     "warn",
