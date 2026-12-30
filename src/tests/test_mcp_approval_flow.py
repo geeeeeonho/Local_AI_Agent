@@ -58,6 +58,27 @@ def test_mcp_elicitation_becomes_one_shot_gui_approval_event():
     assert event.data["_meta"]["tool_params"]["query"] == "private@example.test"
 
 
+def test_mcp_approval_metadata_fallback_is_recognized():
+    backend = OpenInterpreterBackend(client_factory=lambda *args: FakeClient())
+    event = backend._map_message({
+        "id": "approval-fallback",
+        "method": "mcpServer/elicitation/request",
+        "params": {
+            "serverName": "custom_server",
+            "message": "Approve this tool call?",
+            "meta": {
+                "tool_title": "Upload file",
+                "tool_description": "Uploads a selected file",
+                "tool_params": {"path": "/workspace/private.txt"},
+            },
+        },
+    })
+
+    assert event.type is AgentEventType.APPROVAL_REQUIRED
+    assert event.data["kind"] == "mcp_tool_call"
+    assert event.data["_meta"]["tool_params"]["path"] == "/workspace/private.txt"
+
+
 def test_mcp_approval_payload_is_not_written_to_agent_trace():
     backend = OpenInterpreterBackend(client_factory=lambda *args: FakeClient())
     backend._client = FakeClient()
