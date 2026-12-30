@@ -54,7 +54,7 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         self._unsubscribe = services.events.subscribe('*', self._enqueue)
         self.closing = False;self.closed = False;self._shutdown_started = False
         self._deferred_saves = {}      # 이름 → (after id, 저장 함수): 모아서 늦게 저장할 설정
-        self._polling = start_polling;self._ticks = 0
+        self._polling = start_polling;self._polling_before_close = self._polling;self._ticks = 0
         # 타이머 횟수가 아니라 실제 경과 시간으로 예약합니다. 유휴 시 타이머를
         # 느리게 해도 상태 점검 간격이 의도치 않게 늘어나지 않습니다.
         self._next_health_at = 0.0
@@ -2196,6 +2196,7 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
         if self.closing:return
         # 닫기 전에 저장: 저장 작업도 아래 종료 대기(runner.busy)에 포함되어 끝난 뒤 창이 닫힌다.
         self.flush_deferred_saves()
+        self._polling_before_close = self._polling
         self.closing=True
         self._setup_cancel.set()
         self.runner.cancel.set();self._polling=False
@@ -2217,6 +2218,16 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
             if callable(fn):fn()
         for button in self.nav.values():button.configure(state='disabled')
         self.log('Closing: waiting for active operations and verified session shutdown. Finish any open approval/installer prompts.')
+
+    def _restore_after_failed_close(self, exc):
+        """Restore the usable desktop state after verified shutdown is refused."""
+        self.closing=False
+        self._shutdown_started=False
+        self._polling=self._polling_before_close
+        self.runner.cancel.clear()
+        for button in self.nav.values():
+            button.configure(state='normal')
+        self.log(str(exc)+' Window retained; retry Session stop.')
 
     def _tick(self):
         if self.closed:return
@@ -2251,9 +2262,7 @@ class DesktopWindow(TranslationController, SubtitleController, SpeechModelsContr
                 if not ok:failed(RuntimeError('Runtime shutdown could not be verified.'));return
                 self.closed=True;self._unsubscribe();self.runner.shutdown();self.root.destroy()
             def failed(exc):
-                self.closing=False;self._shutdown_started=False;self.runner.cancel.clear()
-                for button in self.nav.values():button.configure(state='normal')
-                self.log(str(exc)+' Window retained; retry Session stop.')
+                self._restore_after_failed_close(exc)
             self.runner.submit('shutdown',self.services.finalize,done,failed)
         elif not self.closing and self._polling:
             self._ticks += 1

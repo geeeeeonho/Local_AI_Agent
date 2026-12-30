@@ -165,6 +165,39 @@ def test_shutdown_does_not_destroy_ui_before_workers_finish(ui):
     assert w.closed
 
 
+def test_failed_shutdown_restores_the_previous_background_polling_state():
+    import threading
+    from apps.shared.window import DesktopWindow
+
+    class Button:
+        def __init__(self):
+            self.states = []
+        def configure(self, **kwargs):
+            self.states.append(kwargs.get('state'))
+
+    for was_polling in (True, False):
+        window = DesktopWindow.__new__(DesktopWindow)
+        window.closing = True
+        window._shutdown_started = True
+        window._polling = False
+        window._polling_before_close = was_polling
+        window.runner = type('Runner', (), {'cancel': threading.Event()})()
+        window.runner.cancel.set()
+        button = Button()
+        window.nav = {'home': button}
+        messages = []
+        window.log = messages.append
+
+        window._restore_after_failed_close(RuntimeError('shutdown not verified'))
+
+        assert window.closing is False
+        assert window._shutdown_started is False
+        assert window._polling is was_polling
+        assert window.runner.cancel.is_set() is False
+        assert button.states == ['normal']
+        assert 'retry Session stop' in messages[-1]
+
+
 @pytest.mark.parametrize('app,primary', [('chat','chat'),('interpreter','agent'),('setup','setup'),('studio','home')])
 def test_app_specs_have_independent_primary_views(app,primary):
     from apps.shared.specs import SPECS
