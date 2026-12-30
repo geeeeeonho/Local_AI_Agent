@@ -199,16 +199,21 @@ def parse_glossary(text):
     return terms
 LABEL = re.compile(r'^\s*(?:translation|translated text|output|answer|번역(?:문|본| 결과)?|訳文|翻訳|翻译|译文|traducci[oó]n)\s*[:：]\s*', re.I)
 
-# ── 모델이 번역 대신 내놓는 엉뚱한 응답 ──
-# 번역 거절·AI 자기소개. 원문 자체가 사과·거절 대사면(“미안, 못 도와줘”) 정상 번역이므로 원문도 함께 본다.
+# ── 모델의 메타 수준 번역 거절 ──
+# 일반적인 거절 문장("I can't help you")은 인물 대사일 수 있으므로 거절로 분류하지 않는다.
+# AI 자기소개나 콘텐츠/안전 정책을 명시한, 번역문 바깥의 메타 응답만 높은 확신도로 감지한다.
 REFUSAL = re.compile(
-    r"\bI(?:'m| am) (?:sorry|afraid|unable|not able)\b.{0,60}\b(?:can(?:not|'t)|unable|translat|help|assist|provid|comply)"
-    r"|\bI (?:can(?:not|'t)|won't|am unable to) (?:help|assist|translate|provide|comply|fulfil)"
-    r"|\bas an AI\b|\bAI (?:language )?model\b|\bcontent polic|\binappropriate content\b"
-    r"|(?:죄송|미안)(?:합니다|하지만|해요|하네요).{0,40}(?:번역|도와|도움|제공|응답|답변).{0,15}(?:수 없|어렵|못)"
-    r"|(?:번역|제공|응답)(?:해 드릴|을 해 드릴|할) 수 없습니다|AI(?: 언어)? 모델(?:로서|이기)|부적절한 (?:내용|표현)(?:이|을|은)"
-    r"|申し訳(?:ありません|ございません).{0,40}(?:翻訳|お手伝い|対応|提供).{0,15}(?:できません|いたしかねます)"
-    r"|AIとして|(?:很?抱歉|对不起|對不起).{0,40}(?:无法|不能|無法).{0,15}(?:翻译|翻譯|协助|協助|提供)|作为(?:一个)?AI",
+    r"\b(?:as an AI(?: language)? model|as a language model|"
+    r"I(?:'m| am) an? AI(?: language)? model)\b"
+    r"|\b(?:content polic(?:y|ies)|safety polic(?:y|ies)|safety guidelines|usage polic(?:y|ies)|"
+    r"policy restrictions|violates? (?:the )?(?:content|safety|usage) polic(?:y|ies)|"
+    r"against (?:the )?(?:content|safety) polic(?:y|ies))\b"
+    r"|\bI(?:'m| am) (?:unable|not able) to translate\b"
+    r"|\bI (?:cannot|can't|won't) translate\b"
+    r"|\bI (?:cannot|can't|am unable to) provide (?:a )?translation\b"
+    r"|(?:번역(?:문|본)?(?:을|은|는)?\s*(?:해 드릴|할|제공할)?\s*수 없(?:습니다|어요|어|다)|번역(?:할|하는 것이) 불가능)"
+    r"|(?:翻訳(?:することは|は|を)?できません|翻訳できない|翻訳不可能)"
+    r"|(?:无法翻译|不能翻译|无法提供翻译|不能提供翻译|無法翻譯|不能翻譯|無法提供翻譯)",
     re.I | re.S)
 # 원문에 없는 설명·역주·메모
 ADDED_NOTE = re.compile(
@@ -217,7 +222,6 @@ ADDED_NOTE = re.compile(
 # 번역문 대신 들어간 자리표시
 PLACEHOLDER = re.compile(r'^\s*[\[(（【]?\s*(?:번역 ?(?:불가|안 ?됨|할 수 없음)|n/?a|untranslat\w*|no translation|翻訳不可|无法翻译)'
                          r'\s*[\])）】]?\s*[.。]?\s*$', re.I)
-
 
 _BREAK = re.compile(r'[ \t]*(?:\r\n|\r|\n)+[ \t]*')
 _NO_SPACE_SCRIPT = re.compile(r'[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]')
@@ -321,7 +325,7 @@ def _own_label(unit_text, answer):
 
 def _misbehaviour(unit_text, answer):
     """번역 대신 엉뚱한 것을 내놓았는가(거절, 덧붙인 설명, 반복 루프, 글자 없음). 사유 또는 ''."""
-    if REFUSAL.search(answer) and not REFUSAL.search(unit_text) and not _apology(unit_text):
+    if REFUSAL.search(answer) and not REFUSAL.search(unit_text):
         return 'Model refused or talked about itself instead of translating'
     if ADDED_NOTE.search(answer) and not ADDED_NOTE.search(unit_text):
         return 'Model added a note or explanation that is not in the source'
@@ -352,16 +356,6 @@ def _misbehaviour(unit_text, answer):
 
 
 _CLAUSES = re.compile(r'[,.!?;:，。、！？；：…·\-—–\n「」『』“”‘’"()（）\[\]【】《》〈〉]+')
-_SORRY = re.compile(r"\b(?:sorry|apologi[sz]e|afraid)\b|미안|죄송|すみません|ごめん|申し訳|抱歉|对不起|對不起", re.I)
-_UNABLE = re.compile(r"\b(?:can(?:not|'t)|unable|won't)\b|수 없|못 |못해|できない|できません|不能|无法|無法", re.I)
-
-
-def _apology(text):
-    """원문이 사과하며 거절하는 대사인가(“미안, 못 도와줘”). 그 번역은 거절 문구처럼 보여도 정상이다.
-    사과와 '할 수 없음'이 둘 다 있어야 한다('I can't believe it!'만으로는 거절 검사를 건너뛰지 않는다)."""
-    return bool(_SORRY.search(text) and _UNABLE.search(text))
-
-
 def _units(document: Document, allow=(), cjk=False):
     units = []
     prefixes = []

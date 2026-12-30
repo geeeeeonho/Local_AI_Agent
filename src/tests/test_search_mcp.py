@@ -234,3 +234,14 @@ def test_notification_returns_no_response():
     assert search_mcp.handle_request(
         {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
     ) is None
+
+
+
+def test_search_tool_description_requires_specific_user_confirmation_for_private_payloads():
+    tools = search_mcp._tools()
+    search = next(tool for tool in tools if tool["name"] == "search")
+    fetch = next(tool for tool in tools if tool["name"] == "fetch_page")
+    assert "separately confirmed this one transfer" in search["description"]
+    assert "Credentials and authentication secrets are never allowed" in search["description"]
+    assert "separate user confirmation" in fetch["description"]
+    assert "Authentication secrets are never allowed" in fetch["description"]

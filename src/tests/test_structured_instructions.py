@@ -143,3 +143,28 @@ def test_host_backend_applies_addendum_and_permission_profile(tmp_path, monkeypa
     assert str(tmp_path) in instructions
     assert "sandbox" not in params
     assert params["config"]["default_permissions"] == "local-ai-host"
+
+
+
+def test_privacy_instructions_require_per_transfer_confirmation():
+    for sandbox in (False, True):
+        text = build_structured_instructions("agent", sandbox=sandbox)
+        assert "기본적으로 금지합니다" in text
+        assert "전송을 요청했다는 사실만으로 최종 승인을 받은 것으로" in text
+        assert "해당 전송 1건에 대한 별도의 명시적 확인" in text
+        assert "셸 명령, Git 작업, MCP 도구, API 호출, 웹 업로드 등 모든 외부 전송 경로" in text
+        assert "포괄적·세션 전체 승인은 인정하지 않습니다" in text
+        assert "확인을 받지 못했거나 거절·취소·응답 불명확 상태이면 전송하지 마십시오" in text
+        assert "단순히 공개 페이지를 조회하거나 로컬에서 파일을 읽고 수정하는 작업에는" in text
+        assert "사용자 확인 여부와 관계없이 외부로 전송하지 마십시오" in text
+
+
+
+def test_every_active_profile_uses_the_same_scoped_privacy_policy():
+    for profile in profiles.PROFILES:
+        text = build_structured_instructions(profile.system_message, sandbox=False)
+        assert "로컬 파일 내용과 개인정보는 인터넷·외부 서비스로 기본 전송 금지입니다" in text
+        assert "사용자의 전송 요청만으로 승인된 것으로 간주하지 말고" in text
+        assert "해당 전송 1건에 대한 별도 명시적 확인" in text
+        assert "셸·Git·MCP·API·웹 업로드 등 모든 외부 전송 경로" in text
+        assert "인증 비밀은 사용자 확인 여부와 관계없이 외부로 전송하지 마세요" in text

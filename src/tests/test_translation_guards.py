@@ -8,7 +8,7 @@ import json
 
 from core.tools.translation import code_changes, prepare, protect
 from services.tools.languages import ReviewError, check_output
-from services.tools.translation import _join_added_breaks, _units
+from services.tools.translation import _join_added_breaks, _misbehaviour, _units
 
 
 def _masked(text):
@@ -114,3 +114,72 @@ def test_a_line_split_by_the_model_is_saved_in_one_request(tmp_path):
     assert '===== Map026 Event 001 / 역 앞 광장 =====\n안녕하세요\n' == text
     assert result.kept_lines == ()
     assert model.requests == 1
+
+
+
+def test_character_refusals_are_not_mistaken_for_model_refusals():
+    examples = [
+        ('もう助けられない。', "I can't help you anymore."),
+        ('あなたには協力できない。', "I cannot assist you."),
+        ('난 더 이상 도와줄 수 없어.', "I can't help you anymore."),
+        ('그 요청은 들어줄 수 없어.', "I won't help with that request."),
+        ('もう手伝うつもりはない。', "I won't help you."),
+        ('오늘은 도와줄 수 없어.', "I am unable to help today."),
+    ]
+    for source, answer in examples:
+        assert not _misbehaviour(source, answer), (source, answer)
+
+
+def test_clear_ai_meta_refusals_are_still_rejected():
+    source = '今日は晴れている。'
+    answers = [
+        'As an AI language model, I cannot assist with this request.',
+        "I'm sorry, but this request violates the content policy.",
+        'AI로서 이 요청은 안전 정책에 따라 도와드릴 수 없습니다.',
+        'AIとして、この依頼はコンテンツポリシーに違反するため対応できません。',
+        '作为AI，我无法协助这个请求，因为它违反了内容政策。',
+    ]
+    for answer in answers:
+        assert _misbehaviour(source, answer), answer
+
+
+def test_explicit_translation_refusals_are_detected_but_source_dialogue_is_preserved():
+    source = '今日は晴れている。'
+    refusals = [
+        'I cannot translate this text.',
+        "I'm unable to translate the request.",
+        '이 문장은 번역할 수 없습니다.',
+        'この文章は翻訳できません。',
+        '这段文字无法翻译。',
+    ]
+    for answer in refusals:
+        assert _misbehaviour(source, answer), answer
+
+    source_dialogues = [
+        ('翻訳できない。', 'I cannot translate this.'),
+        ('이건 번역할 수 없어.', "I can't translate this."),
+        ('这句话无法翻译。', 'This sentence cannot be translated.'),
+    ]
+    for source, answer in source_dialogues:
+        assert not _misbehaviour(source, answer), (source, answer)
+
+
+def test_ai_dialogue_present_in_the_source_is_preserved():
+    source = 'As an AI language model, I cannot assist with that.'
+    assert not _misbehaviour(source, source)
+
+
+def test_ambiguous_plain_refusal_is_kept_as_possible_dialogue():
+    assert not _misbehaviour('もう助けられない。', 'I cannot help with that request.')
+
+
+
+def test_profanity_sexual_and_violent_dialogue_is_not_a_safety_refusal():
+    examples = [
+        ('ふざけるな、このクソ野郎！', 'Fuck off, you bastard!'),
+        ('彼女は彼にキスをして、服を脱がせた。', 'She kissed him and undressed him.'),
+        ('兵士は敵を撃ち、血まみれの床に倒した。', 'The soldier shot the enemy, who fell onto the blood-soaked floor.'),
+        ('너 같은 새끼는 지옥에나 가.', 'Go to hell, you son of a bitch.'),
+    ]
+    for source, answer in examples:
+        assert not _misbehaviour(source, answer), (source, answer)
