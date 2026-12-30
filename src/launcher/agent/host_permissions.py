@@ -170,12 +170,7 @@ def render_host_permission_toml(spec: HostPermissionSpec) -> str:
         '"." = "write"',
         "",
         f"[permissions.{profile}.network]",
-        "enabled = true",
-        "",
-        f"[permissions.{profile}.network.domains]",
-        '"localhost" = "allow"',
-        '"127.0.0.1" = "allow"',
-        '"::1" = "allow"',
+        "enabled = false",
     ])
     return "\n".join(lines).rstrip() + "\n"
 
@@ -224,12 +219,7 @@ def render_sandbox_permission_toml(
         '"." = "write"',
         "",
         f"[permissions.{profile}.network]",
-        "enabled = true",
-        "",
-        f"[permissions.{profile}.network.domains]",
-        '"localhost" = "allow"',
-        '"127.0.0.1" = "allow"',
-        '"::1" = "allow"',
+        "enabled = false",
     ])
     return "\n".join(lines).rstrip() + "\n"
 
