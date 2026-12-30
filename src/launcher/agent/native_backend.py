@@ -229,9 +229,28 @@ class NativeSandboxOpenInterpreterBackend(SandboxOpenInterpreterBackend):
             from .sandbox_backend import SANDBOX_SEARXNG_URL_FALLBACK
             searxng_url = SANDBOX_SEARXNG_URL_FALLBACK
         state_dir = user_data.interpreter_dir("sandbox")
+        from launcher.agent import folder_policy
+
+        workspace_roots = ["/home/agent/workspace"]
+        try:
+            workspace_roots.extend(
+                container_path for _host_path, container_path in folder_policy.mounts_for()
+            )
+            denied_paths = list(folder_policy.tmpfs_masks_for())
+        except Exception as exc:
+            raise RuntimeError("Sandbox folder permissions could not be prepared") from exc
+
         prepare_sandbox_runtime_assets(
             state_dir,
             searxng_url=searxng_url,
             network_mode=config.network_mode,
+            workspace_roots=workspace_roots,
+            denied_paths=denied_paths,
         )
         return super()._client_spec(config)
+
+    def _thread_params(self, config: AgentConfig):
+        params = super()._thread_params(config)
+        params.pop("sandbox", None)
+        params["config"] = {"default_permissions": "local-ai-sandbox"}
+        return params
