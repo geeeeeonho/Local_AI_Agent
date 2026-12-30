@@ -12,7 +12,7 @@ from core import vault
 from . import folder_policy
 
 HOST_PERMISSION_PROFILE = "local-ai-host"
-HOST_PERMISSION_PROFILE_VERSION = 1
+HOST_PERMISSION_PROFILE_VERSION = 2
 
 
 class HostPermissionPolicyError(RuntimeError):
@@ -171,8 +171,67 @@ def render_host_permission_toml(spec: HostPermissionSpec) -> str:
         "",
         f"[permissions.{profile}.network]",
         "enabled = true",
+        "",
+        f"[permissions.{profile}.network.domains]",
+        '"localhost" = "allow"',
+        '"127.0.0.1" = "allow"',
+        '"::1" = "allow"',
     ])
     return "\n".join(lines).rstrip() + "\n"
+
+
+
+SANDBOX_PERMISSION_PROFILE = "local-ai-sandbox"
+
+
+def render_sandbox_permission_toml(
+    workspace_roots: list[str],
+    denied_paths: list[str] | tuple[str, ...] = (),
+) -> str:
+    """Render least-privilege permissions for the Docker workspace."""
+    import posixpath
+
+    roots = []
+    for raw in workspace_roots:
+        value = posixpath.normpath(str(raw).strip())
+        if not value.startswith("/") or value == "/":
+            raise HostPermissionPolicyError("sandbox workspace root must be an absolute non-root path")
+        if value not in roots:
+            roots.append(value)
+    if not roots:
+        raise HostPermissionPolicyError("sandbox permission profile requires a workspace root")
+
+    denied = []
+    for raw in denied_paths:
+        value = posixpath.normpath(str(raw).strip())
+        if not value.startswith("/") or value == "/":
+            raise HostPermissionPolicyError("sandbox denied path must be an absolute non-root path")
+        if value not in denied:
+            denied.append(value)
+
+    profile = SANDBOX_PERMISSION_PROFILE
+    lines = [f"[permissions.{profile}.workspace_roots]"]
+    lines.extend(f"{_q(root)} = true" for root in roots)
+    lines.extend([
+        "",
+        f"[permissions.{profile}.filesystem]",
+        '":minimal" = "read"',
+    ])
+    lines.extend(f"{_q(path)} = \\"deny\\"" for path in denied)
+    lines.extend([
+        "",
+        f"[permissions.{profile}.filesystem.\\":workspace_roots\\"]",
+        '"." = "write"',
+        "",
+        f"[permissions.{profile}.network]",
+        "enabled = true",
+        "",
+        f"[permissions.{profile}.network.domains]",
+        '"localhost" = "allow"',
+        '"127.0.0.1" = "allow"',
+        '"::1" = "allow"',
+    ])
+    return "\\n".join(lines).rstrip() + "\\n"
 
 
 __all__ = [
@@ -183,4 +242,6 @@ __all__ = [
     "build_host_permission_spec",
     "host_permission_fingerprint",
     "render_host_permission_toml",
+    "SANDBOX_PERMISSION_PROFILE",
+    "render_sandbox_permission_toml",
 ]
