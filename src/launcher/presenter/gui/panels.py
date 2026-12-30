@@ -124,8 +124,12 @@ class CheckboxPanel(_BasePanel):
         override_defaults: Optional[Set[str]] = None,
         on_done: Optional[Callable[[Optional[Set[str]]], None]] = None,
         parent_window: Optional[tk.Misc] = None,
+        require_selection: bool = False,
+        run_label: str = "▶ 실행",
     ):
         self._on_done = on_done
+        self._require_selection = bool(require_selection)
+        self._run_button = None
         self._parent_window = parent_window or parent
         self._options = options
 
@@ -196,9 +200,11 @@ class CheckboxPanel(_BasePanel):
         make_button(btns, "취소", self._cancel).pack(
             side="right", padx=(8, 0)
         )
-        make_button(btns, "▶ 실행", self._run, primary=True).pack(
-            side="right"
+        self._run_button = make_button(
+            btns, run_label, self._run, primary=True,
         )
+        self._run_button.pack(side="right")
+        self._update_run_state()
 
     def _render_option(self, parent: tk.Widget, opt: Option):
         var = tk.BooleanVar(value=self._state[opt.id])
@@ -295,8 +301,15 @@ class CheckboxPanel(_BasePanel):
                         if ex_id in self._var_map:
                             self._var_map[ex_id].set(False)
             self._state[opt.id] = var.get()
+            self._update_run_state()
 
         var.trace_add("write", on_toggle)
+
+    def _update_run_state(self):
+        if self._run_button is None or not self._require_selection:
+            return
+        selected = any(self._state.values())
+        self._run_button.configure(state="normal" if selected else "disabled")
 
     def _run(self):
         selected = {oid for oid, on in self._state.items() if on}
