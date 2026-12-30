@@ -261,3 +261,39 @@ def test_mcp_tool_approval_without_visible_arguments_fails_closed():
     assert asked == []
     assert service.mcp_approvals == [("mcp-no-args", False, None)]
     assert posts[-1][0] == "warn"
+
+
+
+def test_legacy_mcp_approval_without_actual_arguments_fails_closed():
+    from launcher.agent.events import AgentEvent, AgentEventType
+
+    asked = []
+    controller, service, posts = _controller(
+        approval_decider=lambda event: asked.append(event) or True,
+    )
+    event = AgentEvent(
+        AgentEventType.APPROVAL_REQUIRED,
+        'Allow the custom_server to run tool "upload"?',
+        "approval",
+        request_id="legacy-mcp-no-args",
+        data={
+            "kind": "mcp_tool_call",
+            "response_method": "item/tool/requestUserInput",
+            "question_id": "mcp_tool_call_approval_legacy",
+            "questions": [
+                {
+                    "id": "mcp_tool_call_approval_legacy",
+                    "question": 'Allow the custom_server to run tool "upload"?',
+                    "options": [{"label": "Allow"}, {"label": "Cancel"}],
+                }
+            ],
+        },
+    )
+
+    controller._handle_approval(event)
+
+    assert asked == []
+    assert service.mcp_approvals == [
+        ("legacy-mcp-no-args", False, "mcp_tool_call_approval_legacy")
+    ]
+    assert posts[-1][0] == "warn"
