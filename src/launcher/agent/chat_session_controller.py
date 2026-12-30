@@ -284,6 +284,15 @@ class ChatSessionController:
             return
         data = dict(event.data or {})
         kind = str(data.get("kind") or "")
+        if kind == "command" and data.get("networkApprovalContext"):
+            if self.service.approve(event.request_id, "decline"):
+                self._post(
+                    "warn",
+                    "명령 실행의 외부 네트워크 권한은 차단했습니다. 외부 조회는 GUI 승인이 적용되는 local_search 도구를 사용하세요.",
+                )
+            else:
+                self._post("error", "외부 네트워크 명령 거절 응답을 전송하지 못했습니다.")
+            return
         if kind == "permission_escalation":
             if self.service.deny_permission_request(event.request_id):
                 self._post(
