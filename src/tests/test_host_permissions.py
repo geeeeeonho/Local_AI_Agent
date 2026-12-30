@@ -181,7 +181,7 @@ def test_render_does_not_embed_proxy_routing(monkeypatch, tmp_path):
 
 
 
-def test_sandbox_permission_profile_is_valid_toml_and_local_only():
+def test_sandbox_permission_profile_disables_command_network():
     text = host_permissions.render_sandbox_permission_toml(
         ["/home/agent/workspace", "/home/agent/allowed/0"],
         ["/home/agent/allowed/0/private"],
@@ -195,12 +195,8 @@ def test_sandbox_permission_profile_is_valid_toml_and_local_only():
     assert profile["filesystem"][":minimal"] == "read"
     assert profile["filesystem"]["/home/agent/allowed/0/private"] == "deny"
     assert profile["filesystem"][":workspace_roots"]["."] == "write"
-    assert profile["network"]["enabled"] is True
-    assert profile["network"]["domains"] == {
-        "localhost": "allow",
-        "127.0.0.1": "allow",
-        "::1": "allow",
-    }
+    assert profile["network"]["enabled"] is False
+    assert "domains" not in profile["network"]
 
 
 def test_sandbox_permission_profile_rejects_unbounded_roots():
