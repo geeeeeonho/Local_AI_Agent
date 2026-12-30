@@ -342,6 +342,35 @@ class OpenInterpreterBackend:
         self._trace_record("approval_response", {"request_id": request_id, "decision": decision, "sent": ok})
         return ok
 
+    def resolve_mcp_tool_approval(
+        self, request_id: int | str, accepted: bool, question_id: str | None = None,
+    ) -> bool:
+        client = self._client
+        if client is None or not client.is_running():
+            return False
+        if question_id:
+            answer = "Allow" if accepted else "Cancel"
+            response = {"answers": {question_id: {"answers": [answer]}}}
+        else:
+            response = {"action": "accept", "content": {}} if accepted else {"action": "decline"}
+        ok = client.respond(request_id, response)
+        self._trace_record(
+            "mcp_tool_approval_response",
+            {"request_id": request_id, "accepted": bool(accepted), "sent": ok},
+        )
+        return ok
+
+    def deny_permission_request(self, request_id: int | str) -> bool:
+        client = self._client
+        if client is None or not client.is_running():
+            return False
+        ok = client.respond(request_id, {"permissions": {}, "scope": "turn"})
+        self._trace_record(
+            "permission_escalation_denied",
+            {"request_id": request_id, "sent": ok},
+        )
+        return ok
+
     def cancel(self) -> bool:
         client = self._client
         if client is None or not client.is_running() or not self._thread_id or not self._turn_id:
@@ -458,6 +487,43 @@ class OpenInterpreterBackend:
             # one duplicates content that item/completed already carries and
             # dominates the cost of streaming, so only their volume is kept.
             self._stream_deltas[method] = self._stream_deltas.get(method, 0) + 1
+        elif method == "mcpServer/elicitation/request":
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+            self._trace_record(
+                "mcp_tool_approval_required",
+                {
+                    "request_id": message.get("id"),
+                    "server": params.get("serverName"),
+                    "approval_kind": meta.get("codex_approval_kind"),
+                },
+                turn_id=current_turn_id,
+            )
+        elif method in {"item/permissions/requestApproval", "item/tool/requestUserInput"}:
+            self._trace_record(
+                "permission_or_input_request",
+                {"method": method, "request_id": message.get("id")},
+                turn_id=current_turn_id,
+            )
+        elif method in {"item/started", "item/completed"}:
+            item = params.get("item") if isinstance(params.get("item"), dict) else {}
+            if str(item.get("type") or "") == "mcpToolCall":
+                self._trace_record(
+                    "mcp_tool_lifecycle",
+                    {
+                        "method": method,
+                        "server": item.get("server"),
+                        "tool": item.get("tool"),
+                        "status": item.get("status"),
+                    },
+                    turn_id=current_turn_id,
+                )
+            else:
+                self._trace_record(
+                    "oi_notification",
+                    {"method": method, "params": params},
+                    turn_id=current_turn_id,
+                    detailed=True,
+                )
         else:
             self._trace_record(
                 "oi_notification",
@@ -476,7 +542,11 @@ class OpenInterpreterBackend:
             item = params.get("item") if isinstance(params.get("item"), dict) else {}
             item_type = str(item.get("type") or "tool")
             if item_type == "mcpToolCall":
-                self._trace_record("mcp_tool_started", item, turn_id=current_turn_id, detailed=True)
+                self._trace_record(
+                    "mcp_tool_started",
+                    {"server": item.get("server"), "tool": item.get("tool")},
+                    turn_id=current_turn_id,
+                )
             else:
                 self._trace_record("tool_started", item, turn_id=current_turn_id, detailed=True)
             content = str(item.get("command") or item.get("tool") or item_type)
@@ -489,7 +559,11 @@ class OpenInterpreterBackend:
             item = params.get("item") if isinstance(params.get("item"), dict) else {}
             item_type = str(item.get("type") or "tool")
             if item_type == "mcpToolCall":
-                self._trace_record("mcp_tool_completed", item, turn_id=current_turn_id, detailed=True)
+                self._trace_record(
+                    "mcp_tool_completed",
+                    {"server": item.get("server"), "tool": item.get("tool"), "status": item.get("status")},
+                    turn_id=current_turn_id,
+                )
             else:
                 self._trace_record("tool_completed", item, turn_id=current_turn_id, detailed=True)
             if item_type == "fileChange":
@@ -500,6 +574,52 @@ class OpenInterpreterBackend:
             if item_type.strip().lower() == "health" or content.strip().lower() == "health":
                 return None
             return AgentEvent(AgentEventType.TOOL_COMPLETED, content, "system", data=params)
+        if method == "mcpServer/elicitation/request":
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+            if meta.get("codex_approval_kind") == "mcp_tool_call":
+                data = dict(params)
+                data["kind"] = "mcp_tool_call"
+            else:
+                data = {
+                    "kind": "unsupported_mcp_elicitation",
+                    "serverName": params.get("serverName"),
+                }
+            return AgentEvent(
+                AgentEventType.APPROVAL_REQUIRED,
+                str(params.get("message") or "MCP 도구 실행 승인이 필요합니다."),
+                "approval",
+                request_id=message.get("id"),
+                data=data,
+            )
+        if method == "item/tool/requestUserInput":
+            questions = params.get("questions") if isinstance(params.get("questions"), list) else []
+            question = next(
+                (item for item in questions if isinstance(item, dict)
+                 and str(item.get("id") or "").startswith("mcp_tool_call_approval_")),
+                None,
+            )
+            if question is not None:
+                data = dict(params)
+                data["kind"] = "mcp_tool_call"
+                data["response_method"] = method
+                data["question_id"] = question.get("id")
+                return AgentEvent(
+                    AgentEventType.APPROVAL_REQUIRED,
+                    str(question.get("question") or "MCP 도구 실행 승인이 필요합니다."),
+                    "approval",
+                    request_id=message.get("id"),
+                    data=data,
+                )
+        if method == "item/permissions/requestApproval":
+            data = dict(params)
+            data["kind"] = "permission_escalation"
+            return AgentEvent(
+                AgentEventType.APPROVAL_REQUIRED,
+                str(params.get("reason") or "추가 권한 요청"),
+                "approval",
+                request_id=message.get("id"),
+                data=data,
+            )
         if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
             kind = "command" if "commandExecution" in method else "file_change"
             reason = str(params.get("reason") or "Approval required")
