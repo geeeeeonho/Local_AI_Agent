@@ -24,6 +24,8 @@ def test_credential_assignments_are_blocked_in_plain_and_json_payloads(payload):
         '{"query": "private@example.test"}',
         '{"query": "010-1234-5678"}',
         '{"query": "public information about local AI"}',
+        'cookie = chocolate chip',
+        'authorization = constitutional law',
     ],
 )
 def test_ordinary_personal_identifiers_are_not_blanket_blocked(payload):
