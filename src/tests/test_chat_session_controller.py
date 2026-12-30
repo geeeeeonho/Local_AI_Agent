@@ -118,21 +118,28 @@ def test_chat_panel_resumes_native_thread_ids_instead_of_legacy_session_files():
 
 
 
-def test_mcp_tool_approval_uses_gui_decider_and_is_one_shot():
+def test_mcp_tool_approval_uses_gui_decider_with_full_payload_and_is_one_shot():
     from launcher.agent.events import AgentEvent, AgentEventType
 
-    controller, service, posts = _controller(approval_decider=lambda event: True)
+    seen = []
+    controller, service, posts = _controller(approval_decider=lambda event: seen.append(event) or True)
     event = AgentEvent(
         AgentEventType.APPROVAL_REQUIRED,
         "Allow local_search to run search?",
         "approval",
         request_id="mcp-request-1",
-        data={"kind": "mcp_tool_call", "question_id": None},
+        data={
+            "kind": "mcp_tool_call",
+            "serverName": "local_search",
+            "_meta": {"tool_title": "Search", "tool_params": {"query": "private@example.test"}},
+        },
     )
 
     controller._handle_approval(event)
 
     assert service.mcp_approvals == [("mcp-request-1", True, None)]
+    assert "외부 MCP 도구 호출 승인 요청" in seen[0].content
+    assert "private@example.test" in seen[0].content
     assert posts[-1] == ("system", "외부 도구 호출 1회 승인")
 
 
