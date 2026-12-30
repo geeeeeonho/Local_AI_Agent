@@ -202,3 +202,11 @@ def test_sandbox_permission_profile_disables_command_network():
 def test_sandbox_permission_profile_rejects_unbounded_roots():
     with pytest.raises(host_permissions.HostPermissionPolicyError):
         host_permissions.render_sandbox_permission_toml(["/"])
+
+
+
+def test_host_permission_profile_disables_command_network():
+    spec = host_permissions.build_host_permission_spec(Path("/tmp/local-ai-workspace"))
+    profile = tomllib.loads(host_permissions.render_host_permission_toml(spec))["permissions"]["local-ai-host"]
+    assert profile["network"]["enabled"] is False
+    assert "domains" not in profile["network"]
