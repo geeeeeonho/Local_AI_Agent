@@ -114,7 +114,7 @@ def test_legacy_host_runtime_assets_helper_keeps_path_only_contract(monkeypatch,
 
 
 
-def test_sandbox_runtime_assets_write_local_only_permissions_and_prompt_mcp(tmp_path, monkeypatch):
+def test_sandbox_runtime_assets_write_default_deny_permissions_and_prompt_mcp(tmp_path, monkeypatch):
     source = Path(__file__)
     monkeypatch.setattr(runtime_assets, "source_search_mcp", lambda: source)
     monkeypatch.setattr(runtime_assets, "source_privacy_policy", lambda: source)
