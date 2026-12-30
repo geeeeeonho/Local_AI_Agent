@@ -74,6 +74,7 @@ def test_transform_preserves_outer_security_and_replaces_only_runtime_tail():
         "interpreter",
         "-c", "check_for_update_on_startup=false",
         "-c", 'web_search="disabled"',
+        "-c", "features.network_proxy=true",
         "app-server", "--listen", "stdio://",
     ]
 

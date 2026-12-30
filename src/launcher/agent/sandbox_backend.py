@@ -109,6 +109,7 @@ def app_server_tail(image: str | None = None) -> list[str]:
         "interpreter",
         "-c", "check_for_update_on_startup=false",
         "-c", 'web_search="disabled"',
+        "-c", "features.network_proxy=true",
         "app-server", "--listen", "stdio://",
     ]
 

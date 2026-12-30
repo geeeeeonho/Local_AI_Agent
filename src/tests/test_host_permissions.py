@@ -162,7 +162,8 @@ def test_rendered_host_permissions_are_valid_toml_and_deny_wins(monkeypatch, tmp
     assert profile["filesystem"][":minimal"] == "read"
     assert profile["filesystem"][str(denied.resolve())] == "deny"
     assert profile["filesystem"][":workspace_roots"]["."] == "write"
-    assert profile["network"]["enabled"] is True
+    assert profile["network"]["enabled"] is False
+    assert "domains" not in profile["network"]
 
 
 def test_render_does_not_embed_proxy_routing(monkeypatch, tmp_path):
@@ -177,3 +178,39 @@ def test_render_does_not_embed_proxy_routing(monkeypatch, tmp_path):
     assert "proxy_url" not in lowered
     assert "socks_url" not in lowered
     assert "http_proxy" not in lowered
+
+
+
+def test_sandbox_permission_profile_disables_command_network():
+    text = host_permissions.render_sandbox_permission_toml(
+        ["/home/agent/workspace", "/home/agent/allowed/0"],
+        ["/home/agent/allowed/0/private"],
+    )
+    profile = tomllib.loads(text)["permissions"]["local-ai-sandbox"]
+
+    assert profile["workspace_roots"] == {
+        "/home/agent/workspace": True,
+        "/home/agent/allowed/0": True,
+    }
+    assert profile["filesystem"][":minimal"] == "read"
+    assert profile["filesystem"]["/home/agent/allowed/0/private"] == "deny"
+    assert profile["filesystem"][":workspace_roots"]["."] == "write"
+    assert profile["network"]["enabled"] is False
+    assert "domains" not in profile["network"]
+
+
+def test_sandbox_permission_profile_rejects_unbounded_roots():
+    with pytest.raises(host_permissions.HostPermissionPolicyError):
+        host_permissions.render_sandbox_permission_toml(["/"])
+
+
+
+def test_host_permission_profile_disables_command_network(tmp_path):
+    spec = host_permissions.HostPermissionSpec(
+        profile_name=host_permissions.HOST_PERMISSION_PROFILE,
+        workspace_roots=[str(tmp_path)],
+        denied_paths=[],
+    )
+    profile = tomllib.loads(host_permissions.render_host_permission_toml(spec))["permissions"]["local-ai-host"]
+    assert profile["network"]["enabled"] is False
+    assert "domains" not in profile["network"]

@@ -202,6 +202,18 @@ class NativeOpenInterpreterBackend(OpenInterpreterBackend):
             return False
         return super().approve(request_id, decision)
 
+    def resolve_mcp_tool_approval(
+        self, request_id: int | str, accepted: bool, question_id: str | None = None,
+    ) -> bool:
+        if self._host_policy_quarantined:
+            return False
+        return super().resolve_mcp_tool_approval(request_id, accepted, question_id)
+
+    def deny_permission_request(self, request_id: int | str) -> bool:
+        if self._host_policy_quarantined:
+            return False
+        return super().deny_permission_request(request_id)
+
     def cancel(self) -> bool:
         if self._host_policy_quarantined:
             return False
@@ -229,9 +241,33 @@ class NativeSandboxOpenInterpreterBackend(SandboxOpenInterpreterBackend):
             from .sandbox_backend import SANDBOX_SEARXNG_URL_FALLBACK
             searxng_url = SANDBOX_SEARXNG_URL_FALLBACK
         state_dir = user_data.interpreter_dir("sandbox")
+        from launcher.agent import folder_policy
+
+        workspace_roots = ["/home/agent/workspace"]
+        try:
+            workspace_roots.extend(
+                container_path for _host_path, container_path in folder_policy.mounts_for()
+            )
+            denied_paths = list(folder_policy.tmpfs_masks_for())
+        except Exception as exc:
+            raise RuntimeError("Sandbox folder permissions could not be prepared") from exc
+
         prepare_sandbox_runtime_assets(
             state_dir,
             searxng_url=searxng_url,
             network_mode=config.network_mode,
+            workspace_roots=workspace_roots,
+            denied_paths=denied_paths,
         )
         return super()._client_spec(config)
+
+    def _thread_sandbox_mode(self, config: AgentConfig) -> str:
+        from .host_permissions import SANDBOX_PERMISSION_PROFILE
+        return SANDBOX_PERMISSION_PROFILE
+
+    def _thread_params(self, config: AgentConfig):
+        from .host_permissions import SANDBOX_PERMISSION_PROFILE
+        params = super()._thread_params(config)
+        params.pop("sandbox", None)
+        params["config"] = {"default_permissions": SANDBOX_PERMISSION_PROFILE}
+        return params

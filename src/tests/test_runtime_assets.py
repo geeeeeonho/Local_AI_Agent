@@ -1,3 +1,4 @@
+import tomllib
 from pathlib import Path
 
 from launcher.agent import host_permissions, runtime_assets
@@ -29,6 +30,7 @@ def test_host_runtime_assets_write_local_search_mcp_config(tmp_path):
     assert "[mcp_servers.local_search]" in config
     assert 'command = "python"' in config
     assert 'enabled_tools = ["search", "fetch_page"]' in config
+    assert 'default_tools_approval_mode = "prompt"' in config
     assert 'SEARXNG_URL = "http://127.0.0.1:8888"' in config
     assert 'LOCAL_AI_NETWORK_MODE = "warp"' in config
     assert result == home / "config.toml"
@@ -109,3 +111,63 @@ def test_legacy_host_runtime_assets_helper_keeps_path_only_contract(monkeypatch,
     )
 
     assert result == home.resolve() / "config.toml"
+
+
+
+def test_sandbox_runtime_assets_write_default_deny_permissions_and_prompt_mcp(tmp_path, monkeypatch):
+    source = Path(__file__)
+    monkeypatch.setattr(runtime_assets, "source_search_mcp", lambda: source)
+    monkeypatch.setattr(runtime_assets, "source_privacy_policy", lambda: source)
+    monkeypatch.setattr(runtime_assets, "source_web_safety", lambda: source)
+
+    config_path = runtime_assets.prepare_sandbox_runtime_assets(
+        tmp_path / "sandbox-state",
+        searxng_url="http://llm_searxng:8080",
+        network_mode="warp",
+        workspace_roots=["/home/agent/workspace", "/home/agent/allowed/0"],
+        denied_paths=["/home/agent/allowed/0/private"],
+    )
+    config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    profile = config["permissions"]["local-ai-sandbox"]
+
+    assert config["mcp_servers"]["local_search"]["default_tools_approval_mode"] == "prompt"
+    assert profile["workspace_roots"] == {
+        "/home/agent/workspace": True,
+        "/home/agent/allowed/0": True,
+    }
+    assert profile["filesystem"][":minimal"] == "read"
+    assert profile["filesystem"]["/home/agent/allowed/0/private"] == "deny"
+    assert profile["filesystem"][":workspace_roots"]["."] == "write"
+    assert profile["network"]["enabled"] is False
+    assert "domains" not in profile["network"]
+
+
+def test_all_existing_mcp_servers_and_tool_overrides_are_forced_to_prompt():
+    source = """[mcp_servers.local_search]
+default_tools_approval_mode = "approve"
+[mcp_servers.local_search.env]
+SEARXNG_URL = "http://127.0.0.1:8888"
+[mcp_servers.custom]
+command = "python"
+default_tools_approval_mode = "approve"
+[mcp_servers.custom.tools.write]
+approval_mode = "approve"
+[mcp_servers.custom.tools.read]
+approval_mode = "writes"
+[plugins."example".mcp_servers."remote"]
+command = "remote"
+[plugins."example".mcp_servers."remote".tools."send"]
+approval_mode = "approve"
+[other]
+value = "keep"
+"""
+    updated = runtime_assets._force_prompt_mcp_approval(source)
+    config = tomllib.loads(updated)
+
+    assert config["mcp_servers"]["local_search"]["default_tools_approval_mode"] == "prompt"
+    assert config["mcp_servers"]["custom"]["default_tools_approval_mode"] == "prompt"
+    assert config["mcp_servers"]["custom"]["tools"]["write"]["approval_mode"] == "prompt"
+    assert config["mcp_servers"]["custom"]["tools"]["read"]["approval_mode"] == "prompt"
+    assert config["plugins"]["example"]["mcp_servers"]["remote"]["default_tools_approval_mode"] == "prompt"
+    assert config["plugins"]["example"]["mcp_servers"]["remote"]["tools"]["send"]["approval_mode"] == "prompt"
+    assert config["other"]["value"] == "keep"

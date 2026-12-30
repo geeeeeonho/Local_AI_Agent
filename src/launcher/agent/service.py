@@ -27,6 +27,14 @@ class AgentService:
     def approve(self, request_id: int | str, decision: str) -> bool:
         return self._backend.approve(request_id, decision)
 
+    def resolve_mcp_tool_approval(
+        self, request_id: int | str, accepted: bool, question_id: str | None = None,
+    ) -> bool:
+        return self._backend.resolve_mcp_tool_approval(request_id, accepted, question_id)
+
+    def deny_permission_request(self, request_id: int | str) -> bool:
+        return self._backend.deny_permission_request(request_id)
+
     def cancel(self) -> bool:
         return self._backend.cancel()
 

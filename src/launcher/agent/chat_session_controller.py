@@ -6,6 +6,8 @@ routing. UI construction stays in ``launcher.actions.agent_chat``.
 """
 from __future__ import annotations
 
+import json
+
 from dataclasses import replace
 from typing import Callable
 
@@ -279,9 +281,105 @@ class ChatSessionController:
 
         self._run("restart", restart_service)
 
+    @staticmethod
+    def _mcp_approval_prompt(event: AgentEvent) -> str:
+        data = dict(event.data or {})
+        meta = data.get("_meta") if isinstance(data.get("_meta"), dict) else {}
+        server = str(data.get("serverName") or "(서버 정보 없음)")
+        title = str(meta.get("tool_title") or meta.get("tool_name") or "MCP 도구")
+        description = str(meta.get("tool_description") or "")
+        tool_params = meta.get("tool_params")
+        if tool_params is None:
+            tool_params = meta.get("tool_params_display")
+        if tool_params is None:
+            tool_params = data.get("questions") or data.get("requestedSchema") or {}
+        try:
+            payload = json.dumps(tool_params, ensure_ascii=False, indent=2, sort_keys=True)
+        except (TypeError, ValueError):
+            payload = str(tool_params)
+        return (
+            "외부 MCP 도구 호출 승인 요청\n\n"
+            f"서버: {server}\n도구: {title}\n"
+            + (f"도구 설명: {description}\n" if description else "")
+            + f"요청 설명: {event.content}\n\n실제 전달 인자:\n{payload}"
+        )
+
     def _handle_approval(self, event: AgentEvent) -> None:
         if event.request_id is None:
             return
+        data = dict(event.data or {})
+        kind = str(data.get("kind") or "")
+
+        # Shell/Python network egress is disabled in both execution profiles.
+        # Never let a command-level approval turn into a network bypass.
+        if kind == "command" and data.get("networkApprovalContext") is not None:
+            if self.service.approve(event.request_id, "decline"):
+                self._post(
+                    "warn",
+                    "명령 실행의 외부 네트워크 권한은 차단했습니다. 외부 조회는 GUI 승인이 적용되는 local_search 도구를 사용하세요.",
+                )
+            else:
+                self._post("error", "외부 네트워크 명령 거절 응답을 전송하지 못했습니다.")
+            return
+
+        # Permission escalation can grant broader filesystem/network access.
+        # These permissions are managed by Local_AI_Agent and are never granted
+        # by a model-initiated approval request.
+        if kind == "permission_escalation":
+            if self.service.deny_permission_request(event.request_id):
+                self._post("warn", "추가 네트워크·파일 권한 요청을 거절했습니다.")
+            else:
+                self._post("error", "권한 거절 응답 전송 실패")
+            return
+
+        if kind == "unsupported_mcp_elicitation":
+            if self.service.resolve_mcp_tool_approval(event.request_id, False):
+                self._post("warn", "지원되지 않는 MCP 입력 요청을 안전을 위해 거절했습니다.")
+            else:
+                self._post("error", "MCP 입력 요청 거절 응답 전송 실패")
+            return
+
+        if kind == "mcp_tool_call":
+            meta = data.get("_meta") if isinstance(data.get("_meta"), dict) else {}
+            payload = meta.get("tool_params")
+            if payload is None:
+                payload = meta.get("tool_params_display")
+            if payload is None:
+                payload = data.get("questions") or {}
+            outbound_text = json.dumps(payload, ensure_ascii=False, default=str)
+            blocked_reason = blocked_outbound_reason(outbound_text)
+            if blocked_reason and (
+                "secret" in blocked_reason.lower()
+                or "credential" in blocked_reason.lower()
+            ):
+                question_id = data.get("question_id")
+                if self.service.resolve_mcp_tool_approval(event.request_id, False, question_id):
+                    self._post("warn", "인증 비밀이 포함된 외부 도구 요청은 사용자 승인과 관계없이 차단했습니다.")
+                else:
+                    self._post("error", "인증 비밀 포함 요청의 차단 응답 전송 실패")
+                return
+
+            accepted = False
+            if self._approval_decider is not None:
+                try:
+                    decision_event = AgentEvent(
+                        event.type,
+                        self._mcp_approval_prompt(event),
+                        event.level,
+                        request_id=event.request_id,
+                        data=event.data,
+                    )
+                    accepted = bool(self._approval_decider(decision_event))
+                except Exception:
+                    accepted = False
+            question_id = data.get("question_id")
+            if self.service.resolve_mcp_tool_approval(event.request_id, accepted, question_id):
+                self._post("system" if accepted else "warn",
+                           "외부 도구 호출 1회 승인" if accepted else "외부 도구 호출 거절")
+            else:
+                self._post("error", "외부 도구 승인 응답 전송 실패")
+            return
+
         accepted = False
         if self._approval_decider is not None:
             try:
@@ -290,7 +388,8 @@ class ChatSessionController:
                 accepted = False
         decision = "accept" if accepted else "decline"
         if self.service.approve(event.request_id, decision):
-            self._post("system", "작업 승인" if accepted else "작업 거절")
+            self._post("system" if accepted else "warn",
+                       "작업 승인" if accepted else "작업 거절")
         else:
             self._post("error", "승인 응답 전송 실패")
 
