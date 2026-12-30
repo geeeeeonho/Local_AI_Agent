@@ -13,6 +13,8 @@ class FakeBackend:
         self.stops = []
         self.poll_limits = []
         self.approvals = []
+        self.mcp_approvals = []
+        self.permission_denials = []
         self.cancels = 0
         self.resumes = []
         self.session = None
@@ -32,6 +34,14 @@ class FakeBackend:
 
     def approve(self, request_id, decision):
         self.approvals.append((request_id, decision))
+        return True
+
+    def resolve_mcp_tool_approval(self, request_id, accepted, question_id=None):
+        self.mcp_approvals.append((request_id, accepted, question_id))
+        return True
+
+    def deny_permission_request(self, request_id):
+        self.permission_denials.append(request_id)
         return True
 
     def cancel(self):
@@ -86,6 +96,10 @@ def test_service_delegates_and_keeps_current_config():
     assert service.session_id() == "thread-1"
     assert service.approve(7, "accept") is True
     assert backend.approvals == [(7, "accept")]
+    assert service.resolve_mcp_tool_approval("mcp-1", True, "mcp_tool_call_approval_1") is True
+    assert backend.mcp_approvals == [("mcp-1", True, "mcp_tool_call_approval_1")]
+    assert service.deny_permission_request("permission-1") is True
+    assert backend.permission_denials == ["permission-1"]
     assert service.cancel() is True
     assert backend.cancels == 1
     assert service.resume("thread-old") is True
