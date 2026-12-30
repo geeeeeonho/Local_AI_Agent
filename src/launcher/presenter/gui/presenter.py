@@ -716,7 +716,9 @@ class TkPresenter(Presenter):
     def confirm_during_session(
         self, label: str, description: str, risk: int,
     ) -> bool:
-        """Same question, but the conversation it interrupts comes back after it."""
+        """Keep the conversation visible and require a fresh checkbox for MCP calls."""
+        if "외부 MCP 도구 호출 승인 요청" in str(description):
+            return self.confirm_outbound_transfer("외부 MCP 전송 승인", description)
         return self._confirm(label, description, risk, keep_current=True)
 
     def _confirm(self, label, description, risk, *, keep_current=False) -> bool:
