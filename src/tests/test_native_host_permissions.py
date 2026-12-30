@@ -28,6 +28,7 @@ class FakeClient:
     def __init__(self, *, stop_ok=True, start_ok=True, initialize_ok=True):
         self.requests = []
         self.notifications = []
+        self.responses = []
         self.stop_calls = 0
         self.start_calls = 0
         self.stop_ok = stop_ok
@@ -51,6 +52,10 @@ class FakeClient:
 
     def notify(self, method, params):
         self.notifications.append((method, params))
+        return True
+
+    def respond(self, request_id, result):
+        self.responses.append((request_id, result))
         return True
 
     def request(self, method, params, timeout=None):
@@ -229,3 +234,40 @@ def test_host_start_records_fingerprint_loaded_by_started_process(tmp_path, monk
     assert backend.start(config) is True
     assert backend._host_process_policy_fingerprint == "fp-start"
     assert backend._host_policy_quarantined is False
+
+
+
+def test_host_backend_resolves_mcp_approval_once_and_denies_permission_escalation(tmp_path):
+    client = FakeClient()
+    backend = NativeOpenInterpreterBackend(client_factory=lambda *args: client)
+    backend._client = client
+
+    assert backend.resolve_mcp_tool_approval("mcp-1", True) is True
+    assert backend.resolve_mcp_tool_approval("mcp-2", False) is True
+    assert backend.resolve_mcp_tool_approval("legacy-1", True, "mcp_tool_call_approval_1") is True
+    assert backend.deny_permission_request("permission-1") is True
+
+    assert client.responses == [
+        ("mcp-1", {"action": "accept", "content": {}}),
+        ("mcp-2", {"action": "decline"}),
+        ("legacy-1", {"answers": {"mcp_tool_call_approval_1": {"answers": ["Allow"]}}}),
+        ("permission-1", {"permissions": {}, "scope": "turn"}),
+    ]
+
+
+def test_host_command_enables_network_proxy_for_permission_domain_allowlist():
+    from launcher.agent.interpreter_backend import OpenInterpreterBackend
+
+    command = OpenInterpreterBackend()._command()
+    assert "-c" in command
+    assert "features.network_proxy=true" in command
+
+
+def test_quarantined_host_backend_cannot_resolve_outbound_approvals(tmp_path):
+    client = FakeClient()
+    backend = _running_backend(tmp_path, client)
+    backend._host_policy_quarantined = True
+
+    assert backend.resolve_mcp_tool_approval("mcp-1", True) is False
+    assert backend.deny_permission_request("permission-1") is False
+    assert client.responses == []
