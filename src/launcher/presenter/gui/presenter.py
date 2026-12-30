@@ -552,7 +552,10 @@ class TkPresenter(Presenter):
                 raise _ActionCancelled()
             return value or "q"
         else:
-            self._window.root.after(0, _setup)
+            try:
+                self._window.root.after(0, _setup)
+            except Exception:
+                return None
             done_event.wait()
             # 정리
             try:
@@ -619,22 +622,26 @@ class TkPresenter(Presenter):
                 self._window.host.uncover(panel)
 
         def _setup():
-            ready_var = tk.BooleanVar(value=False)
-            ready_var_holder["var"] = ready_var
-            self._register_wait(ready_var)
+            try:
+                ready_var = tk.BooleanVar(value=False)
+                ready_var_holder["var"] = ready_var
+                self._register_wait(ready_var)
 
-            def on_done(selected):
-                result_holder["value"] = selected
-                ready_var.set(True)
-                done_event.set()
+                def on_done(selected):
+                    result_holder["value"] = selected
+                    ready_var.set(True)
+                    done_event.set()
 
-            ready_var_holder["panel"] = _present(on_done)
+                ready_var_holder["panel"] = _present(on_done)
 
-            def _on_set(*_a):
-                done_event.set()
+                def _on_set(*_a):
+                    done_event.set()
+                    _restore(ready_var_holder["panel"])
+
+                ready_var.trace_add("write", _on_set)
+            except Exception:
                 _restore(ready_var_holder["panel"])
-
-            ready_var.trace_add("write", _on_set)
+                done_event.set()
 
         if threading.current_thread() is threading.main_thread():
             ready_var = tk.BooleanVar(value=False)
