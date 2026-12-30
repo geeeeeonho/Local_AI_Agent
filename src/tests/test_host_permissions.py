@@ -162,12 +162,8 @@ def test_rendered_host_permissions_are_valid_toml_and_deny_wins(monkeypatch, tmp
     assert profile["filesystem"][":minimal"] == "read"
     assert profile["filesystem"][str(denied.resolve())] == "deny"
     assert profile["filesystem"][":workspace_roots"]["."] == "write"
-    assert profile["network"]["enabled"] is True
-    assert profile["network"]["domains"] == {
-        "localhost": "allow",
-        "127.0.0.1": "allow",
-        "::1": "allow",
-    }
+    assert profile["network"]["enabled"] is False
+    assert "domains" not in profile["network"]
 
 
 def test_render_does_not_embed_proxy_routing(monkeypatch, tmp_path):
