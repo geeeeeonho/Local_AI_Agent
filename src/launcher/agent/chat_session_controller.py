@@ -348,10 +348,10 @@ class ChatSessionController:
             payload = meta.get("tool_params")
             if payload is None:
                 payload = meta.get("tool_params_display")
-            legacy_questions = data.get("questions")
-            has_visible_arguments = payload is not None or (
-                isinstance(legacy_questions, list) and bool(legacy_questions)
-            )
+            # Legacy requestUserInput prompts expose only a confirmation
+            # question, not the actual tool arguments. Never treat that text as
+            # proof that the outbound payload is visible to the user.
+            has_visible_arguments = payload is not None
             if not has_visible_arguments:
                 question_id = data.get("question_id")
                 if self.service.resolve_mcp_tool_approval(event.request_id, False, question_id):
@@ -364,7 +364,6 @@ class ChatSessionController:
                 {
                     "tool_params": payload,
                     "tool_params_display": meta.get("tool_params_display"),
-                    "legacy_questions": legacy_questions,
                 },
                 ensure_ascii=False,
                 default=str,
