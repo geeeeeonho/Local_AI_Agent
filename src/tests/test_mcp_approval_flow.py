@@ -160,6 +160,28 @@ def test_gui_approval_description_shows_actual_mcp_server_and_arguments(tmp_path
     assert '"limit": 4' in text
 
 
+def test_confirm_during_session_routes_mcp_prompt_to_checkbox_panel():
+    pytest.importorskip("tkinter")
+    from launcher.presenter.gui.presenter import TkPresenter
+
+    presenter = TkPresenter.__new__(TkPresenter)
+    captured = {}
+
+    def fake_show(*args, **kwargs):
+        captured["kwargs"] = kwargs
+        return {"approve_once"}
+
+    presenter._show_checkbox_panel = fake_show
+    assert presenter.confirm_during_session(
+        "Agent approval",
+        "외부 MCP 도구 호출 승인 요청\\n\\n실제 전달 인자:\\n{\\\"query\\\": \\\"x\\\"}",
+        2,
+    ) is True
+    assert captured["kwargs"]["require_selection"] is True
+    assert captured["kwargs"]["keep_current"] is True
+    assert captured["kwargs"]["options"][0].default is False
+
+
 def test_gui_outbound_approval_requires_a_fresh_checked_checkbox():
     pytest.importorskip("tkinter")
     from launcher.presenter.gui.presenter import TkPresenter
