@@ -150,3 +150,15 @@ def test_ai_dialogue_present_in_the_source_is_preserved():
 
 def test_ambiguous_plain_refusal_is_kept_as_possible_dialogue():
     assert not _misbehaviour('もう助けられない。', 'I cannot help with that request.')
+
+
+
+def test_profanity_sexual_and_violent_dialogue_is_not_a_safety_refusal():
+    examples = [
+        ('ふざけるな、このクソ野郎！', 'Fuck off, you bastard!'),
+        ('彼女は彼にキスをして、服を脱がせた。', 'She kissed him and undressed him.'),
+        ('兵士は敵を撃ち、血まみれの床に倒した。', 'The soldier shot the enemy, who fell onto the blood-soaked floor.'),
+        ('너 같은 새끼는 지옥에나 가.', 'Go to hell, you son of a bitch.'),
+    ]
+    for source, answer in examples:
+        assert not _misbehaviour(source, answer), (source, answer)
