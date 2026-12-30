@@ -138,12 +138,8 @@ def test_sandbox_runtime_assets_write_local_only_permissions_and_prompt_mcp(tmp_
     assert profile["filesystem"][":minimal"] == "read"
     assert profile["filesystem"]["/home/agent/allowed/0/private"] == "deny"
     assert profile["filesystem"][":workspace_roots"]["."] == "write"
-    assert profile["network"]["enabled"] is True
-    assert profile["network"]["domains"] == {
-        "localhost": "allow",
-        "127.0.0.1": "allow",
-        "::1": "allow",
-    }
+    assert profile["network"]["enabled"] is False
+    assert "domains" not in profile["network"]
 
 
 def test_all_existing_mcp_servers_and_tool_overrides_are_forced_to_prompt():
