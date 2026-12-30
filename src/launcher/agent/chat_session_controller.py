@@ -282,12 +282,43 @@ class ChatSessionController:
     def _handle_approval(self, event: AgentEvent) -> None:
         if event.request_id is None:
             return
+        data = dict(event.data or {})
+        kind = str(data.get("kind") or "")
+        if kind == "permission_escalation":
+            if self.service.deny_permission_request(event.request_id):
+                self._post(
+                    "warn",
+                    "추가 네트워크·파일 권한 요청을 거절했습니다. 외부 조회는 GUI 승인이 적용되는 local_search 도구를 사용하세요.",
+                )
+            else:
+                self._post("error", "추가 권한 요청 거절 응답을 전송하지 못했습니다.")
+            return
+        if kind == "unsupported_mcp_elicitation":
+            if self.service.resolve_mcp_tool_approval(event.request_id, False):
+                self._post("warn", "지원되지 않는 MCP 입력 요청을 안전을 위해 거절했습니다.")
+            else:
+                self._post("error", "MCP 입력 요청 거절 응답을 전송하지 못했습니다.")
+            return
+
         accepted = False
         if self._approval_decider is not None:
             try:
                 accepted = bool(self._approval_decider(event))
             except Exception:
                 accepted = False
+        if kind == "mcp_tool_call":
+            question_id = data.get("question_id")
+            ok = self.service.resolve_mcp_tool_approval(
+                event.request_id,
+                accepted,
+                str(question_id) if question_id else None,
+            )
+            if ok:
+                self._post("system", "외부 도구 호출 1회 승인" if accepted else "외부 도구 호출 거절")
+            else:
+                self._post("error", "외부 도구 승인 응답 전송 실패")
+            return
+
         decision = "accept" if accepted else "decline"
         if self.service.approve(event.request_id, decision):
             self._post("system", "작업 승인" if accepted else "작업 거절")
