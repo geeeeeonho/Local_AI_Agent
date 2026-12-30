@@ -13,7 +13,11 @@
 
 대본 전체를 한 번에 맞추면 글이 길 때 느리다(흔한 글자가 수천 번 나온다). 대본을 몇 줄씩 묶어
 아직 맞추지 않은 인식 구간의 앞부분과만 비교해, 순서를 지키면서 길이에 거의 비례해 끝낸다.
-음성에서 찾지 못한 줄은 시각을 추정했다고 알린다(검토 목록).
+음성에서 찾지 못한 줄은 시각을 추정했다고 알린다(검토 목록). 다만 그 자리에서 대본과 다르게 말했으면
+(대본 글은 거의 들리지 않고, 맞지 않는 또렷한 인식 글이 있고, 인식 글 없는 말소리가 없으면) 들리지 않은
+대본 글로 실제 말을 덮지 않고 인식한 글을 쓴다. 대본 밖 말은 묶음 평균 확신도로 거르고, 말소리(VAD) 안이면
+흐릿해도 남긴다(대본 없이 만든 자막과 같게). 글자가 없는 구분선('-----')은 읽지 않고, 꾸민 제목·회차·표지
+줄('=== 1부 ===' '1화 오프닝' '제목: …')은 말하지 않을 수 있는 줄로 본다.
 외부 의존이 없고 화면·실행 파일을 모른다.
 """
 from __future__ import annotations
@@ -58,6 +62,33 @@ _NOTE = re.compile(r'\[\[.*?\]\]')        # Fountain 메모 [[…]]는 읽지 �
 CUE_WORDS = 4                               # 인물 이름 줄의 최대 낱말 수
 SCREENPLAY_CUES = 3                         # 인물 이름 줄이 이만큼 있으면 시나리오 형식으로 본다
 _EMPHASIS = re.compile(r'\*+|(?<!\w)_+|_+(?!\w)')   # 시나리오의 강조 표기 *기울임* **굵게** _밑줄_
+# 구분선('-----' '***' '=== 1부 ===' '--- 장면 전환')과 제목·회차·표지 줄. 말하지 않을 수 있는 줄로 본다
+# (음성에서 들리면 남는다: 내레이터가 '1화 오프닝'을 읽는 영상도 있다).
+_RULE_CHARS = '-=*~_#+·•─━═■□◆◇★☆※'
+_RULE = re.compile(r'^[%s\s]+$' % re.escape(_RULE_CHARS))
+_DECORATED = re.compile(r'^(?:[{0}]{{2,}}\s*\S.*?\s*[{0}]{{2,}}|[-=*~_─━═]{{3,}}\s*\S.*)$'.format(
+    re.escape(_RULE_CHARS)))
+_TITLE_KEY = re.compile(r'^(?:제목|부제|작가|극본|각본|연출|감독|등장\s*인물|출연|원작|기획|작성자|회차|'
+                        r'title|subtitle|author|written by|credits?|draft date|source|contact)\s*[:：]', re.IGNORECASE)
+_EPISODE = re.compile(r'^(?:(?:제\s*)?\d+\s*(?:화|회|부|막|장|편|씬|신)(?=$|[\s.:：\-–—)\]])|'
+                      r'(?:ep|episode|part|chapter|act|season)\.?\s*\d+\b)', re.IGNORECASE)
+_SECTION = re.compile(r'^(?:오프닝|엔딩|인트로|아웃트로|프롤로그|에필로그|opening|ending|intro|outro|prologue|epilogue)$',
+                      re.IGNORECASE)
+_BRACKETED_TITLE = re.compile(r'^(?:<[^<>/]+>|《[^》]+》|〈[^〉]+〉|≪[^≫]+≫)$')
+
+
+def _rule_line(line):
+    """글자·숫자가 하나도 없는 줄('-----' '***' '…' '♪'): 읽을 글이 없다."""
+    return not any(unicodedata.category(char)[:1] in 'LN' for char in line)
+
+
+def _title_line(line):
+    """구분선으로 꾸민 줄·표지 항목·회차 표시·제목 괄호 줄. 회차 표시는 짧고 문장으로 끝나지 않을 때만
+    ('3장 남았어?'는 대사)."""
+    if _DECORATED.match(line) or _TITLE_KEY.match(line) or _SECTION.match(line) or _BRACKETED_TITLE.match(line):
+        return True
+    return bool(_EPISODE.match(line)) and len(line.split()) <= CUE_WORDS and not line.endswith(
+        tuple(_CUE_ENDINGS + '?,'))
 
 
 @dataclass(frozen=True)
@@ -71,6 +102,7 @@ class Alignment:
     continued: tuple = ()   # 앞 줄의 문장이 이어지는 줄 번호(0부터) — 이 줄은 새 큐를 강제하지 않는다
     asides: tuple = ()      # 음성에서 들리지 않아 뺀 장면 제목·인물 이름 줄의 글
     unread_labels: int = 0  # 음성에서 들리지 않아 뺀 화자 이름표 수
+    replaced: tuple = ()    # 그 자리에서 대본과 다르게 말해(또렷한 인식 글이 있어) 인식한 글로 바꾼 대본 줄의 글
 
     @property
     def missed(self):
@@ -92,7 +124,7 @@ def _kind(line, before_blank, next_line):
     """'mark'(장면 제목·화면 전환·Fountain 표기), 'cue'(인물 이름 줄) 또는 ''(글). 인물 이름 줄은 Fountain
     규칙대로 앞이 빈 줄이고 바로 다음 줄에 대사가 있어야 한다. 대소문자가 없는 글(한중일)은 대문자
     판정을 쓰지 않는다."""
-    if _HEADING.match(line) or _FOUNTAIN.match(line) or _TRANSITION.match(line):
+    if _HEADING.match(line) or _FOUNTAIN.match(line) or _TRANSITION.match(line) or _title_line(line):
         return 'mark'
     if not before_blank or not next_line:
         return ''
@@ -113,12 +145,13 @@ def _blocks_of(text):
     cues = subtitles.parse(text) if '-->' in text else []
     if cues:
         joined = (' '.join(line.strip() for line in cue.lines if line.strip()) for cue in cues)
-        return [[(line, '')] for line in joined if line], True
+        return [[(line, '')] for line in joined if line and not _rule_line(line)], True
     raw = [' '.join(_NOTE.sub(' ', line).split()) for line in text.splitlines()]
     kinds, blank = [], True
     for index, line in enumerate(raw):
-        if not line or _STAGE.match(line):
-            kinds.append('blank' if not line else 'stage')
+        if not line or _STAGE.match(line) or _rule_line(line):
+            # 구분선은 빈 줄처럼 묶음을 끝내고, '…'·'♪'처럼 읽을 글이 없는 줄은 지문처럼 건너뛴다
+            kinds.append('blank' if not line or _RULE.match(line) else 'stage')
             blank = not line or blank
             continue
         kinds.append(_kind(line, blank, raw[index + 1] if index + 1 < len(raw) else ''))
@@ -349,9 +382,11 @@ def _match_asides(found, line_keys, skip, heard):
                 before = max(before, free[block.b + step])
 
 
-def align(text, words, *, spaced=True, speech=()):
+def align(text, words, *, spaced=True, speech=(), said_otherwise=True):
     """대본 글과 인식 단어 → Alignment. 대본이 음성과 전혀 맞지 않으면 ValueError.
-    speech: 말소리 구간 [(시작 ms, 끝 ms)](VAD). 인식이 놓친 대본 줄을 무음이 아니라 말소리에 놓는 데 쓴다."""
+    speech: 말소리 구간 [(시작 ms, 끝 ms)](VAD). 인식이 놓친 대본 줄을 무음이 아니라 말소리에 놓는 데 쓴다.
+    said_otherwise: 못 찾은 줄 자리에서 대본과 다르게 말했으면 대본 대신 인식한 글을 쓴다(_said_otherwise).
+    끄면 예전처럼 대본 글을 추정한 시각에 놓는다(대본 줄 다시 듣기에서 다시 들을 곳을 고를 때)."""
     parsed = parse_script(text)
     if not parsed:
         raise ValueError('The script has no lines to place')
@@ -394,7 +429,7 @@ def align(text, words, *, spaced=True, speech=()):
     # 음성에서 들리지 않는 이름표·말하지 않을 수 있는 줄은 자막에서 뺀다. 모두 빠지면 대본 그대로 쓴다.
     dropped = {index for index, line in enumerate(parsed) if line.aside and heard_share(per_line[index]) < FOUND}
     unread = 0
-    kept, lines, coverage, continued = [], [], [], []
+    shown_of = {}
     for index, line in enumerate(parsed):
         if index in dropped:
             continue
@@ -404,12 +439,21 @@ def align(text, words, *, spaced=True, speech=()):
         if count and heard_share(row[:count]) < FOUND and len(row) > count:
             row, shown = row[count:], line.text
             unread += 1
-        if line.continues and kept and kept[-1] == index - 1:
+        shown_of[index] = shown
+        per_line[index] = row
+    # 대본과 다르게 말한 곳: 못 찾은 줄 자리에 대본과 맞지 않는 또렷한 인식 글이 그만큼 있으면, 들리지 않은
+    # 대본 글로 실제 말을 덮지 않고 인식한 글을 쓴다(대본에 없는 말로 채운다).
+    replaced = (_said_otherwise(list(shown_of), per_line, heard_share, _char_probs(words), heard, speech)
+                if said_otherwise else set())
+    kept, lines, coverage, continued = [], [], [], []
+    for index, shown in shown_of.items():
+        if index in replaced:
+            continue
+        if parsed[index].continues and kept and kept[-1] == index - 1:
             continued.append(len(lines))
         kept.append(index)
         lines.append(shown)
-        coverage.append(heard_share(row))
-        per_line[index] = row
+        coverage.append(heard_share(per_line[index]))
     items = []
     for number, index in enumerate(kept):
         items += [[number, *item[1:5]] for item in per_line[index]]
@@ -430,24 +474,87 @@ def align(text, words, *, spaced=True, speech=()):
     joined = set(continued)
     opening = [start for number, start in enumerate(starts) if number and number not in joined]
     return Alignment(tuple(out), tuple(opening), tuple(lines), tuple(coverage), tuple(starts),
-                     _unscripted(words, used, out), tuple(continued),
-                     tuple(parsed[index].text for index in sorted(dropped)), unread)
+                     _unscripted(words, used, out, speech), tuple(continued),
+                     tuple(parsed[index].text for index in sorted(dropped)), unread,
+                     tuple(shown_of[index] for index in sorted(replaced)))
+
+
+SAID_OTHERWISE_PROB = 0.45 # 이만큼 들은 인식 글을 '대본과 다르게 말했다'는 증거로 쓴다(speech.LOW_PROB과 같은 기준)
+SAID_OTHERWISE_SHARE = 0.5 # 못 찾은 줄들의 글자 수의 이만큼 그런 인식 글이 있어야 대본 대신 쓴다
+SAID_OTHERWISE_HEARD = 0.1 # 못 찾은 줄들의 글자가 이보다 적게 들렸을 때만(대본과 다른 말) 대본 대신 쓴다
+
+
+def _char_probs(words):
+    """_heard와 같은 순서로, 인식 글자마다 그 단어의 확신도."""
+    return [word.prob for word in words for _char in _key(word.text)]
+
+
+def _said_otherwise(order, per_line, heard_share, probs, heard, speech):
+    """음성에서 찾지 못한 대사 줄 묶음 가운데 그 자리에서 대본과 다르게 말한 묶음의 줄 번호들. 셋 다 맞아야 한다.
+      - 대본 글이 거의 들리지 않았다(SAID_OTHERWISE_HEARD 미만: 조금이라도 들렸으면 인식이 틀린 것).
+      - 앞뒤로 찾은 줄 사이에 대본과 맞지 않는 또렷한 인식 글이 그 줄들 글자의 SAID_OTHERWISE_SHARE 이상 있다.
+      - 그 사이에 인식 글이 없는 말소리(VAD)가 그 줄들을 말할 시간의 절반도 없다. 있으면 whisper가 그 줄을
+        통째로 건너뛴 것이므로 대본 글을 그 말소리에 놓는다. 말소리 구간을 모르면 바꾸지 않는다."""
+    if not speech:
+        return set()
+    timed = [(heard[item[5][0]][1], heard[item[5][-1]][2], item[6]) for index in order for item in per_line[index]
+             if item[5]]
+    rate = _rate(timed)
+    recognized = _merge_spans([(start, end) for _char, start, end in heard], join=0)
+    voiced = _merge_spans(speech, join=0)
+    missed = [heard_share(per_line[index]) < FOUND for index in order]
+    hits = [[position for item in per_line[index] for position in item[5]] for index in order]
+    taken = {position for row in hits for position in row}
+    replaced, number = set(), 0
+    while number < len(order):
+        if not missed[number]:
+            number += 1
+            continue
+        stop = number
+        while stop < len(order) and missed[stop]:
+            stop += 1
+        low = max((max(hits[k]) for k in range(number) if hits[k] and not missed[k]), default=-1)
+        high = min((min(hits[k]) for k in range(stop, len(order)) if hits[k] and not missed[k]),
+                   default=len(probs))
+        own = {position for k in range(number, stop) for position in hits[k]}
+        clear = sum(1 for position in range(low + 1, high)
+                    if (position not in taken or position in own) and probs[position] >= SAID_OTHERWISE_PROB)
+        need = sum(item[6] for k in range(number, stop) for item in per_line[order[k]])
+        heard_chars = sum(len(hits[k]) for k in range(number, stop))
+        # 대본 글이 조금이라도 들렸으면(SAID_OTHERWISE_HEARD 이상) 인식이 틀린 것으로 보고 대본을 지킨다
+        if need and heard_chars < need * SAID_OTHERWISE_HEARD and clear >= need * SAID_OTHERWISE_SHARE:
+            begin = heard[low][2] if low >= 0 else 0
+            end = heard[high][1] if high < len(heard) else max([begin] + [stop_ for _s, stop_ in voiced])
+            room = sum(stop_ - start for start, stop_ in _voiced_between(voiced, begin, end, least=0))
+            room -= sum(stop_ - start for start, stop_ in _voiced_between(
+                _intersect(recognized, voiced), begin, end, least=0))
+            if room >= need * rate * 0.5:
+                number = stop
+                continue
+            replaced.update(order[number:stop])
+        number = stop
+    return replaced
 
 
 UNSCRIPTED_MIN_MS = 700    # 이보다 짧은 대본 밖 말(맞장구 한 마디·잡음)은 자막으로 만들지 않는다
-UNSCRIPTED_MIN_PROB = 0.5
+UNSCRIPTED_MIN_PROB = 0.5  # 묶음 평균 확신도가 이만큼이면 쓴다
+UNSCRIPTED_VOICED_PROB = 0.35  # 말소리 구간(VAD) 안이면 이만큼 흐릿해도 쓴다(대본 없이 만든 자막과 같게).
+                               # 이보다 흐릿한 낱말 하나는 잡음으로 보고 묶음에 넣지 않는다
+UNSCRIPTED_VOICED_SHARE = 0.5
 
 
-def _unscripted(words, used, placed, join=600):
+def _unscripted(words, used, placed, speech=(), join=600):
     """대본과 한 글자도 맞지 않은 인식 단어 가운데, 대본 글을 놓은 시간과 겹치지 않는 것(대본에 없는 말).
-    가까운 단어끼리 묶고, 너무 짧거나 확신도가 낮은 묶음(잡음·환각)은 뺀다."""
+    가까운 단어끼리 묶고, 너무 짧거나 흐릿한 묶음(잡음·환각)은 뺀다. 확신도는 낱말 하나가 아니라 묶음
+    평균으로 본다(배경음·작은 목소리 구간은 낱말마다 확신도가 낮게 나와 말 전체가 사라졌다). 흐릿한 묶음도
+    VAD가 말소리로 본 시간 안이면 남긴다: 대본 없이 만든 자막은 이런 말도 보여 준다(검토 목록에 알린다)."""
     taken = _merge_spans([(word.start, word.end) for word in placed], join=0)
     runs, index, cursor = [], 0, 0
     for word in words:
         size = len(_key(word.text))
         hit = any(position in used for position in range(index, index + size))
         index += size
-        if not size or hit or not word.text.strip() or word.prob < UNSCRIPTED_MIN_PROB:
+        if not size or hit or not word.text.strip() or word.prob < UNSCRIPTED_VOICED_PROB:
             continue
         while cursor < len(taken) and taken[cursor][1] <= word.start:
             cursor += 1
@@ -457,10 +564,15 @@ def _unscripted(words, used, placed, join=600):
             runs[-1].append(word)
         else:
             runs.append([word])
+    voiced = _merge_spans(speech or (), join=0)
     keep = []
     for run in runs:
         prob = sum(word.prob for word in run) / len(run)
-        if run[-1].end - run[0].start >= UNSCRIPTED_MIN_MS and prob >= UNSCRIPTED_MIN_PROB:
+        span = run[-1].end - run[0].start
+        if span < UNSCRIPTED_MIN_MS or prob < UNSCRIPTED_VOICED_PROB:
+            continue
+        inside = sum(end - start for start, end in _voiced_between(voiced, run[0].start, run[-1].end, least=0))
+        if prob >= UNSCRIPTED_MIN_PROB or inside >= span * UNSCRIPTED_VOICED_SHARE:
             keep.append(tuple(run))
     return tuple(keep)
 
@@ -497,6 +609,20 @@ def _merge_spans(spans, join=250):
         else:
             out.append([start, end])
     return [tuple(span) for span in out]
+
+
+def _intersect(first, second):
+    """두 구간 목록(각각 시간 순, 겹침 없음)이 함께 덮는 구간들."""
+    out, i, j = [], 0, 0
+    while i < len(first) and j < len(second):
+        start, end = max(first[i][0], second[j][0]), min(first[i][1], second[j][1])
+        if start < end:
+            out.append((start, end))
+        if first[i][1] < second[j][1]:
+            i += 1
+        else:
+            j += 1
+    return out
 
 
 def _voiced_between(voiced, low, high, least=150):

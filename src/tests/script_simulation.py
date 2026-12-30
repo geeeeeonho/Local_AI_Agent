@@ -94,10 +94,16 @@ def evaluate(seed, *, speech_regions=True, **kwargs):
     speech_total = sum(e - s for s, e in truth)
     uncovered = sum(max(0, (e - s) - sum(overlap((s, e), (c.start, c.end)) for c in cues)) for s, e in truth)
     starts = list(placed.line_starts) + [len(placed.words)]
+    shown = {}                          # 대본 줄 번호 → 자막에 쓴 줄 번호(인식 글로 바꾼 줄은 없다)
+    for number, text in enumerate(placed.lines):
+        shown[lines.index(text, max(shown.values(), default=-1) + 1)] = number
     misplaced = 0
     for index, (s, e) in enumerate(truth):
-        line_words = placed.words[starts[index]:starts[index + 1]]
-        shown = [c for c in cues if any(c.start - 1 <= w.start <= c.end for w in line_words)]
-        if sum(overlap((s, e), (c.start, c.end)) for c in shown) < 0.3 * (e - s):
+        if index not in shown:
+            misplaced += 1              # 대본 대신 인식 글을 쓴 줄은 틀린 것으로 센다
+            continue
+        line_words = placed.words[starts[shown[index]]:starts[shown[index] + 1]]
+        visible = [c for c in cues if any(c.start - 1 <= w.start <= c.end for w in line_words)]
+        if sum(overlap((s, e), (c.start, c.end)) for c in visible) < 0.3 * (e - s):
             misplaced += 1
     return uncovered / speech_total, misplaced, len(lines)

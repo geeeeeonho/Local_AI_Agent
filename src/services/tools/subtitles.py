@@ -108,6 +108,7 @@ class Result:
     script_missed: tuple = ()       # 음성에서 찾지 못해 시각을 추정한 대본 줄 번호(대본 기준, 1부터)
     script_asides: tuple = ()       # 음성에 없어 자막에서 뺀 장면 제목·인물 이름 줄의 글
     script_labels: int = 0          # 음성에 없어 자막에서 뺀 화자 이름표('BOB: ') 수
+    script_replaced: tuple = ()     # 그 자리에서 대본과 다르게 말해 인식한 글로 바꾼 대본 줄의 글
     names_fixed: tuple = ()         # 용어집·대본 표기로 맞춘 이름 ((시작 ms, 전, 후), …)
     restored: tuple = ()            # AI 원문 복원으로 고친 곳 ((시작 ms, 전, 후, 유형), …)
     restore_flags: tuple = ()       # AI가 확인을 권한 곳(고치지 않음) ((시작 ms, 전, 후, 판정), …)
@@ -1036,8 +1037,9 @@ class SubtitleService:
             return segments, ()
         cleaned = speech.clean(segments, keep_sounds=options.keep_sounds)
         try:
+            # 대본과 다르게 말한 것으로 보이는 줄도 다시 듣는다(인식이 틀린 것이면 대본 힌트로 바로잡힌다)
             placed = script_align.align(script, speech.words_of(cleaned.segments), spaced=rules.spaced,
-                                        speech=voiced)
+                                        speech=voiced, said_otherwise=False)
         except ValueError:
             return segments, ()
         if not placed.missed:
@@ -1346,6 +1348,7 @@ class SubtitleService:
                         script_missed=placed.missed if placed is not None else (),
                         script_asides=placed.asides if placed is not None else (),
                         script_labels=placed.unread_labels if placed is not None else 0,
+                        script_replaced=placed.replaced if placed is not None else (),
                         names_fixed=names_fixed, restored=restored, restore_flags=restore_flags,
                         restore_note=restore_note,
                         set_aside=tuple(aside), renamed_from=media if renamed is not None else None,
