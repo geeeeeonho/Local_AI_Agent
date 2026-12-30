@@ -8,7 +8,7 @@ import json
 
 from core.tools.translation import code_changes, prepare, protect
 from services.tools.languages import ReviewError, check_output
-from services.tools.translation import _join_added_breaks, _misbehaviour, _units, _validate
+from services.tools.translation import _join_added_breaks, _misbehaviour, _units
 
 
 def _masked(text):
