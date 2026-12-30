@@ -178,10 +178,12 @@ def _match_installed_model(tag: str, p: Presenter) -> str | None:
 
 def _approval_description(event, workspace: Path) -> str:
     data = dict(event.data or {})
-    reason = data.get("reason") or event.content or "승인이 필요합니다."
     kind = data.get("kind")
+    reason = data.get("reason") or data.get("message") or event.content or "승인이 필요합니다."
     if kind == "mcp_tool_call":
         meta = data.get("_meta") if isinstance(data.get("_meta"), dict) else {}
+        if not meta and isinstance(data.get("meta"), dict):
+            meta = data["meta"]
         server = str(data.get("serverName") or "(서버 정보 없음)")
         title = str(meta.get("tool_title") or meta.get("tool_name") or "MCP 도구")
         description = str(meta.get("tool_description") or "")

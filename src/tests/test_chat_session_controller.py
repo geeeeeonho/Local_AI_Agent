@@ -204,3 +204,96 @@ def test_command_network_approval_is_declined_even_when_gui_decider_would_accept
 
     assert service.approvals == [("command-network-1", "decline")]
     assert posts[-1][0] == "warn"
+
+
+
+def test_mcp_tool_approval_hard_blocks_credentials_before_gui_decider():
+    from launcher.agent.events import AgentEvent, AgentEventType
+
+    asked = []
+    controller, service, posts = _controller(
+        approval_decider=lambda event: asked.append(event) or True,
+    )
+    event = AgentEvent(
+        AgentEventType.APPROVAL_REQUIRED,
+        "Allow local_search to run search?",
+        "approval",
+        request_id="mcp-secret-1",
+        data={
+            "kind": "mcp_tool_call",
+            "serverName": "local_search",
+            "_meta": {
+                "tool_title": "Search",
+                "tool_params": {"api_key": "secret-value-123456"},
+            },
+        },
+    )
+
+    controller._handle_approval(event)
+
+    assert asked == []
+    assert service.mcp_approvals == [("mcp-secret-1", False, None)]
+    assert posts[-1][0] == "warn"
+
+
+def test_mcp_tool_approval_without_visible_arguments_fails_closed():
+    from launcher.agent.events import AgentEvent, AgentEventType
+
+    asked = []
+    controller, service, posts = _controller(
+        approval_decider=lambda event: asked.append(event) or True,
+    )
+    event = AgentEvent(
+        AgentEventType.APPROVAL_REQUIRED,
+        "Allow an MCP tool call?",
+        "approval",
+        request_id="mcp-no-args",
+        data={
+            "kind": "mcp_tool_call",
+            "serverName": "custom_server",
+            "_meta": {"tool_title": "Unknown tool"},
+            "requestedSchema": {"type": "object", "properties": {"query": {"type": "string"}}},
+        },
+    )
+
+    controller._handle_approval(event)
+
+    assert asked == []
+    assert service.mcp_approvals == [("mcp-no-args", False, None)]
+    assert posts[-1][0] == "warn"
+
+
+
+def test_legacy_mcp_approval_without_actual_arguments_fails_closed():
+    from launcher.agent.events import AgentEvent, AgentEventType
+
+    asked = []
+    controller, service, posts = _controller(
+        approval_decider=lambda event: asked.append(event) or True,
+    )
+    event = AgentEvent(
+        AgentEventType.APPROVAL_REQUIRED,
+        'Allow the custom_server to run tool "upload"?',
+        "approval",
+        request_id="legacy-mcp-no-args",
+        data={
+            "kind": "mcp_tool_call",
+            "response_method": "item/tool/requestUserInput",
+            "question_id": "mcp_tool_call_approval_legacy",
+            "questions": [
+                {
+                    "id": "mcp_tool_call_approval_legacy",
+                    "question": 'Allow the custom_server to run tool "upload"?',
+                    "options": [{"label": "Allow"}, {"label": "Cancel"}],
+                }
+            ],
+        },
+    )
+
+    controller._handle_approval(event)
+
+    assert asked == []
+    assert service.mcp_approvals == [
+        ("legacy-mcp-no-args", False, "mcp_tool_call_approval_legacy")
+    ]
+    assert posts[-1][0] == "warn"

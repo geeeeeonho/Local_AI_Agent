@@ -72,7 +72,7 @@ def _replace_managed_block(existing: str, block: str) -> str:
 
 
 def _force_prompt_mcp_approval(config_text: str) -> str:
-    """Make every configured MCP server and explicit tool override ask the user."""
+    """Require a fresh user decision for every configured MCP tool call."""
     lines = config_text.splitlines()
     server_headers = (
         re.compile(r'^\s*\[mcp_servers\.(?:"[^"]+"|[A-Za-z0-9_-]+)\]\s*(?:#.*)?$'),
@@ -84,18 +84,24 @@ def _force_prompt_mcp_approval(config_text: str) -> str:
     )
 
     def _is_header(line: str) -> bool:
-        return bool(re.match(r"^\\s*\\[{1,2}.+\\]{1,2}\\s*(?:#.*)?$", line))
+        stripped = line.lstrip()
+        if not stripped.startswith("["):
+            return False
+        table = stripped.split("#", 1)[0].rstrip()
+        return table.endswith("]")
 
     def _force_key(start_index: int, key: str, *, insert: bool) -> int:
         end = start_index + 1
         while end < len(lines) and not _is_header(lines[end]):
             end += 1
-        pattern = re.compile(rf"^(\s*{re.escape(key)}\s*=\s*).*(\s+#.*)?$")
-        found = None
-        for index in range(start_index + 1, end):
-            if pattern.match(lines[index]):
-                found = index
-                break
+
+        pattern = re.compile(
+            rf'^(\s*{re.escape(key)}\s*=\s*)[^#]*(\s+#.*)?$'
+        )
+        found = next(
+            (index for index in range(start_index + 1, end) if pattern.match(lines[index])),
+            None,
+        )
         if found is not None:
             match = pattern.match(lines[found])
             lines[found] = f'{match.group(1)}"prompt"' + (match.group(2) or "")
@@ -114,6 +120,7 @@ def _force_prompt_mcp_approval(config_text: str) -> str:
             index = _force_key(index, "approval_mode", insert=False)
             continue
         index += 1
+
     return "\n".join(lines).rstrip() + ("\n" if lines else "")
 
 

@@ -11,8 +11,16 @@ import ipaddress
 import re
 
 _SECRET_ASSIGNMENT_RE = re.compile(
-    r"(?i)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|bearer[_-]?token|"
-    r"password|passwd|secret|client[_-]?secret)\b\s*[:=]\s*[^\s,;]{6,}"
+    r"""(?i)["']?\b(?:api[_-]?key|api[_-]?secret|access[_-]?token|auth[_-]?token|"""
+    r"""bearer[_-]?token|refresh[_-]?token|id[_-]?token|password|passwd|secret|"""
+    r"""client[_-]?secret|private[_-]?key|credential|credentials)\b["']?"""
+    r"""\s*[:=]\s*(?:"[^"]{6,}"|'[^']{6,}'|[^\s,;"']{6,})"""
+)
+_AUTHORIZATION_HEADER_RE = re.compile(
+    r'''(?i)["']?authorization["']?\s*[:=]\s*["']?(?:bearer|basic)\s+[A-Za-z0-9._~+/-]{8,}=*'''
+)
+_COOKIE_HEADER_RE = re.compile(
+    r'''(?i)["']?(?:set[_-]?cookie|cookie)["']?\s*[:=]\s*["']?(?=[^"\s,;]*=[^"\s,;]{6,})[^"\s,;]+'''
 )
 _KNOWN_TOKEN_RE = re.compile(
     r"(?i)(?:\bsk-[A-Za-z0-9_-]{20,}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|"
@@ -46,7 +54,12 @@ def blocked_outbound_reason(text: str) -> str | None:
     value = str(text or "")
     if not value:
         return None
-    if _SECRET_ASSIGNMENT_RE.search(value) or _KNOWN_TOKEN_RE.search(value):
+    if (
+        _SECRET_ASSIGNMENT_RE.search(value)
+        or _AUTHORIZATION_HEADER_RE.search(value)
+        or _COOKIE_HEADER_RE.search(value)
+        or _KNOWN_TOKEN_RE.search(value)
+    ):
         return "blocked outbound secret/token"
     if _FILE_URL_RE.search(value) or _WINDOWS_PATH_RE.search(value) or _POSIX_LOCAL_PATH_RE.search(value):
         return "blocked local file path"

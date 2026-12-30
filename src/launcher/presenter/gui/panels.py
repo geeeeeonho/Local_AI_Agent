@@ -146,19 +146,8 @@ class CheckboxPanel(_BasePanel):
         self.frame = tk.Frame(parent, bg=Theme.BG)
         self.render_header(self.frame, title=title, subtitle=subtitle)
 
-        # 추가 정보 (마운트 경로 등)
-        if extra_lines:
-            info = tk.Frame(self.frame, bg=Theme.BG_ALT)
-            info.pack(fill="x", padx=24, pady=(12, 0))
-            for line in extra_lines:
-                if not line.strip():
-                    continue
-                tk.Label(
-                    info, text=line, bg=Theme.BG_ALT, fg=Theme.FG_DIM,
-                    font=Theme.F_SMALL, anchor="w", justify="left",
-                    padx=14, pady=2,
-                ).pack(fill="x")
-
+        # 옵션과 승인 대상 정보를 하나의 스크롤 영역에 넣어 긴 요청도
+        # 사용자가 끝까지 확인한 뒤 승인할 수 있게 한다.
         # 옵션 목록 (스크롤)
         list_wrap = tk.Frame(self.frame, bg=Theme.BG)
         list_wrap.pack(fill="both", expand=True, padx=24, pady=12)
@@ -176,6 +165,26 @@ class CheckboxPanel(_BasePanel):
         canvas.configure(yscrollcommand=scroll.set)
         canvas.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
+
+        if extra_lines:
+            info = tk.Frame(inner, bg=Theme.BG_ALT)
+            info.pack(fill="x", pady=(0, 8))
+            for line in extra_lines:
+                if not line.strip():
+                    continue
+                tk.Label(
+                    info,
+                    text=line,
+                    bg=Theme.BG_ALT,
+                    fg=Theme.FG_DIM,
+                    font=Theme.F_SMALL,
+                    anchor="w",
+                    justify="left",
+                    wraplength=620,
+                    padx=14,
+                    pady=2,
+                ).pack(fill="x")
+
         def wheel(event):
             delta = getattr(event, "delta", 0)
             if not delta:
