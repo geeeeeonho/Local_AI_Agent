@@ -217,10 +217,10 @@ def render_sandbox_permission_toml(
         f"[permissions.{profile}.filesystem]",
         '":minimal" = "read"',
     ])
-    lines.extend(f"{_q(path)} = \\"deny\\"" for path in denied)
+    lines.extend(f'{_q(path)} = "deny"' for path in denied)
     lines.extend([
         "",
-        f"[permissions.{profile}.filesystem.\\":workspace_roots\\"]",
+        f"[permissions.{profile}.filesystem.\":workspace_roots\"]",
         '"." = "write"',
         "",
         f"[permissions.{profile}.network]",
@@ -231,7 +231,7 @@ def render_sandbox_permission_toml(
         '"127.0.0.1" = "allow"',
         '"::1" = "allow"',
     ])
-    return "\\n".join(lines).rstrip() + "\\n"
+    return "\n".join(lines).rstrip() + "\n"
 
 
 __all__ = [
