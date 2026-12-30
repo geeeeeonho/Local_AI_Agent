@@ -262,10 +262,12 @@ class NativeSandboxOpenInterpreterBackend(SandboxOpenInterpreterBackend):
         return super()._client_spec(config)
 
     def _thread_sandbox_mode(self, config: AgentConfig) -> str:
-        return "local-ai-sandbox"
+        from .host_permissions import SANDBOX_PERMISSION_PROFILE
+        return SANDBOX_PERMISSION_PROFILE
 
     def _thread_params(self, config: AgentConfig):
+        from .host_permissions import SANDBOX_PERMISSION_PROFILE
         params = super()._thread_params(config)
         params.pop("sandbox", None)
-        params["config"] = {"default_permissions": "local-ai-sandbox"}
+        params["config"] = {"default_permissions": SANDBOX_PERMISSION_PROFILE}
         return params
