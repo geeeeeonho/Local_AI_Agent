@@ -143,3 +143,16 @@ def test_host_backend_applies_addendum_and_permission_profile(tmp_path, monkeypa
     assert str(tmp_path) in instructions
     assert "sandbox" not in params
     assert params["config"]["default_permissions"] == "local-ai-host"
+
+
+
+def test_privacy_instructions_allow_user_requested_project_exports_without_weakening_secret_rules():
+    text = build_structured_instructions("agent", sandbox=False)
+    assert "명시적으로 요청한 경우" in text
+    assert "일괄 거부하지 마십시오" in text
+    assert "일반적인 프로젝트 코드·문서" in text
+    assert "비밀정보로 간주하지 마십시오" in text
+    assert "비밀번호, API 키·토큰" in text
+    assert "사용자가 요청하더라도 전송하지 말고" in text
+    assert "명시적인 확인을 받은 뒤에만 진행" in text
+    assert "요청의 대상·범위·수신자가 모호하면 전송 전에 질문" in text
