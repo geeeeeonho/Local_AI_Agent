@@ -261,6 +261,9 @@ class NativeSandboxOpenInterpreterBackend(SandboxOpenInterpreterBackend):
         )
         return super()._client_spec(config)
 
+    def _thread_sandbox_mode(self, config: AgentConfig) -> str:
+        return "local-ai-sandbox"
+
     def _thread_params(self, config: AgentConfig):
         params = super()._thread_params(config)
         params.pop("sandbox", None)
