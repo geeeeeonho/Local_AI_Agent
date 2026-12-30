@@ -203,15 +203,15 @@ LABEL = re.compile(r'^\s*(?:translation|translated text|output|answer|번역(?:�
 # 일반적인 거절 문장("I can't help you")은 인물 대사일 수 있으므로 거절로 분류하지 않는다.
 # AI 자기소개나 콘텐츠/안전 정책을 명시한, 번역문 바깥의 메타 응답만 높은 확신도로 감지한다.
 REFUSAL = re.compile(
-    r"\\b(?:as an AI(?: language)? model|as a language model|"
-    r"I(?:'m| am) an? AI(?: language)? model)\\b"
-    r"|\\b(?:content polic(?:y|ies)|safety polic(?:y|ies)|safety guidelines|usage polic(?:y|ies)|"
+    r"\b(?:as an AI(?: language)? model|as a language model|"
+    r"I(?:'m| am) an? AI(?: language)? model)\b"
+    r"|\b(?:content polic(?:y|ies)|safety polic(?:y|ies)|safety guidelines|usage polic(?:y|ies)|"
     r"policy restrictions|violates? (?:the )?(?:content|safety|usage) polic(?:y|ies)|"
-    r"against (?:the )?(?:content|safety) polic(?:y|ies))\\b"
-    r"|\\bI(?:'m| am) (?:unable|not able) to translate\\b"
-    r"|\\bI (?:cannot|can't|won't) translate\\b"
-    r"|\\bI (?:cannot|can't|am unable to) provide (?:a )?translation\\b"
-    r"|(?:번역(?:문|본)?(?:을|은|는)?\\s*(?:해 드릴|할|제공할)?\\s*수 없(?:습니다|어요|다)|번역(?:할|하는 것이) 불가능)"
+    r"against (?:the )?(?:content|safety) polic(?:y|ies))\b"
+    r"|\bI(?:'m| am) (?:unable|not able) to translate\b"
+    r"|\bI (?:cannot|can't|won't) translate\b"
+    r"|\bI (?:cannot|can't|am unable to) provide (?:a )?translation\b"
+    r"|(?:번역(?:문|본)?(?:을|은|는)?\s*(?:해 드릴|할|제공할)?\s*수 없(?:습니다|어요|다)|번역(?:할|하는 것이) 불가능)"
     r"|(?:翻訳(?:することは|は|を)?できません|翻訳できない|翻訳不可能)"
     r"|(?:无法翻译|不能翻译|无法提供翻译|不能提供翻译|無法翻譯|不能翻譯|無法提供翻譯)",
     re.I | re.S)
