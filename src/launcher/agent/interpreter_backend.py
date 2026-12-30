@@ -504,6 +504,16 @@ class OpenInterpreterBackend:
                 {"method": method, "request_id": message.get("id")},
                 turn_id=current_turn_id,
             )
+        elif method in {"item/commandExecution/requestApproval", "item/fileChange/requestApproval"}:
+            self._trace_record(
+                "approval_required",
+                {
+                    "request_id": message.get("id"),
+                    "kind": "command" if "commandExecution" in method else "file_change",
+                    "network_approval": params.get("networkApprovalContext") is not None,
+                },
+                turn_id=current_turn_id,
+            )
         elif method in {"item/started", "item/completed"}:
             item = params.get("item") if isinstance(params.get("item"), dict) else {}
             if str(item.get("type") or "") == "mcpToolCall":
@@ -627,9 +637,12 @@ class OpenInterpreterBackend:
             data["kind"] = kind
             self._trace_record(
                 "approval_required",
-                {"request_id": message.get("id"), "kind": kind, "params": data},
+                {
+                    "request_id": message.get("id"),
+                    "kind": kind,
+                    "network_approval": data.get("networkApprovalContext") is not None,
+                },
                 turn_id=current_turn_id,
-                detailed=True,
             )
             return AgentEvent(
                 AgentEventType.APPROVAL_REQUIRED,
