@@ -141,6 +141,7 @@ class OpenInterpreterBackend:
             str(managed_interpreter_exe()),
             "-c", "check_for_update_on_startup=false",
             "-c", 'web_search="disabled"',
+            "-c", "features.network_proxy=true",
             "app-server", "--listen", "stdio://",
         ]
 
