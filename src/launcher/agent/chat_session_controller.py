@@ -11,6 +11,7 @@ import json
 from dataclasses import replace
 from typing import Callable
 
+from ..privacy_policy import blocked_outbound_reason
 from .events import AgentEvent, AgentEventType
 
 PostFn = Callable[[str, str], None]
@@ -341,12 +342,33 @@ class ChatSessionController:
 
         if kind == "mcp_tool_call":
             meta = data.get("_meta") if isinstance(data.get("_meta"), dict) else {}
+            if not meta and isinstance(data.get("meta"), dict):
+                meta = data["meta"]
+
             payload = meta.get("tool_params")
             if payload is None:
                 payload = meta.get("tool_params_display")
-            if payload is None:
-                payload = data.get("questions") or {}
-            outbound_text = json.dumps(payload, ensure_ascii=False, default=str)
+            legacy_questions = data.get("questions")
+            has_visible_arguments = payload is not None or (
+                isinstance(legacy_questions, list) and bool(legacy_questions)
+            )
+            if not has_visible_arguments:
+                question_id = data.get("question_id")
+                if self.service.resolve_mcp_tool_approval(event.request_id, False, question_id):
+                    self._post("warn", "실제 전달 인자를 확인할 수 없어 외부 도구 요청을 거절했습니다.")
+                else:
+                    self._post("error", "전달 인자 확인 불가 요청의 거절 응답 전송 실패")
+                return
+
+            outbound_text = json.dumps(
+                {
+                    "tool_params": payload,
+                    "tool_params_display": meta.get("tool_params_display"),
+                    "legacy_questions": legacy_questions,
+                },
+                ensure_ascii=False,
+                default=str,
+            )
             blocked_reason = blocked_outbound_reason(outbound_text)
             if blocked_reason and (
                 "secret" in blocked_reason.lower()
