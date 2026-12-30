@@ -640,8 +640,10 @@ class TkPresenter(Presenter):
 
                 ready_var.trace_add("write", _on_set)
             except Exception:
-                _restore(ready_var_holder["panel"])
-                done_event.set()
+                try:
+                    _restore(ready_var_holder["panel"])
+                finally:
+                    done_event.set()
 
         if threading.current_thread() is threading.main_thread():
             ready_var = tk.BooleanVar(value=False)
