@@ -14,6 +14,8 @@ _MCP_MANAGED_BEGIN = "# >>> LOCAL_AI_AGENT_LOCAL_SEARCH_MCP >>>"
 _MCP_MANAGED_END = "# <<< LOCAL_AI_AGENT_LOCAL_SEARCH_MCP <<<"
 _HOST_PERMISSIONS_BEGIN = "# >>> LOCAL_AI_AGENT_HOST_PERMISSIONS >>>"
 _HOST_PERMISSIONS_END = "# <<< LOCAL_AI_AGENT_HOST_PERMISSIONS <<<"
+_SANDBOX_PERMISSIONS_BEGIN = "# >>> LOCAL_AI_AGENT_SANDBOX_PERMISSIONS >>>"
+_SANDBOX_PERMISSIONS_END = "# <<< LOCAL_AI_AGENT_SANDBOX_PERMISSIONS <<<"
 
 
 def _toml_string(value: str) -> str:
@@ -41,7 +43,7 @@ def _managed_block(
             "tool_timeout_sec = 60",
             "required = false",
             'enabled_tools = ["search", "fetch_page"]',
-            'default_tools_approval_mode = "approve"',
+            'default_tools_approval_mode = "prompt"',
             "",
             "[mcp_servers.local_search.env]",
             f"SEARXNG_URL = {_toml_string(searxng_url)}",
@@ -210,11 +212,15 @@ def prepare_sandbox_runtime_assets(
     *,
     searxng_url: str,
     network_mode: str | None = None,
+    workspace_roots: list[str] | None = None,
+    denied_paths: list[str] | None = None,
 ) -> Path:
+    from .host_permissions import render_sandbox_permission_toml
+
     state = Path(state_dir).resolve()
     home = state / "open_interpreter"
     target = state / "local_search_mcp.py"
-    return prepare_runtime_assets(
+    config_path = prepare_runtime_assets(
         interpreter_home=home,
         source_script=source_search_mcp(),
         privacy_source=source_privacy_policy(),
@@ -225,3 +231,22 @@ def prepare_sandbox_runtime_assets(
         searxng_url=searxng_url,
         network_mode=network_mode,
     )
+    permission_block = "\n".join([
+        _SANDBOX_PERMISSIONS_BEGIN,
+        render_sandbox_permission_toml(
+            workspace_roots or ["/home/agent/workspace"],
+            denied_paths or [],
+        ).rstrip(),
+        _SANDBOX_PERMISSIONS_END,
+    ])
+    existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    config_path.write_text(
+        _replace_block(
+            existing,
+            _SANDBOX_PERMISSIONS_BEGIN,
+            _SANDBOX_PERMISSIONS_END,
+            permission_block,
+        ),
+        encoding="utf-8",
+    )
+    return config_path
