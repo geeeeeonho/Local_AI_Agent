@@ -84,8 +84,7 @@ def _force_prompt_mcp_approval(config_text: str) -> str:
     )
 
     def _is_header(line: str) -> bool:
-        stripped = line.strip()
-        return stripped.startswith("[") and stripped.endswith("]")
+        return bool(re.match(r"^\\s*\\[{1,2}[^]]+\\]{1,2}\\s*(?:#.*)?$", line))
 
     def _force_key(start_index: int, key: str, *, insert: bool) -> int:
         end = start_index + 1
