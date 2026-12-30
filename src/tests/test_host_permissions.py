@@ -163,6 +163,11 @@ def test_rendered_host_permissions_are_valid_toml_and_deny_wins(monkeypatch, tmp
     assert profile["filesystem"][str(denied.resolve())] == "deny"
     assert profile["filesystem"][":workspace_roots"]["."] == "write"
     assert profile["network"]["enabled"] is True
+    assert profile["network"]["domains"] == {
+        "localhost": "allow",
+        "127.0.0.1": "allow",
+        "::1": "allow",
+    }
 
 
 def test_render_does_not_embed_proxy_routing(monkeypatch, tmp_path):
@@ -177,3 +182,31 @@ def test_render_does_not_embed_proxy_routing(monkeypatch, tmp_path):
     assert "proxy_url" not in lowered
     assert "socks_url" not in lowered
     assert "http_proxy" not in lowered
+
+
+
+def test_sandbox_permission_profile_is_valid_toml_and_local_only():
+    text = host_permissions.render_sandbox_permission_toml(
+        ["/home/agent/workspace", "/home/agent/allowed/0"],
+        ["/home/agent/allowed/0/private"],
+    )
+    profile = tomllib.loads(text)["permissions"]["local-ai-sandbox"]
+
+    assert profile["workspace_roots"] == {
+        "/home/agent/workspace": True,
+        "/home/agent/allowed/0": True,
+    }
+    assert profile["filesystem"][":minimal"] == "read"
+    assert profile["filesystem"]["/home/agent/allowed/0/private"] == "deny"
+    assert profile["filesystem"][":workspace_roots"]["."] == "write"
+    assert profile["network"]["enabled"] is True
+    assert profile["network"]["domains"] == {
+        "localhost": "allow",
+        "127.0.0.1": "allow",
+        "::1": "allow",
+    }
+
+
+def test_sandbox_permission_profile_rejects_unbounded_roots():
+    with pytest.raises(host_permissions.HostPermissionPolicyError):
+        host_permissions.render_sandbox_permission_toml(["/"])
