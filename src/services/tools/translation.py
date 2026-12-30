@@ -203,11 +203,11 @@ LABEL = re.compile(r'^\s*(?:translation|translated text|output|answer|번역(?:�
 # 일반적인 거절 문장("I can't help you")은 인물 대사일 수 있으므로 거절로 분류하지 않는다.
 # AI 자기소개나 콘텐츠/안전 정책을 명시한, 번역문 바깥의 메타 응답만 높은 확신도로 감지한다.
 REFUSAL = re.compile(
-    r"\\b(?:as an AI(?: language)? model|as a language model|"
-    r"I(?:'m| am) an? AI(?: language)? model)\\b"
-    r"|\\b(?:content polic(?:y|ies)|safety polic(?:y|ies)|safety guidelines|usage polic(?:y|ies)|"
+    r"\b(?:as an AI(?: language)? model|as a language model|"
+    r"I(?:'m| am) an? AI(?: language)? model)\b"
+    r"|\b(?:content polic(?:y|ies)|safety polic(?:y|ies)|safety guidelines|usage polic(?:y|ies)|"
     r"policy restrictions|violates? (?:the )?(?:content|safety|usage) polic(?:y|ies)|"
-    r"against (?:the )?(?:content|safety) polic(?:y|ies))\\b"
+    r"against (?:the )?(?:content|safety) polic(?:y|ies))\b"
     r"|(?:AI로서|인공지능으로서|AI(?: 언어)? 모델(?:로서|이므로|이기 때문에)|"
     r"인공지능(?: 언어)? 모델(?:로서|이므로|이기 때문에)|콘텐츠 정책|컨텐츠 정책|안전 정책|안전 지침|"
     r"정책(?:에|을) 위반|정책상.{0,30}(?:도와|지원|제공|응답)(?:드릴|할)? 수 없)"
@@ -218,11 +218,11 @@ REFUSAL = re.compile(
     re.I | re.S)
 # 원문에 없는 설명·역주·메모
 ADDED_NOTE = re.compile(
-    r"[(（\\[]\\s*(?:참고|역주|역자 ?주|주|설명|의미|note|notes|translator'?s note|t/?n|注|译注|譯註|訳注|注釈|补充)\\s*[:：]"
-    r"|※|\\btranslator'?s note\\b|\\bliterally\\s*[:：]|\\(lit\\.", re.I)
+    r"[(（\[]\s*(?:참고|역주|역자 ?주|주|설명|의미|note|notes|translator'?s note|t/?n|注|译注|譯註|訳注|注釈|补充)\s*[:：]"
+    r"|※|\btranslator'?s note\b|\bliterally\s*[:：]|\(lit\.", re.I)
 # 번역문 대신 들어간 자리표시
-PLACEHOLDER = re.compile(r'^\\s*[\\[(（【]?\\s*(?:번역 ?(?:불가|안 ?됨|할 수 없음)|n/?a|untranslat\\w*|no translation|翻訳不可|无法翻译)'
-                         r'\\s*[\\])）】]?\\s*[.。]?\\s*$', re.I)
+PLACEHOLDER = re.compile(r'^\s*[\[(（【]?\s*(?:번역 ?(?:불가|안 ?됨|할 수 없음)|n/?a|untranslat\w*|no translation|翻訳不可|无法翻译)'
+                         r'\s*[\])）】]?\s*[.。]?\s*$', re.I)
 
 _BREAK = re.compile(r'[ \t]*(?:\r\n|\r|\n)+[ \t]*')
 _NO_SPACE_SCRIPT = re.compile(r'[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]')
