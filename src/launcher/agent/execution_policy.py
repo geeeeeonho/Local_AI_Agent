@@ -22,8 +22,8 @@ _POLICIES = {
     "sandbox": ExecutionPolicy(
         approval_policy="on-request",
         approvals_reviewer="user",
-        sandbox_mode=None,
-        permission_profile="local-ai-sandbox",
+        sandbox_mode="danger-full-access",
+        permission_profile=None,
     ),
 }
 
