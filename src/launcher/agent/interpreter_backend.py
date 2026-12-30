@@ -489,6 +489,8 @@ class OpenInterpreterBackend:
             self._stream_deltas[method] = self._stream_deltas.get(method, 0) + 1
         elif method == "mcpServer/elicitation/request":
             meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+            if not meta and isinstance(params.get("meta"), dict):
+                meta = params["meta"]
             self._trace_record(
                 "mcp_tool_approval_required",
                 {
@@ -586,9 +588,19 @@ class OpenInterpreterBackend:
             return AgentEvent(AgentEventType.TOOL_COMPLETED, content, "system", data=params)
         if method == "mcpServer/elicitation/request":
             meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
-            if meta.get("codex_approval_kind") == "mcp_tool_call":
+            if not meta and isinstance(params.get("meta"), dict):
+                meta = params["meta"]
+            is_tool_approval = (
+                meta.get("codex_approval_kind") == "mcp_tool_call"
+                or (
+                    ("tool_params" in meta or "tool_params_display" in meta)
+                    and ("tool_title" in meta or "tool_description" in meta)
+                )
+            )
+            if is_tool_approval:
                 data = dict(params)
                 data["kind"] = "mcp_tool_call"
+                data["_meta"] = meta
             else:
                 data = {
                     "kind": "unsupported_mcp_elicitation",
