@@ -144,7 +144,7 @@ def test_sandbox_runtime_assets_write_default_deny_permissions_and_prompt_mcp(tm
 
 def test_all_existing_mcp_servers_and_tool_overrides_are_forced_to_prompt():
     source = """[mcp_servers.local_search]
-default_tools_approval_mode = "approve"
+default_tools_approval_mode = "approve" # keep comment
 [mcp_servers.local_search.env]
 SEARXNG_URL = "http://127.0.0.1:8888"
 [mcp_servers.custom]
@@ -163,6 +163,7 @@ value = "keep"
 """
     updated = runtime_assets._force_prompt_mcp_approval(source)
     config = tomllib.loads(updated)
+    assert '# keep comment' in updated
 
     assert config["mcp_servers"]["local_search"]["default_tools_approval_mode"] == "prompt"
     assert config["mcp_servers"]["custom"]["default_tools_approval_mode"] == "prompt"
