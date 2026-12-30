@@ -1,9 +1,10 @@
 from pathlib import Path
 
+import pytest
+
 from launcher.actions.agent_chat import _approval_description
 from launcher.agent.events import AgentEventType
 from launcher.agent.interpreter_backend import OpenInterpreterBackend
-from launcher.presenter.gui.presenter import TkPresenter
 
 
 class FakeClient:
@@ -160,6 +161,9 @@ def test_gui_approval_description_shows_actual_mcp_server_and_arguments(tmp_path
 
 
 def test_gui_outbound_approval_requires_a_fresh_checked_checkbox():
+    pytest.importorskip("tkinter")
+    from launcher.presenter.gui.presenter import TkPresenter
+
     presenter = TkPresenter.__new__(TkPresenter)
     captured = {}
 
