@@ -75,7 +75,50 @@ def _force_prompt_mcp_approval(config_text: str) -> str:
     """Make every configured MCP server and explicit tool override ask the user."""
     lines = config_text.splitlines()
     server_headers = (
-        re.compile(r'^\\s*\\[mcp_servers\\.(?:"[^"]+"|[A-Za-z0-9_-]+)\\]\\s*(?:#.*)?def _host_permissions_block(permission_toml: str) -> str:
+        re.compile(r'^\s*\[mcp_servers\.(?:"[^"]+"|[A-Za-z0-9_-]+)\]\s*(?:#.*)?$'),
+        re.compile(r'^\s*\[plugins\.(?:"[^"]+"|[A-Za-z0-9_-]+)\.mcp_servers\.(?:"[^"]+"|[A-Za-z0-9_-]+)\]\s*(?:#.*)?$'),
+    )
+    tool_headers = (
+        re.compile(r'^\s*\[mcp_servers\.(?:"[^"]+"|[A-Za-z0-9_-]+)\.tools\.(?:"[^"]+"|[A-Za-z0-9_-]+)\]\s*(?:#.*)?$'),
+        re.compile(r'^\s*\[plugins\.(?:"[^"]+"|[A-Za-z0-9_-]+)\.mcp_servers\.(?:"[^"]+"|[A-Za-z0-9_-]+)\.tools\.(?:"[^"]+"|[A-Za-z0-9_-]+)\]\s*(?:#.*)?$'),
+    )
+
+    def _is_header(line: str) -> bool:
+        stripped = line.strip()
+        return stripped.startswith("[") and stripped.endswith("]")
+
+    def _force_key(start_index: int, key: str, *, insert: bool) -> int:
+        end = start_index + 1
+        while end < len(lines) and not _is_header(lines[end]):
+            end += 1
+        pattern = re.compile(rf"^(\s*{re.escape(key)}\s*=\s*).*(\s+#.*)?$")
+        found = None
+        for index in range(start_index + 1, end):
+            if pattern.match(lines[index]):
+                found = index
+                break
+        if found is not None:
+            match = pattern.match(lines[found])
+            lines[found] = f'{match.group(1)}"prompt"' + (match.group(2) or "")
+        elif insert:
+            lines.insert(start_index + 1, f'{key} = "prompt"')
+            end += 1
+        return end
+
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if any(pattern.match(line) for pattern in server_headers):
+            index = _force_key(index, "default_tools_approval_mode", insert=True)
+            continue
+        if any(pattern.match(line) for pattern in tool_headers):
+            index = _force_key(index, "approval_mode", insert=False)
+            continue
+        index += 1
+    return "\n".join(lines).rstrip() + ("\n" if lines else "")
+
+
+def _host_permissions_block(permission_toml: str) -> str:
     return "\n".join(
         [
             _HOST_PERMISSIONS_BEGIN,
