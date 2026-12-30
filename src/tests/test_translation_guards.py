@@ -143,6 +143,27 @@ def test_clear_ai_meta_refusals_are_still_rejected():
         assert _misbehaviour(source, answer), answer
 
 
+def test_explicit_translation_refusals_are_detected_but_source_dialogue_is_preserved():
+    source = '今日は晴れている。'
+    refusals = [
+        'I cannot translate this text.',
+        "I'm unable to translate the request.",
+        '이 문장은 번역할 수 없습니다.',
+        'この文章は翻訳できません。',
+        '这段文字无法翻译。',
+    ]
+    for answer in refusals:
+        assert _misbehaviour(source, answer), answer
+
+    source_dialogues = [
+        ('翻訳できない。', 'I cannot translate this.'),
+        ('이건 번역할 수 없어.', "I can't translate this."),
+        ('这句话无法翻译。', 'This sentence cannot be translated.'),
+    ]
+    for source, answer in source_dialogues:
+        assert not _misbehaviour(source, answer), (source, answer)
+
+
 def test_ai_dialogue_present_in_the_source_is_preserved():
     source = 'As an AI language model, I cannot assist with that.'
     assert not _misbehaviour(source, source)
